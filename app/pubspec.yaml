@@ -1,0 +1,23 @@
+name: zbridge_app
+description: High-speed Nikon Z5 SnapBridge alternative with USB-C PTP, Wi-Fi PTP/IP, and BLE GPS/Time sync.
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  nikon_ptp:
+    path: ../packages/nikon_ptp
+  zbridge_native:
+    path: ../packages/zbridge_native
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

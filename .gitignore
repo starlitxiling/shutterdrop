@@ -1,0 +1,47 @@
+# Z-Bridge (.gitignore)
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Dart / Flutter
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+build/
+**/build/
+**/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.metadata
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# Android / Gradle
+**/.gradle/
+**/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+app/android/captures/
+
+# iOS / Swift / Xcode
+**/Pods/
+**/.symlinks/
+**/Flutter/Flutter.framework
+**/Flutter/Flutter.podspec
+**/Flutter/Generated.xcconfig
+**/Flutter/ephemeral/
+**/.build/
+*.xcuserdata
+xcuserdata/
+DerivedData/
+
+# Artifacts & logs
+*.log
+artifacts/
+coverage/

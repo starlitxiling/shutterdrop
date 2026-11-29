@@ -1,0 +1,32 @@
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    platform: linux/amd64
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - pub_cache:/cache/pub-cache
+      - gradle_cache:/cache/gradle
+    environment:
+      PUB_CACHE: /cache/pub-cache
+      GRADLE_USER_HOME: /cache/gradle
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+
+  z5-sim:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    platform: linux/amd64
+    working_dir: /workspace/packages/nikon_ptp
+    volumes:
+      - .:/workspace
+      - pub_cache:/cache/pub-cache
+    ports:
+      - "15740:15740"
+    command: ["dart", "run", "bin/z5_simulator.dart", "--host", "0.0.0.0", "--port", "15740"]
+
+volumes:
+  pub_cache:
+  gradle_cache:
