@@ -362,8 +362,48 @@ LUT_1D_SIZE 3
       );
       expect(links.name, 'Nature by Links');
       expect(links.category, '尼康云创');
+      expect(links.sourceBrand, CameraBrand.nikon);
       expect(links.lut, isNotNull);
       expect(links.lut!.is3d, isTrue);
+
+      for (final brand in [
+        CameraBrand.hasselblad,
+        CameraBrand.fujifilm,
+        CameraBrand.sony,
+        CameraBrand.nikon,
+        CameraBrand.canon,
+      ]) {
+        expect(
+          BuiltInFilterPresets.all.any((p) => p.sourceBrand == brand),
+          isTrue,
+          reason: 'Expected built-in recipe for $brand',
+        );
+      }
+    });
+
+    test('CrossBrandColorProfile neutralizes source cast & XmpPresetParser parses Lightroom .xmp', () {
+      expect(
+        CrossBrandColorProfile.neutralizationMatrix(
+          sourceBrand: CameraBrand.nikon,
+          targetBrand: CameraBrand.nikon,
+        ),
+        isNull,
+      );
+      final cross = CrossBrandColorProfile.neutralizationMatrix(
+        sourceBrand: CameraBrand.nikon,
+        targetBrand: CameraBrand.fujifilm,
+      );
+      expect(cross, isNotNull);
+      final rgba = Uint8List.fromList([200, 180, 140, 222]);
+      CrossBrandColorProfile.applyMatrixToRgbaInPlace(rgba, cross!);
+      expect(rgba[3], 222);
+
+      final xmp = XmpPresetParser.sampleCanonPortraitXmpText();
+      final recipe = XmpPresetParser.parse(xmp);
+      expect(recipe.name, 'Canon 日系粉嫩人像');
+      expect(recipe.colorBlender['orange']?.brightness, 18);
+      final lut = recipe.compileToCubeLut(size: 9);
+      expect(lut.is3d, isTrue);
     });
   });
 }

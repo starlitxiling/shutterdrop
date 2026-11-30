@@ -31,6 +31,7 @@ abstract final class ExifWatermarkRenderer {
     CameraExifInfo? exif,
     ColorFilterPreset? filterPreset,
     double filterIntensity = 1.0,
+    bool crossBrandMatch = true,
   }) async {
     var workingBytes = sourceImageBytes;
     if (filterPreset != null &&
@@ -40,6 +41,8 @@ abstract final class ExifWatermarkRenderer {
         sourceImageBytes: sourceImageBytes,
         preset: filterPreset,
         intensity: filterIntensity,
+        sourceCameraBrand: brand,
+        crossBrandMatch: crossBrandMatch,
       );
     }
 
@@ -269,6 +272,7 @@ class WatermarkPreviewFrame extends StatelessWidget {
     this.filterPreset,
     this.filterIntensity = 1.0,
     this.showOriginal = false,
+    this.crossBrandMatch = true,
   });
 
   final Uint8List imageBytes;
@@ -279,6 +283,7 @@ class WatermarkPreviewFrame extends StatelessWidget {
   final ColorFilterPreset? filterPreset;
   final double filterIntensity;
   final bool showOriginal;
+  final bool crossBrandMatch;
 
   @override
   Widget build(BuildContext context) {
@@ -292,6 +297,8 @@ class WatermarkPreviewFrame extends StatelessWidget {
       preset: effectivePreset,
       intensity: filterIntensity,
       showOriginal: showOriginal,
+      sourceCameraBrand: brand,
+      crossBrandMatch: crossBrandMatch,
       fit: BoxFit.contain,
       borderRadius: BorderRadius.circular(style == WatermarkStyle.none ? 12 : 4),
     );

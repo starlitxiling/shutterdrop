@@ -225,6 +225,7 @@ class GuestDropController extends ChangeNotifier {
           exif: preview.exif ?? item.exif,
           filterPreset: appliedFilter,
           filterIntensity: appliedIntensity,
+          crossBrandMatch: filters.crossBrandMatch,
         );
 
         final needsPng = appliedStyle != WatermarkStyle.none ||

@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import '../camera_contract.dart';
 import 'nikon_np3_parser.dart';
 
 /// Adobe `.cube` (1.0) 1D/3D LUT representation and CPU trilinear sampler.
@@ -356,6 +357,7 @@ class ColorFilterPreset {
     required this.name,
     required this.subtitle,
     required this.category,
+    this.sourceBrand,
     this.isCustom = false,
     this.colorMatrix,
     this.lut,
@@ -366,6 +368,9 @@ class ColorFilterPreset {
   final String name;
   final String subtitle;
   final String category;
+
+  /// Native camera brand for cross-brand color science adaptation (`null` = universal).
+  final CameraBrand? sourceBrand;
   final bool isCustom;
   final List<double>? colorMatrix;
   final CubeLut? lut;
@@ -375,6 +380,17 @@ class ColorFilterPreset {
 }
 
 abstract final class BuiltInFilterPresets {
+  static const List<String> categories = <String>[
+    '全部',
+    '尼康云创',
+    '富士胶片',
+    '索尼创意',
+    '哈苏自然',
+    '佳能人像',
+    '经典胶片',
+    '自定义',
+  ];
+
   static const original = ColorFilterPreset(
     id: 'original',
     name: '原片直出',
@@ -387,7 +403,8 @@ abstract final class BuiltInFilterPresets {
     id: 'hncs',
     name: '哈苏 HNCS',
     subtitle: '自然色彩通透质感',
-    category: '胶片预设',
+    category: '哈苏自然',
+    sourceBrand: CameraBrand.hasselblad,
     accentHex: 0xFFFF7A2F,
     colorMatrix: <double>[
       1.06, -0.02, -0.02, 0, 2,
@@ -401,8 +418,9 @@ abstract final class BuiltInFilterPresets {
     id: 'classic_chrome',
     name: '富士 CC',
     subtitle: '经典负片低饱和纪实',
-    category: '胶片预设',
-    accentHex: 0xFF2DD4BF,
+    category: '富士胶片',
+    sourceBrand: CameraBrand.fujifilm,
+    accentHex: 0xFF00A86B,
     colorMatrix: <double>[
       0.92, 0.08, 0.02, 0, -4,
       0.03, 0.94, 0.05, 0, -2,
@@ -411,11 +429,41 @@ abstract final class BuiltInFilterPresets {
     ],
   );
 
+  static const fujiAcros = ColorFilterPreset(
+    id: 'fuji_acros',
+    name: '富士 ACROS',
+    subtitle: '细腻胶片银盐黑白',
+    category: '富士胶片',
+    sourceBrand: CameraBrand.fujifilm,
+    accentHex: 0xFFCBD5E1,
+    colorMatrix: <double>[
+      0.26, 0.62, 0.14, 0, -8,
+      0.26, 0.62, 0.14, 0, -8,
+      0.26, 0.62, 0.14, 0, -8,
+      0, 0, 0, 1, 0,
+    ],
+  );
+
+  static const sonyVivid2 = ColorFilterPreset(
+    id: 'sony_vv2_vivid',
+    name: '索尼 VV2',
+    subtitle: 'Sony 明亮通透鲜艳直出',
+    category: '索尼创意',
+    sourceBrand: CameraBrand.sony,
+    accentHex: 0xFFF26522,
+    colorMatrix: <double>[
+      1.12, -0.04, -0.02, 0, 4,
+      -0.02, 1.10, -0.02, 0, 4,
+      -0.03, -0.01, 1.12, 0, 4,
+      0, 0, 0, 1, 0,
+    ],
+  );
+
   static const portra400 = ColorFilterPreset(
     id: 'portra_400',
     name: 'Portra 400',
     subtitle: '人像暖肤柔和光影',
-    category: '胶片预设',
+    category: '经典胶片',
     accentHex: 0xFFF5B731,
     colorMatrix: <double>[
       1.10, 0.06, -0.04, 0, 8,
@@ -429,7 +477,7 @@ abstract final class BuiltInFilterPresets {
     id: 'kodak_gold',
     name: 'Gold 200',
     subtitle: '阳光琥珀复古暖调',
-    category: '胶片预设',
+    category: '经典胶片',
     accentHex: 0xFFEAB308,
     colorMatrix: <double>[
       1.14, 0.04, -0.06, 0, 10,
@@ -443,7 +491,7 @@ abstract final class BuiltInFilterPresets {
     id: 'cinestill_800t',
     name: '800T 夜景',
     subtitle: '冷青暗部电影钨丝感',
-    category: '胶片预设',
+    category: '经典胶片',
     accentHex: 0xFF38BDF8,
     colorMatrix: <double>[
       0.96, -0.02, 0.08, 0, -6,
@@ -457,7 +505,7 @@ abstract final class BuiltInFilterPresets {
     id: 'street_mono',
     name: '森山黑白',
     subtitle: '高反差街头单色颗粒',
-    category: '胶片预设',
+    category: '经典胶片',
     accentHex: 0xFFE5E7EB,
     colorMatrix: <double>[
       0.34, 0.66, 0.14, 0, -16,
@@ -542,15 +590,148 @@ abstract final class BuiltInFilterPresets {
     gradingBlending: 40,
   );
 
+  static const NikonNp3Recipe _fujiClassicNegRecipe = NikonNp3Recipe(
+    name: '富士 Classic Neg',
+    description: '高反差经典负片 · 青红撞色氛围感',
+    contrast: 16,
+    brightness: 2,
+    saturation: -6,
+    highlights: -10,
+    shadows: -6,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: 8, chroma: 12, brightness: -4),
+      'orange': Np3ColorChannelAdj(hue: -6, chroma: -8, brightness: 6),
+      'green': Np3ColorChannelAdj(hue: 12, chroma: -16, brightness: -6),
+      'cyan': Np3ColorChannelAdj(hue: -8, chroma: 14, brightness: 4),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 175, chroma: 14, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 38, chroma: 12, brightness: 0),
+    gradingBlending: 58,
+  );
+
+  static const NikonNp3Recipe _fujiVelviaRecipe = NikonNp3Recipe(
+    name: '富士 Velvia 鲜艳',
+    description: '高饱和浓郁风光反转片质感',
+    contrast: 18,
+    saturation: 22,
+    highlights: -6,
+    shadows: 4,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'green': Np3ColorChannelAdj(hue: -4, chroma: 18, brightness: 4),
+      'blue': Np3ColorChannelAdj(hue: 4, chroma: 16, brightness: -4),
+      'magenta': Np3ColorChannelAdj(hue: -4, chroma: 12, brightness: 0),
+    },
+  );
+
+  static const NikonNp3Recipe _sonyFlFilmRecipe = NikonNp3Recipe(
+    name: '索尼 FL 胶片',
+    description: 'Sony 创意外观 FL · 低饱和冷调质感',
+    contrast: 10,
+    brightness: 2,
+    saturation: -10,
+    highlights: -12,
+    shadows: 12,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'green': Np3ColorChannelAdj(hue: 10, chroma: -14, brightness: 0),
+      'blue': Np3ColorChannelAdj(hue: -6, chroma: 10, brightness: 4),
+      'orange': Np3ColorChannelAdj(hue: 2, chroma: -4, brightness: 8),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 200, chroma: 10, brightness: 0),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 44, chroma: 8, brightness: 0),
+    gradingBlending: 45,
+  );
+
+  static const NikonNp3Recipe _sonyInMatteRecipe = NikonNp3Recipe(
+    name: '索尼 IN 拍立得',
+    description: 'Sony 创意外观 IN · 柔和空气雾感胶片',
+    contrast: -12,
+    brightness: 6,
+    saturation: -16,
+    highlights: -16,
+    shadows: 24,
+    shadowsWheel: Np3ColorWheel(hueDegrees: 192, chroma: 10, brightness: 4),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 46, chroma: 10, brightness: 0),
+    gradingBlending: 52,
+  );
+
+  static const NikonNp3Recipe _hasselbladXpanRecipe = NikonNp3Recipe(
+    name: '哈苏 XPan 电影',
+    description: '电影宽画幅青蓝暗部 + 通透肤色光影',
+    contrast: 12,
+    brightness: 2,
+    saturation: 4,
+    highlights: -10,
+    shadows: 10,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'cyan': Np3ColorChannelAdj(hue: -6, chroma: 12, brightness: 4),
+      'orange': Np3ColorChannelAdj(hue: 4, chroma: 6, brightness: 6),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 205, chroma: 14, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 40, chroma: 10, brightness: 2),
+    gradingBlending: 50,
+  );
+
+  static const NikonNp3Recipe _hasselbladPortraitRecipe = NikonNp3Recipe(
+    name: '哈苏柔和人像',
+    description: 'HNCS 通透肤色过渡 + 高光柔滑收敛',
+    contrast: -4,
+    brightness: 4,
+    saturation: 4,
+    highlights: -14,
+    shadows: 16,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'orange': Np3ColorChannelAdj(hue: 2, chroma: 6, brightness: 12),
+      'red': Np3ColorChannelAdj(hue: 4, chroma: 4, brightness: 6),
+    },
+    highlightsWheel: Np3ColorWheel(hueDegrees: 38, chroma: 8, brightness: 2),
+    gradingBlending: 42,
+  );
+
+  static const NikonNp3Recipe _canonPortraitPinkRecipe = NikonNp3Recipe(
+    name: '佳能粉嫩人像',
+    description: 'Canon 标志性粉嫩通透白皙肤色与蓝调天空',
+    contrast: -6,
+    brightness: 6,
+    saturation: 4,
+    highlights: -16,
+    shadows: 20,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: 4, chroma: 6, brightness: 10),
+      'orange': Np3ColorChannelAdj(hue: 6, chroma: 8, brightness: 18),
+      'blue': Np3ColorChannelAdj(hue: -6, chroma: 10, brightness: 4),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 196, chroma: 8, brightness: 2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 34, chroma: 10, brightness: 2),
+    gradingBlending: 46,
+  );
+
+  static const NikonNp3Recipe _canonEosCyanRecipe = NikonNp3Recipe(
+    name: '佳能日系青蓝',
+    description: 'Canon 清新糖水片 · 青蓝亮部通透肤质',
+    contrast: -8,
+    brightness: 6,
+    saturation: -4,
+    highlights: -14,
+    shadows: 22,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'cyan': Np3ColorChannelAdj(hue: -4, chroma: 14, brightness: 8),
+      'blue': Np3ColorChannelAdj(hue: -10, chroma: 12, brightness: 8),
+      'orange': Np3ColorChannelAdj(hue: 4, chroma: -4, brightness: 14),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 190, chroma: 10, brightness: 2),
+    gradingBlending: 44,
+  );
+
   static final List<ColorFilterPreset> _cachedAll = _buildAll();
 
   static List<ColorFilterPreset> _buildAll() {
     final natureLinks = ColorFilterPreset(
       id: 'nature_by_links',
       name: 'Nature by Links',
-      subtitle: '尼康云创 · Links 自然风光 (Z5可用)',
+      subtitle: '尼康云创 · Links 自然风光',
       category: '尼康云创',
-      accentHex: 0xFFFFD100,
+      sourceBrand: CameraBrand.nikon,
+      accentHex: 0xFFFFE600,
       lut: natureByLinksRecipe.compileToCubeLut(size: 11),
     );
     final linksCoastal = ColorFilterPreset(
@@ -558,6 +739,7 @@ abstract final class BuiltInFilterPresets {
       name: 'Links 滨海青调',
       subtitle: '尼康云创风 · 清透青蓝空气感',
       category: '尼康云创',
+      sourceBrand: CameraBrand.nikon,
       accentHex: 0xFF2DD4BF,
       lut: _linksCoastalRecipe.compileToCubeLut(size: 11),
     );
@@ -566,6 +748,7 @@ abstract final class BuiltInFilterPresets {
       name: '云创·日系负片',
       subtitle: 'Nikon Cloud · 柔和高光空气感',
       category: '尼康云创',
+      sourceBrand: CameraBrand.nikon,
       accentHex: 0xFF38BDF8,
       lut: _nikonCloudFilmRecipe.compileToCubeLut(size: 11),
     );
@@ -574,18 +757,105 @@ abstract final class BuiltInFilterPresets {
       name: '云创·浓郁人像',
       subtitle: 'Nikon Cloud · 奶油柔和肤色',
       category: '尼康云创',
+      sourceBrand: CameraBrand.nikon,
       accentHex: 0xFFF5B731,
       lut: _nikonRichPortraitRecipe.compileToCubeLut(size: 11),
+    );
+
+    final fujiClassicNeg = ColorFilterPreset(
+      id: 'fuji_classic_neg',
+      name: '富士 Classic Neg',
+      subtitle: '高反差经典负片 · 青红撞色',
+      category: '富士胶片',
+      sourceBrand: CameraBrand.fujifilm,
+      accentHex: 0xFF00A86B,
+      lut: _fujiClassicNegRecipe.compileToCubeLut(size: 11),
+    );
+    final fujiVelvia = ColorFilterPreset(
+      id: 'fuji_velvia',
+      name: '富士 Velvia',
+      subtitle: '浓郁风光反转片配色',
+      category: '富士胶片',
+      sourceBrand: CameraBrand.fujifilm,
+      accentHex: 0xFF00A86B,
+      lut: _fujiVelviaRecipe.compileToCubeLut(size: 11),
+    );
+
+    final sonyFl = ColorFilterPreset(
+      id: 'sony_fl_film',
+      name: '索尼 FL 胶片',
+      subtitle: 'Sony 创意外观 FL · 冷调胶片',
+      category: '索尼创意',
+      sourceBrand: CameraBrand.sony,
+      accentHex: 0xFFF26522,
+      lut: _sonyFlFilmRecipe.compileToCubeLut(size: 11),
+    );
+    final sonyIn = ColorFilterPreset(
+      id: 'sony_in_matte',
+      name: '索尼 IN 拍立得',
+      subtitle: 'Sony 创意外观 IN · 空气雾感',
+      category: '索尼创意',
+      sourceBrand: CameraBrand.sony,
+      accentHex: 0xFFF26522,
+      lut: _sonyInMatteRecipe.compileToCubeLut(size: 11),
+    );
+
+    final hasselbladXpan = ColorFilterPreset(
+      id: 'hasselblad_xpan',
+      name: '哈苏 XPan 电影',
+      subtitle: '宽画幅青蓝暗部电影感',
+      category: '哈苏自然',
+      sourceBrand: CameraBrand.hasselblad,
+      accentHex: 0xFFFF5A1F,
+      lut: _hasselbladXpanRecipe.compileToCubeLut(size: 11),
+    );
+    final hasselbladPortrait = ColorFilterPreset(
+      id: 'hasselblad_portrait',
+      name: '哈苏柔和人像',
+      subtitle: 'HNCS 柔和通透人像过渡',
+      category: '哈苏自然',
+      sourceBrand: CameraBrand.hasselblad,
+      accentHex: 0xFFFF5A1F,
+      lut: _hasselbladPortraitRecipe.compileToCubeLut(size: 11),
+    );
+
+    final canonPortraitPink = ColorFilterPreset(
+      id: 'canon_portrait_pink',
+      name: '佳能粉嫩人像',
+      subtitle: '白皙透亮粉嫩肤色风格',
+      category: '佳能人像',
+      sourceBrand: CameraBrand.canon,
+      accentHex: 0xFFE01E26,
+      lut: _canonPortraitPinkRecipe.compileToCubeLut(size: 11),
+    );
+    final canonEosCyan = ColorFilterPreset(
+      id: 'canon_eos_cyan',
+      name: '佳能日系青蓝',
+      subtitle: '日系清新通透蓝调风格',
+      category: '佳能人像',
+      sourceBrand: CameraBrand.canon,
+      accentHex: 0xFFE01E26,
+      lut: _canonEosCyanRecipe.compileToCubeLut(size: 11),
     );
 
     return <ColorFilterPreset>[
       original,
       natureLinks,
+      fujiClassicNeg,
+      sonyFl,
+      hncs,
+      canonPortraitPink,
       linksCoastal,
       cloudFilm,
       richPortrait,
-      hncs,
       classicChrome,
+      fujiVelvia,
+      fujiAcros,
+      sonyIn,
+      sonyVivid2,
+      hasselbladXpan,
+      hasselbladPortrait,
+      canonEosCyan,
       portra400,
       kodakGold,
       cinestill800t,

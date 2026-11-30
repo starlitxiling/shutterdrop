@@ -495,6 +495,7 @@ class CameraSessionController extends ChangeNotifier {
     required WatermarkStyle style,
     ColorFilterPreset? filterPreset,
     double filterIntensity = 1.0,
+    bool crossBrandMatch = true,
   }) async {
     _isSharing = true;
     _lastShareFeedback = null;
@@ -512,6 +513,7 @@ class CameraSessionController extends ChangeNotifier {
         exif: preview.exif ?? item.exif,
         filterPreset: filterPreset,
         filterIntensity: filterIntensity,
+        crossBrandMatch: crossBrandMatch,
       );
       final hasFilter = filterPreset != null &&
           !filterPreset.isIdentity &&
@@ -543,6 +545,7 @@ class CameraSessionController extends ChangeNotifier {
     required WatermarkStyle style,
     ColorFilterPreset? filterPreset,
     double filterIntensity = 1.0,
+    bool crossBrandMatch = true,
   }) async {
     _isSharing = true;
     notifyListeners();
@@ -559,6 +562,7 @@ class CameraSessionController extends ChangeNotifier {
         exif: preview.exif ?? item.exif,
         filterPreset: filterPreset,
         filterIntensity: filterIntensity,
+        crossBrandMatch: crossBrandMatch,
       );
       final hasFilter = filterPreset != null &&
           !filterPreset.isIdentity &&

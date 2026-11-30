@@ -36,7 +36,7 @@ packages/camera_core + camera_drivers               packages/shutterdrop_native
 | Large RAW Transfer | Holding 200 MB files in Dart `Uint8List` | Chunked streaming directly to disk (`IOSink` / Android `FileOutputStream` / iOS `ICCameraDevice`) |
 | Wireless Push | Proprietary Wi-Fi encryption (Sony/Canon/Nikon) | Built-in RFC 959 FTP Push receiver (`FtpPushReceiverServer`) for 5GHz full-speed auto-push |
 | Brand Switching | Brand conditionals scattered in UI | Single `CameraSession` interface + capability flags (`CameraCapabilities`) |
-| Color Grading & Z5 Cloud Recipes | Nikon Z5 lacks EXPEED 7 Imaging Cloud support | `NikonNp3Parser` decodes binary `.NP3` recipes (8-channel Color Blender + 3-way Color Grading) & compiles into 3D `CubeLut` (`Nature by Links` built in) |
+| Color Grading & Cross-Brand Mixing | Brand color styles locked to specific camera bodies | `NikonNp3Parser` + `XmpPresetParser` + `BuiltInFilterPresets` across all 5 brands (`Nature by Links`, Fuji `Classic Neg`, Sony `FL`, Hasselblad `XPan`, Canon Portrait) with automatic `CrossBrandColorProfile` source-cast neutralization |
 | Stranger / Portrait Sharing | Adding WeChat & compressed transfers | Embedded `dart:io` HTTP Guest Drop server + ISO 18004 QR (`QrCodeMatrix`) + optional Cloudflare Worker 5G relay |
 | Instant Sharing | Manual crop/framing before posting | Live `ExifWatermarkRenderer` (Classic White, Dark Film, Minimal Badge, Original) -> PNG + OS share sheet |
 

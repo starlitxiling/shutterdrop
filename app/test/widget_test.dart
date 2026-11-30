@@ -283,8 +283,21 @@ void main() {
     await tester.tap(hasselbladBtn);
     await tester.pumpAndSettle();
 
-    // 2. Open .3FR preview -> select Nature by Links -> toggle Compare -> import .NP3
+    // 2. Open .3FR preview -> switch to Fuji category -> select Nature by Links -> verify Cross-Brand banner -> import .xmp
     await tester.tap(find.text('B000101.3FR'));
+    await tester.pumpAndSettle();
+
+    final fujiCat = find.byKey(const Key('cat_富士胶片'));
+    await tester.ensureVisible(fujiCat);
+    await tester.pumpAndSettle();
+    await tester.tap(fujiCat);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('flt_fuji_classic_neg')), findsOneWidget);
+
+    final allCat = find.byKey(const Key('cat_全部'));
+    await tester.ensureVisible(allCat);
+    await tester.pumpAndSettle();
+    await tester.tap(allCat);
     await tester.pumpAndSettle();
 
     final linksChip = find.byKey(const Key('flt_nature_by_links'));
@@ -294,6 +307,8 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 250)));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('slider_filter_intensity')), findsOneWidget);
+    expect(find.byKey(const Key('cross_brand_banner')), findsOneWidget);
+    expect(find.byKey(const Key('switch_cross_brand_match')), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('btn_compare_original')));
     await tester.pumpAndSettle();
@@ -306,7 +321,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(importCubeBtn);
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('btn_import_sample_np3')));
+    await tester.tap(find.byKey(const Key('btn_import_sample_xmp')));
     await tester.runAsync(() async {
       for (var i = 0; i < 40 && filters.customPresets.isEmpty; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 50));

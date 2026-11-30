@@ -57,8 +57,10 @@ class FilterLibraryController extends ChangeNotifier {
   final List<_StoredLutRecord> _storedRecords = <_StoredLutRecord>[];
 
   String _activeId = BuiltInFilterPresets.original.id;
+  String _selectedCategory = '全部';
   double _intensity = 1.0;
   bool _applyFilterOnExport = true;
+  bool _crossBrandMatch = true;
   bool _loaded = false;
   String? _lastError;
 
@@ -67,8 +69,20 @@ class FilterLibraryController extends ChangeNotifier {
         ..._customPresets,
       ];
 
+  List<ColorFilterPreset> get filteredPresets {
+    if (_selectedCategory == '全部') return presets;
+    final list = presets.where((p) {
+      if (p.id == BuiltInFilterPresets.original.id) return true;
+      if (_selectedCategory == '自定义') return p.isCustom;
+      return p.category == _selectedCategory;
+    }).toList(growable: false);
+    return list;
+  }
+
   List<ColorFilterPreset> get customPresets =>
       List<ColorFilterPreset>.unmodifiable(_customPresets);
+
+  String get selectedCategory => _selectedCategory;
 
   ColorFilterPreset get activePreset {
     for (final p in presets) {
@@ -79,6 +93,7 @@ class FilterLibraryController extends ChangeNotifier {
 
   double get intensity => _intensity;
   bool get applyFilterOnExport => _applyFilterOnExport;
+  bool get crossBrandMatch => _crossBrandMatch;
   String? get lastError => _lastError;
 
   ColorFilterPreset? get exportPreset =>
@@ -124,6 +139,11 @@ class FilterLibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setSelectedCategory(String category) {
+    _selectedCategory = category;
+    notifyListeners();
+  }
+
   void setIntensity(double value) {
     _intensity = value.clamp(0.0, 1.0);
     notifyListeners();
@@ -131,6 +151,11 @@ class FilterLibraryController extends ChangeNotifier {
 
   void setApplyFilterOnExport(bool value) {
     _applyFilterOnExport = value;
+    notifyListeners();
+  }
+
+  void setCrossBrandMatch(bool value) {
+    _crossBrandMatch = value;
     notifyListeners();
   }
 
@@ -186,7 +211,7 @@ class FilterLibraryController extends ChangeNotifier {
   Future<ColorFilterPreset?> importFilterFromDevice() async {
     _lastError = null;
     final picked = await _native.pickBinaryFile(
-      extensions: const ['np3', 'cube'],
+      extensions: const ['np3', 'xmp', 'cube'],
     );
     if (picked == null) {
       return null;
@@ -194,14 +219,76 @@ class FilterLibraryController extends ChangeNotifier {
     if (NikonNp3Parser.looksLikeNp3(picked.bytes, filename: picked.filename)) {
       return importNp3Bytes(picked.bytes, filename: picked.filename);
     }
+    if (XmpPresetParser.looksLikeXmp(picked.bytes, filename: picked.filename)) {
+      try {
+        final xmlText = utf8.decode(picked.bytes);
+        return importXmpText(xmlText, filename: picked.filename);
+      } catch (e) {
+        _lastError = '解析 Lightroom .xmp 失败: $e';
+        notifyListeners();
+        return null;
+      }
+    }
     try {
       final text = utf8.decode(picked.bytes);
       return importCubeText(text, filename: picked.filename);
     } catch (e) {
-      _lastError = '无法识别该滤镜文件（支持 .NP3 与 .cube）: $e';
+      _lastError = '无法识别该滤镜文件（支持 .NP3 / .xmp / .cube）: $e';
       notifyListeners();
       return null;
     }
+  }
+
+  Future<ColorFilterPreset?> importXmpText(
+    String xmlText, {
+    String? customName,
+    String? filename,
+  }) async {
+    _lastError = null;
+    try {
+      final recipe = XmpPresetParser.parse(xmlText, fallbackName: filename);
+      final lut = recipe.compileToCubeLut(size: 13);
+      final cubeText = lut.toCubeText();
+      final cleanName = (customName != null && customName.trim().isNotEmpty)
+          ? customName.trim()
+          : recipe.name;
+      final id = 'xmp_${DateTime.now().microsecondsSinceEpoch}';
+      const subtitle = 'Lightroom .XMP · 全品牌通用';
+
+      final preset = ColorFilterPreset(
+        id: id,
+        name: cleanName,
+        subtitle: subtitle,
+        category: '自定义',
+        isCustom: true,
+        lut: lut,
+        accentHex: 0xFF38BDF8,
+      );
+      _customPresets.add(preset);
+      _storedRecords.add(
+        _StoredLutRecord(
+          id: id,
+          name: cleanName,
+          subtitle: subtitle,
+          cubeText: cubeText,
+        ),
+      );
+      _activeId = id;
+      notifyListeners();
+      await _persist();
+      return preset;
+    } catch (e) {
+      _lastError = '解析 Lightroom .xmp 失败: $e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<ColorFilterPreset?> importSampleXmpCanonPortrait() {
+    return importXmpText(
+      XmpPresetParser.sampleCanonPortraitXmpText(),
+      filename: 'Canon_Portrait.xmp',
+    );
   }
 
   Future<ColorFilterPreset?> importNp3Bytes(

@@ -1,3 +1,4 @@
+import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
 import '../state/filter_library_controller.dart';
@@ -49,7 +50,7 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                     const SizedBox(width: 8),
                     const Expanded(
                       child: Text(
-                        '导入尼康云创 .NP3 / .cube 滤镜',
+                        '导入多品牌滤镜（.NP3 / .xmp / .cube）',
                         style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                       ),
                     ),
@@ -61,7 +62,7 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                 ),
                 const SizedBox(height: 6),
                 const Text(
-                  '支持尼康云创 .NP3（灵活色彩优化校准）及 Adobe .cube 1D/3D LUT，老款尼康 Z5 及各品牌相机照片均可直接使用 Links 等云创预设。',
+                  '支持尼康云创 .NP3、Lightroom/ACR .xmp 预设及 Adobe .cube 3D LUT；开启跨品牌底色校准后，五大品牌相机可自由互用滤镜。',
                   style: TextStyle(
                     fontSize: 12,
                     color: ShutterDropColors.textSecondary,
@@ -85,7 +86,7 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                           }
                         },
                   icon: const Icon(Icons.folder_open),
-                  label: const Text('从手机选择 .NP3 或 .cube 文件（Android / iOS）'),
+                  label: const Text('从手机选择 .NP3 / .xmp / .cube 文件'),
                 ),
 
                 const SizedBox(height: 8),
@@ -101,6 +102,21 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                   },
                   icon: const Icon(Icons.wb_sunny_outlined, size: 17),
                   label: const Text('载入示例 .NP3: Nature by Links（尼康云创）'),
+                ),
+
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  key: const Key('btn_import_sample_xmp'),
+                  onPressed: () async {
+                    final nav = Navigator.of(context);
+                    final preset = await widget.filterController
+                        .importSampleXmpCanonPortrait();
+                    if (preset != null && mounted) {
+                      nav.pop(preset.id);
+                    }
+                  },
+                  icon: const Icon(Icons.face_retouching_natural, size: 17),
+                  label: const Text('载入示例 .xmp: Canon 日系粉嫩人像'),
                 ),
 
                 const SizedBox(height: 8),
@@ -142,7 +158,7 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                 const Divider(color: ShutterDropColors.border),
                 const SizedBox(height: 10),
                 const Text(
-                  '或直接粘贴 .cube 文件内容',
+                  '或直接粘贴 .xmp / .cube 文件内容（自动识别格式）',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -153,7 +169,7 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                 TextField(
                   controller: _nameController,
                   decoration: const InputDecoration(
-                    labelText: '滤镜名称（留空则读取 TITLE）',
+                    labelText: '滤镜名称（留空则读取文件内名称）',
                     hintText: '例如：Fujifilm 胶片模拟',
                   ),
                 ),
@@ -164,8 +180,8 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                   maxLines: 5,
                   style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
                   decoration: const InputDecoration(
-                    labelText: '.cube LUT 文本',
-                    hintText: 'TITLE "My LUT"\nLUT_3D_SIZE 17\n0.0 0.0 0.0\n...',
+                    labelText: '.xmp XML 或 .cube LUT 文本',
+                    hintText: 'TITLE "My LUT"\nLUT_3D_SIZE 17\n...',
                     alignLabelWithHint: true,
                   ),
                 ),
@@ -186,16 +202,26 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                   key: const Key('btn_parse_paste_cube'),
                   onPressed: () async {
                     final nav = Navigator.of(context);
-                    final preset = await widget.filterController.importCubeText(
-                      _cubeController.text,
-                      customName: _nameController.text,
-                    );
+                    final raw = _cubeController.text;
+                    final isXmp = raw.contains('<x:xmpmeta') || raw.contains('crs:');
+                    final ColorFilterPreset? preset;
+                    if (isXmp) {
+                      preset = await widget.filterController.importXmpText(
+                        raw,
+                        customName: _nameController.text,
+                      );
+                    } else {
+                      preset = await widget.filterController.importCubeText(
+                        raw,
+                        customName: _nameController.text,
+                      );
+                    }
                     if (preset != null && mounted) {
                       nav.pop(preset.id);
                     }
                   },
                   icon: const Icon(Icons.check),
-                  label: const Text('解析并应用自定义 LUT'),
+                  label: const Text('解析并应用自定义滤镜'),
                 ),
               ],
             ),

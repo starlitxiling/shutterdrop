@@ -167,6 +167,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                 filterPreset: activeFilter,
                                 filterIntensity: flt.intensity,
                                 showOriginal: _compareOriginal,
+                                crossBrandMatch: flt.crossBrandMatch,
                               ),
                               if (_compareOriginal)
                                 Positioned(
@@ -229,7 +230,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                   children: [
                     const Expanded(
                       child: Text(
-                        '尼康云创 / 胶片 / .cube 滤镜（长按对比原图）',
+                        '多品牌滤镜库（可跨品牌混用 · 长按对比原图）',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -250,8 +251,26 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
+                    children: BuiltInFilterPresets.categories.map((cat) {
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ChoiceChip(
+                          key: Key('cat_$cat'),
+                          label: Text(cat),
+                          visualDensity: VisualDensity.compact,
+                          selected: flt.selectedCategory == cat,
+                          onSelected: (_) => flt.setSelectedCategory(cat),
+                        ),
+                      );
+                    }).toList(growable: false),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
                     children: [
-                      ...flt.presets.map((preset) {
+                      ...flt.filteredPresets.map((preset) {
                         return Padding(
                           padding: const EdgeInsets.only(right: 6),
                           child: ChoiceChip(
@@ -265,7 +284,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                       ActionChip(
                         key: const Key('btn_import_cube_in_preview'),
                         avatar: const Icon(Icons.add, size: 15),
-                        label: const Text('导入 .NP3/.cube'),
+                        label: const Text('导入 .NP3/.xmp/.cube'),
                         onPressed: () {
                           showDialog<String?>(
                             context: context,
@@ -277,6 +296,68 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                     ],
                   ),
                 ),
+
+                if (activeFilter.sourceBrand != null &&
+                    cam.activeBrand != CameraBrand.generic &&
+                    activeFilter.sourceBrand != cam.activeBrand) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    key: const Key('cross_brand_banner'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: ShutterDropColors.cyan.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: ShutterDropColors.cyan.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.auto_fix_high,
+                          size: 16,
+                          color: ShutterDropColors.cyan,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '跨品牌混用 · ${cam.activeBrand.englishName} → ${activeFilter.sourceBrand!.englishName}',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: ShutterDropColors.cyan,
+                                ),
+                              ),
+                              Text(
+                                flt.crossBrandMatch
+                                    ? CrossBrandColorProfile.describeCompatibility(
+                                        sourceBrand: cam.activeBrand,
+                                        targetBrand: activeFilter.sourceBrand!,
+                                      )
+                                    : '已关闭底色校准，直接套用目标品牌曲线',
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  color: ShutterDropColors.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Switch(
+                          key: const Key('switch_cross_brand_match'),
+                          value: flt.crossBrandMatch,
+                          onChanged: flt.setCrossBrandMatch,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
 
                 if (!activeFilter.isIdentity) ...[
                   const SizedBox(height: 6),
@@ -416,6 +497,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                     style: _watermarkStyle,
                                     filterPreset: flt.exportPreset,
                                     filterIntensity: flt.intensity,
+                                    crossBrandMatch: flt.crossBrandMatch,
                                   );
                                   if (mounted) {
                                     setState(() => _shareFeedback = msg);
@@ -450,6 +532,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                     style: _watermarkStyle,
                                     filterPreset: flt.exportPreset,
                                     filterIntensity: flt.intensity,
+                                    crossBrandMatch: flt.crossBrandMatch,
                                   );
                                   if (mounted) {
                                     setState(() => _shareFeedback = msg);

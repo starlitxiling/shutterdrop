@@ -36,17 +36,29 @@ abstract final class PhotoFilterEngine {
     return ColorFilter.matrix(blendColorMatrix(preset.colorMatrix!, intensity));
   }
 
-  /// Renders [sourceImageBytes] through [preset] at [intensity] into PNG bytes.
+  /// Renders [sourceImageBytes] through [preset] at [intensity] into PNG bytes,
+  /// optionally applying cross-brand source neutralization first.
   static Future<Uint8List> renderFilteredPng({
     required Uint8List sourceImageBytes,
     required ColorFilterPreset preset,
     double intensity = 1.0,
     int? maxPreviewWidth,
+    CameraBrand? sourceCameraBrand,
+    bool crossBrandMatch = true,
   }) async {
     final t = intensity.clamp(0.0, 1.0);
     if (preset.isIdentity || t <= 0.001) {
       return sourceImageBytes;
     }
+
+    final neutralize = (crossBrandMatch &&
+            sourceCameraBrand != null &&
+            preset.sourceBrand != null)
+        ? CrossBrandColorProfile.neutralizationMatrix(
+            sourceBrand: sourceCameraBrand,
+            targetBrand: preset.sourceBrand!,
+          )
+        : null;
 
     final decoded = await _decodeUiImage(
       sourceImageBytes,
@@ -59,6 +71,9 @@ abstract final class PhotoFilterEngine {
         if (rawData == null) return sourceImageBytes;
 
         final rgba = Uint8List.fromList(rawData.buffer.asUint8List());
+        if (neutralize != null) {
+          CrossBrandColorProfile.applyMatrixToRgbaInPlace(rgba, neutralize);
+        }
         preset.lut!.applyToRgbaInPlace(rgba, intensity: t);
 
         final lutImage = await _decodeFromRgba(
@@ -78,6 +93,27 @@ abstract final class PhotoFilterEngine {
       final matrix = blendColorMatrix(preset.colorMatrix!, t);
       final w = decoded.width.toDouble();
       final h = decoded.height.toDouble();
+      if (neutralize != null) {
+        final rawData =
+            await decoded.toByteData(format: ui.ImageByteFormat.rawRgba);
+        if (rawData != null) {
+          final rgba = Uint8List.fromList(rawData.buffer.asUint8List());
+          CrossBrandColorProfile.applyMatrixToRgbaInPlace(rgba, neutralize);
+          CrossBrandColorProfile.applyMatrixToRgbaInPlace(rgba, matrix);
+          final outImg = await _decodeFromRgba(
+            rgba,
+            width: decoded.width,
+            height: decoded.height,
+          );
+          try {
+            final png = await outImg.toByteData(format: ui.ImageByteFormat.png);
+            return png?.buffer.asUint8List() ?? sourceImageBytes;
+          } finally {
+            outImg.dispose();
+          }
+        }
+      }
+
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
       canvas.drawImage(
@@ -139,6 +175,8 @@ class FilteredPhotoPreview extends StatefulWidget {
     required this.preset,
     this.intensity = 1.0,
     this.showOriginal = false,
+    this.sourceCameraBrand,
+    this.crossBrandMatch = true,
     this.fit = BoxFit.contain,
     this.borderRadius = BorderRadius.zero,
   });
@@ -147,6 +185,8 @@ class FilteredPhotoPreview extends StatefulWidget {
   final ColorFilterPreset preset;
   final double intensity;
   final bool showOriginal;
+  final CameraBrand? sourceCameraBrand;
+  final bool crossBrandMatch;
   final BoxFit fit;
   final BorderRadius borderRadius;
 
@@ -161,7 +201,10 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
 
   String _cacheKeyFor(ColorFilterPreset preset, double intensity) {
     final bucket = (intensity * 20).round();
-    return '${preset.id}_$bucket';
+    final crossTag = widget.crossBrandMatch
+        ? (widget.sourceCameraBrand?.name ?? 'none')
+        : 'raw';
+    return '${preset.id}_${bucket}_$crossTag';
   }
 
   @override
@@ -179,6 +222,8 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
     }
     if (oldWidget.preset.id != widget.preset.id ||
         (oldWidget.intensity - widget.intensity).abs() > 0.02 ||
+        oldWidget.sourceCameraBrand != widget.sourceCameraBrand ||
+        oldWidget.crossBrandMatch != widget.crossBrandMatch ||
         oldWidget.imageBytes != widget.imageBytes) {
       _maybeRenderLut();
     }
@@ -201,6 +246,8 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
       preset: widget.preset,
       intensity: widget.intensity,
       maxPreviewWidth: 720,
+      sourceCameraBrand: widget.sourceCameraBrand,
+      crossBrandMatch: widget.crossBrandMatch,
     );
     if (!mounted) return;
     _lutCache[key] = rendered;
@@ -234,15 +281,30 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
       widget.intensity,
     );
     if (fastFilter != null) {
+      final neutralize = (widget.crossBrandMatch &&
+              widget.sourceCameraBrand != null &&
+              widget.preset.sourceBrand != null)
+          ? CrossBrandColorProfile.neutralizationMatrix(
+              sourceBrand: widget.sourceCameraBrand!,
+              targetBrand: widget.preset.sourceBrand!,
+            )
+          : null;
+      Widget img = Image.memory(
+        widget.imageBytes,
+        fit: widget.fit,
+        gaplessPlayback: true,
+      );
+      if (neutralize != null) {
+        img = ColorFiltered(
+          colorFilter: ColorFilter.matrix(neutralize),
+          child: img,
+        );
+      }
       return ClipRRect(
         borderRadius: widget.borderRadius,
         child: ColorFiltered(
           colorFilter: fastFilter,
-          child: Image.memory(
-            widget.imageBytes,
-            fit: widget.fit,
-            gaplessPlayback: true,
-          ),
+          child: img,
         ),
       );
     }

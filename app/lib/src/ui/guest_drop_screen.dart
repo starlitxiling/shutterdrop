@@ -497,7 +497,7 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
                 const SizedBox(width: 8),
                 const Expanded(
                   child: Text(
-                    '尼康云创 (.NP3) 与 .cube LUT 滤镜库',
+                    '五品牌色彩预设 (.NP3 / .xmp / .cube)',
                     style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                   ),
                 ),
@@ -510,7 +510,7 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
                     );
                   },
                   icon: const Icon(Icons.add, size: 16),
-                  label: const Text('导入 .NP3/.cube'),
+                  label: const Text('导入滤镜'),
                 ),
               ],
             ),
@@ -518,7 +518,24 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
-                children: flt.presets.map((preset) {
+                children: BuiltInFilterPresets.categories.map((cat) {
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      label: Text(cat),
+                      visualDensity: VisualDensity.compact,
+                      selected: flt.selectedCategory == cat,
+                      onSelected: (_) => flt.setSelectedCategory(cat),
+                    ),
+                  );
+                }).toList(growable: false),
+              ),
+            ),
+            const SizedBox(height: 6),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: flt.filteredPresets.map((preset) {
                   final selected = flt.activePreset.id == preset.id;
                   return Padding(
                     padding: const EdgeInsets.only(right: 6),
