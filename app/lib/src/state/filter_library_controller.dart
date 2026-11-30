@@ -74,6 +74,14 @@ class FilterLibraryController extends ChangeNotifier {
     final list = presets.where((p) {
       if (p.id == BuiltInFilterPresets.original.id) return true;
       if (_selectedCategory == '自定义') return p.isCustom;
+      if (_selectedCategory == '大师·拍景') {
+        return p.category == '大师·拍景' || p.id == 'nature_by_links';
+      }
+      if (_selectedCategory == '大师·拍人') {
+        return p.category == '大师·拍人' ||
+            p.id == 'canon_portrait_pink' ||
+            p.id == 'hasselblad_portrait';
+      }
       return p.category == _selectedCategory;
     }).toList(growable: false);
     return list;

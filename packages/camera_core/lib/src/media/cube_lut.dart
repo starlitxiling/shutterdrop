@@ -350,38 +350,63 @@ class CubeLut {
   }
 }
 
-/// Filter preset backed by either a GPU-fast 4x5 color matrix or a `.cube` LUT.
+/// Filter preset backed by a GPU-fast 4x5 color matrix, direct [CubeLut],
+/// or a compact parametric [NikonNp3Recipe] compiled lazily into a 3D LUT on first use.
 class ColorFilterPreset {
   const ColorFilterPreset({
     required this.id,
     required this.name,
     required this.subtitle,
     required this.category,
+    this.sceneTag,
     this.sourceBrand,
     this.isCustom = false,
     this.colorMatrix,
-    this.lut,
+    CubeLut? lut,
+    this.recipe,
+    this.recipeLutSize = 11,
     this.accentHex = 0xFFFF6B35,
-  });
+  }) : _directLut = lut;
+
+  static final Map<String, CubeLut> _lazyLutCache = <String, CubeLut>{};
 
   final String id;
   final String name;
   final String subtitle;
   final String category;
 
+  /// Optional scene badge such as `'拍景'`, `'拍人'`, or `'景&人'`.
+  final String? sceneTag;
+
   /// Native camera brand for cross-brand color science adaptation (`null` = universal).
   final CameraBrand? sourceBrand;
   final bool isCustom;
   final List<double>? colorMatrix;
-  final CubeLut? lut;
+  final CubeLut? _directLut;
+  final NikonNp3Recipe? recipe;
+  final int recipeLutSize;
   final int accentHex;
 
-  bool get isIdentity => colorMatrix == null && lut == null;
+  /// Lazily compiles and caches 3D LUTs from compact [recipe] structs on first access.
+  CubeLut? get lut {
+    if (_directLut != null) return _directLut;
+    final r = recipe;
+    if (r == null) return null;
+    return _lazyLutCache.putIfAbsent(
+      id,
+      () => r.compileToCubeLut(size: recipeLutSize),
+    );
+  }
+
+  bool get isIdentity =>
+      colorMatrix == null && _directLut == null && recipe == null;
 }
 
 abstract final class BuiltInFilterPresets {
   static const List<String> categories = <String>[
     '全部',
+    '大师·拍景',
+    '大师·拍人',
     '尼康云创',
     '富士胶片',
     '索尼创意',
@@ -722,148 +747,371 @@ abstract final class BuiltInFilterPresets {
     gradingBlending: 44,
   );
 
-  static final List<ColorFilterPreset> _cachedAll = _buildAll();
+  // --- Master Photographer Presets: Landscape / Street ('大师·拍景') ---
 
-  static List<ColorFilterPreset> _buildAll() {
-    final natureLinks = ColorFilterPreset(
+  static const NikonNp3Recipe _wkwRecipe = NikonNp3Recipe(
+    name: '王家卫 · 港风霓虹',
+    description: '浓郁翡翠暗部 + 暧昧暖琥珀高光 · 王家卫电影氛围',
+    contrast: 18,
+    brightness: -2,
+    saturation: 8,
+    highlights: -8,
+    shadows: -4,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'green': Np3ColorChannelAdj(hue: -14, chroma: 14, brightness: 4),
+      'yellow': Np3ColorChannelAdj(hue: -6, chroma: 16, brightness: 4),
+      'red': Np3ColorChannelAdj(hue: 4, chroma: 12, brightness: -2),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 158, chroma: 22, brightness: -4),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 42, chroma: 18, brightness: 2),
+    gradingBlending: 62,
+  );
+
+  static const NikonNp3Recipe _wesRecipe = NikonNp3Recipe(
+    name: '韦斯安德森 · 童话粉彩',
+    description: '对称童话配色 · 奶油暖黄与马卡龙青蓝',
+    contrast: -4,
+    brightness: 6,
+    saturation: 6,
+    highlights: -14,
+    shadows: 22,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'yellow': Np3ColorChannelAdj(hue: -8, chroma: 12, brightness: 12),
+      'cyan': Np3ColorChannelAdj(hue: -10, chroma: 14, brightness: 10),
+      'red': Np3ColorChannelAdj(hue: 8, chroma: 8, brightness: 6),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 186, chroma: 10, brightness: 4),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 48, chroma: 14, brightness: 2),
+    gradingBlending: 54,
+  );
+
+  static const NikonNp3Recipe _adamsRecipe = NikonNp3Recipe(
+    name: '亚当斯 · 区域黑白',
+    description: '安塞尔·亚当斯风光 Zone System 高动态范围银盐黑白',
+    contrast: 28,
+    brightness: -2,
+    saturation: -100,
+    highlights: -10,
+    shadows: -12,
+  );
+
+  static const NikonNp3Recipe _saulLeiterRecipe = NikonNp3Recipe(
+    name: '索尔莱特 · 雨夜街头',
+    description: '街头色彩诗意 · 醒目朱红点缀与沉静冷青阴影',
+    contrast: 12,
+    brightness: -4,
+    saturation: -6,
+    highlights: -12,
+    shadows: -6,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: -4, chroma: 24, brightness: 4),
+      'orange': Np3ColorChannelAdj(hue: 4, chroma: 12, brightness: 4),
+      'green': Np3ColorChannelAdj(hue: 12, chroma: -22, brightness: -8),
+      'blue': Np3ColorChannelAdj(hue: -6, chroma: -10, brightness: -6),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 198, chroma: 16, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 36, chroma: 10, brightness: 0),
+    gradingBlending: 58,
+  );
+
+  // --- Master Photographer Presets: Portrait ('大师·拍人') ---
+
+  static const NikonNp3Recipe _hamadaRecipe = NikonNp3Recipe(
+    name: '滨田英明 · 清透日系',
+    description: '柔和粉青蓝空气感 + 清亮通透日系人像与风景',
+    contrast: -10,
+    brightness: 8,
+    saturation: -4,
+    highlights: -18,
+    shadows: 24,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'cyan': Np3ColorChannelAdj(hue: -8, chroma: 14, brightness: 12),
+      'blue': Np3ColorChannelAdj(hue: -12, chroma: 10, brightness: 12),
+      'orange': Np3ColorChannelAdj(hue: 4, chroma: -4, brightness: 14),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 194, chroma: 12, brightness: 4),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 48, chroma: 8, brightness: 2),
+    gradingBlending: 52,
+  );
+
+  static const NikonNp3Recipe _kawauchiRecipe = NikonNp3Recipe(
+    name: '川内伦子 · 柔和光晕',
+    description: '高调柔光梦境 · 微凉青粉光影诗意人像',
+    contrast: -16,
+    brightness: 10,
+    saturation: -10,
+    highlights: -14,
+    shadows: 28,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'magenta': Np3ColorChannelAdj(hue: -6, chroma: 8, brightness: 10),
+      'cyan': Np3ColorChannelAdj(hue: -6, chroma: 10, brightness: 12),
+      'orange': Np3ColorChannelAdj(hue: 2, chroma: -6, brightness: 14),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 210, chroma: 10, brightness: 6),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 32, chroma: 8, brightness: 4),
+    gradingBlending: 46,
+  );
+
+  static const NikonNp3Recipe _lindberghRecipe = NikonNp3Recipe(
+    name: '林德伯格 · 黑白人像',
+    description: '彼得·林德伯格电影银盐质感 · 富有张力的皮肤灰阶',
+    contrast: 20,
+    brightness: 0,
+    saturation: -100,
+    highlights: -8,
+    shadows: 8,
+  );
+
+  static const NikonNp3Recipe _editorialSkinRecipe = NikonNp3Recipe(
+    name: '陈漫 · 杂志瓷肌',
+    description: '高级时装杂志棚拍 · 透亮暖瓷肤色与冷锐暗调反差',
+    contrast: 10,
+    brightness: 4,
+    saturation: 4,
+    highlights: -12,
+    shadows: 10,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'orange': Np3ColorChannelAdj(hue: 4, chroma: 8, brightness: 16),
+      'red': Np3ColorChannelAdj(hue: 4, chroma: 10, brightness: 6),
+      'cyan': Np3ColorChannelAdj(hue: -4, chroma: 8, brightness: -4),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 212, chroma: 12, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 36, chroma: 10, brightness: 4),
+    gradingBlending: 50,
+  );
+
+  static const NikonNp3Recipe _iwaiRecipe = NikonNp3Recipe(
+    name: '岩井俊二 · 青涩日光',
+    description: '青春逆光电影感 · 青蓝发丝光影与通透暖肤',
+    contrast: -8,
+    brightness: 7,
+    saturation: -6,
+    highlights: -16,
+    shadows: 24,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'blue': Np3ColorChannelAdj(hue: -10, chroma: 12, brightness: 10),
+      'green': Np3ColorChannelAdj(hue: 8, chroma: 6, brightness: 8),
+      'orange': Np3ColorChannelAdj(hue: 4, chroma: 2, brightness: 12),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 190, chroma: 14, brightness: 2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 44, chroma: 10, brightness: 2),
+    gradingBlending: 48,
+  );
+
+  static const List<ColorFilterPreset> _allPresets = <ColorFilterPreset>[
+    original,
+    ColorFilterPreset(
       id: 'nature_by_links',
       name: 'Nature by Links',
       subtitle: '尼康云创 · Links 自然风光',
       category: '尼康云创',
+      sceneTag: '拍景',
       sourceBrand: CameraBrand.nikon,
       accentHex: 0xFFFFE600,
-      lut: natureByLinksRecipe.compileToCubeLut(size: 11),
-    );
-    final linksCoastal = ColorFilterPreset(
-      id: 'links_coastal',
-      name: 'Links 滨海青调',
-      subtitle: '尼康云创风 · 清透青蓝空气感',
-      category: '尼康云创',
-      sourceBrand: CameraBrand.nikon,
-      accentHex: 0xFF2DD4BF,
-      lut: _linksCoastalRecipe.compileToCubeLut(size: 11),
-    );
-    final cloudFilm = ColorFilterPreset(
-      id: 'nikon_cloud_film',
-      name: '云创·日系负片',
-      subtitle: 'Nikon Cloud · 柔和高光空气感',
-      category: '尼康云创',
-      sourceBrand: CameraBrand.nikon,
+      recipe: natureByLinksRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_hamada',
+      name: '滨田英明 · 日系清透',
+      subtitle: '清透空气感 · 风景人像通吃',
+      category: '大师·拍人',
+      sceneTag: '景&人',
       accentHex: 0xFF38BDF8,
-      lut: _nikonCloudFilmRecipe.compileToCubeLut(size: 11),
-    );
-    final richPortrait = ColorFilterPreset(
-      id: 'nikon_rich_portrait',
-      name: '云创·浓郁人像',
-      subtitle: 'Nikon Cloud · 奶油柔和肤色',
-      category: '尼康云创',
-      sourceBrand: CameraBrand.nikon,
-      accentHex: 0xFFF5B731,
-      lut: _nikonRichPortraitRecipe.compileToCubeLut(size: 11),
-    );
-
-    final fujiClassicNeg = ColorFilterPreset(
+      recipe: _hamadaRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_wkw',
+      name: '王家卫 · 港风霓虹',
+      subtitle: '翡翠暗部与暧昧钨丝高光',
+      category: '大师·拍景',
+      sceneTag: '拍景',
+      accentHex: 0xFF22C55E,
+      recipe: _wkwRecipe,
+    ),
+    ColorFilterPreset(
       id: 'fuji_classic_neg',
       name: '富士 Classic Neg',
       subtitle: '高反差经典负片 · 青红撞色',
       category: '富士胶片',
+      sceneTag: '景&人',
       sourceBrand: CameraBrand.fujifilm,
       accentHex: 0xFF00A86B,
-      lut: _fujiClassicNegRecipe.compileToCubeLut(size: 11),
-    );
-    final fujiVelvia = ColorFilterPreset(
-      id: 'fuji_velvia',
-      name: '富士 Velvia',
-      subtitle: '浓郁风光反转片配色',
-      category: '富士胶片',
-      sourceBrand: CameraBrand.fujifilm,
-      accentHex: 0xFF00A86B,
-      lut: _fujiVelviaRecipe.compileToCubeLut(size: 11),
-    );
-
-    final sonyFl = ColorFilterPreset(
+      recipe: _fujiClassicNegRecipe,
+    ),
+    ColorFilterPreset(
       id: 'sony_fl_film',
       name: '索尼 FL 胶片',
       subtitle: 'Sony 创意外观 FL · 冷调胶片',
       category: '索尼创意',
+      sceneTag: '拍景',
       sourceBrand: CameraBrand.sony,
       accentHex: 0xFFF26522,
-      lut: _sonyFlFilmRecipe.compileToCubeLut(size: 11),
-    );
-    final sonyIn = ColorFilterPreset(
-      id: 'sony_in_matte',
-      name: '索尼 IN 拍立得',
-      subtitle: 'Sony 创意外观 IN · 空气雾感',
-      category: '索尼创意',
-      sourceBrand: CameraBrand.sony,
-      accentHex: 0xFFF26522,
-      lut: _sonyInMatteRecipe.compileToCubeLut(size: 11),
-    );
-
-    final hasselbladXpan = ColorFilterPreset(
-      id: 'hasselblad_xpan',
-      name: '哈苏 XPan 电影',
-      subtitle: '宽画幅青蓝暗部电影感',
-      category: '哈苏自然',
-      sourceBrand: CameraBrand.hasselblad,
-      accentHex: 0xFFFF5A1F,
-      lut: _hasselbladXpanRecipe.compileToCubeLut(size: 11),
-    );
-    final hasselbladPortrait = ColorFilterPreset(
-      id: 'hasselblad_portrait',
-      name: '哈苏柔和人像',
-      subtitle: 'HNCS 柔和通透人像过渡',
-      category: '哈苏自然',
-      sourceBrand: CameraBrand.hasselblad,
-      accentHex: 0xFFFF5A1F,
-      lut: _hasselbladPortraitRecipe.compileToCubeLut(size: 11),
-    );
-
-    final canonPortraitPink = ColorFilterPreset(
+      recipe: _sonyFlFilmRecipe,
+    ),
+    hncs,
+    ColorFilterPreset(
       id: 'canon_portrait_pink',
       name: '佳能粉嫩人像',
       subtitle: '白皙透亮粉嫩肤色风格',
       category: '佳能人像',
+      sceneTag: '拍人',
       sourceBrand: CameraBrand.canon,
       accentHex: 0xFFE01E26,
-      lut: _canonPortraitPinkRecipe.compileToCubeLut(size: 11),
-    );
-    final canonEosCyan = ColorFilterPreset(
+      recipe: _canonPortraitPinkRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_wes',
+      name: '韦斯安德森 · 粉彩',
+      subtitle: '复古糖果色 · 建筑风光',
+      category: '大师·拍景',
+      sceneTag: '拍景',
+      accentHex: 0xFFF5B731,
+      recipe: _wesRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_adams',
+      name: '亚当斯 · 区域黑白',
+      subtitle: '高动态风光银盐黑白',
+      category: '大师·拍景',
+      sceneTag: '拍景',
+      accentHex: 0xFFE2E8F0,
+      recipe: _adamsRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_saul_leiter',
+      name: '索尔莱特 · 街头色彩',
+      subtitle: '雨夜朱红与冷青诗意扫街',
+      category: '大师·拍景',
+      sceneTag: '拍景',
+      accentHex: 0xFFEF4444,
+      recipe: _saulLeiterRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_kawauchi',
+      name: '川内伦子 · 柔光',
+      subtitle: '高调梦幻清浅粉青光晕',
+      category: '大师·拍人',
+      sceneTag: '拍人',
+      accentHex: 0xFFF472B6,
+      recipe: _kawauchiRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_lindbergh',
+      name: '林德伯格 · 黑白人像',
+      subtitle: '经典时装电影质感单色人像',
+      category: '大师·拍人',
+      sceneTag: '拍人',
+      accentHex: 0xFFCBD5E1,
+      recipe: _lindberghRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_editorial_skin',
+      name: '陈漫 · 杂志瓷肌',
+      subtitle: '透亮暖瓷肤色 + 锐利冷暗部',
+      category: '大师·拍人',
+      sceneTag: '拍人',
+      accentHex: 0xFFFF6B35,
+      recipe: _editorialSkinRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'master_iwai',
+      name: '岩井俊二 · 青涩日光',
+      subtitle: '青春逆光青蓝氛围感人像',
+      category: '大师·拍人',
+      sceneTag: '拍人',
+      accentHex: 0xFF2DD4BF,
+      recipe: _iwaiRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'links_coastal',
+      name: 'Links 滨海青调',
+      subtitle: '尼康云创风 · 清透青蓝空气感',
+      category: '尼康云创',
+      sceneTag: '拍景',
+      sourceBrand: CameraBrand.nikon,
+      accentHex: 0xFF2DD4BF,
+      recipe: _linksCoastalRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'nikon_cloud_film',
+      name: '云创·日系负片',
+      subtitle: 'Nikon Cloud · 柔和高光空气感',
+      category: '尼康云创',
+      sceneTag: '景&人',
+      sourceBrand: CameraBrand.nikon,
+      accentHex: 0xFF38BDF8,
+      recipe: _nikonCloudFilmRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'nikon_rich_portrait',
+      name: '云创·浓郁人像',
+      subtitle: 'Nikon Cloud · 奶油柔和肤色',
+      category: '尼康云创',
+      sceneTag: '拍人',
+      sourceBrand: CameraBrand.nikon,
+      accentHex: 0xFFF5B731,
+      recipe: _nikonRichPortraitRecipe,
+    ),
+    classicChrome,
+    ColorFilterPreset(
+      id: 'fuji_velvia',
+      name: '富士 Velvia',
+      subtitle: '浓郁风光反转片配色',
+      category: '富士胶片',
+      sceneTag: '拍景',
+      sourceBrand: CameraBrand.fujifilm,
+      accentHex: 0xFF00A86B,
+      recipe: _fujiVelviaRecipe,
+    ),
+    fujiAcros,
+    ColorFilterPreset(
+      id: 'sony_in_matte',
+      name: '索尼 IN 拍立得',
+      subtitle: 'Sony 创意外观 IN · 空气雾感',
+      category: '索尼创意',
+      sceneTag: '拍人',
+      sourceBrand: CameraBrand.sony,
+      accentHex: 0xFFF26522,
+      recipe: _sonyInMatteRecipe,
+    ),
+    sonyVivid2,
+    ColorFilterPreset(
+      id: 'hasselblad_xpan',
+      name: '哈苏 XPan 电影',
+      subtitle: '宽画幅青蓝暗部电影感',
+      category: '哈苏自然',
+      sceneTag: '拍景',
+      sourceBrand: CameraBrand.hasselblad,
+      accentHex: 0xFFFF5A1F,
+      recipe: _hasselbladXpanRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'hasselblad_portrait',
+      name: '哈苏柔和人像',
+      subtitle: 'HNCS 柔和通透人像过渡',
+      category: '哈苏自然',
+      sceneTag: '拍人',
+      sourceBrand: CameraBrand.hasselblad,
+      accentHex: 0xFFFF5A1F,
+      recipe: _hasselbladPortraitRecipe,
+    ),
+    ColorFilterPreset(
       id: 'canon_eos_cyan',
       name: '佳能日系青蓝',
       subtitle: '日系清新通透蓝调风格',
       category: '佳能人像',
+      sceneTag: '景&人',
       sourceBrand: CameraBrand.canon,
       accentHex: 0xFFE01E26,
-      lut: _canonEosCyanRecipe.compileToCubeLut(size: 11),
-    );
+      recipe: _canonEosCyanRecipe,
+    ),
+    portra400,
+    kodakGold,
+    cinestill800t,
+    streetMono,
+  ];
 
-    return <ColorFilterPreset>[
-      original,
-      natureLinks,
-      fujiClassicNeg,
-      sonyFl,
-      hncs,
-      canonPortraitPink,
-      linksCoastal,
-      cloudFilm,
-      richPortrait,
-      classicChrome,
-      fujiVelvia,
-      fujiAcros,
-      sonyIn,
-      sonyVivid2,
-      hasselbladXpan,
-      hasselbladPortrait,
-      canonEosCyan,
-      portra400,
-      kodakGold,
-      cinestill800t,
-      streetMono,
-    ];
-  }
-
-  static List<ColorFilterPreset> get all => _cachedAll;
+  static List<ColorFilterPreset> get all => _allPresets;
 
   /// Generates a binary `.NP3` buffer for `Nature by Links` for 1-tap demo import.
   static Uint8List sampleNatureByLinksNp3Bytes() =>

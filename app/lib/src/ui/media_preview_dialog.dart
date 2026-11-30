@@ -210,6 +210,8 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                     '${activeFilter.name} ${(flt.intensity * 100).round()}%',
                                 highlight: true,
                               ),
+                            if (activeFilter.sceneTag != null && !_compareOriginal)
+                              _MetaTag(text: activeFilter.sceneTag!),
                             if (exif?.exposureSummary.isNotEmpty == true)
                               _MetaTag(text: exif!.exposureSummary),
                             if (widget.item.width > 0 &&

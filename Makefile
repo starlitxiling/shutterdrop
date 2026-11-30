@@ -33,7 +33,7 @@ build-apk:
 	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build apk --debug --target-platform android-arm64"
 
 build-apk-release:
-	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build apk --release --target-platform android-arm64"
+	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build apk --release --target-platform android-arm64 --split-debug-info=build/app/outputs/symbols --obfuscate"
 
 build-web:
 	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build web --release --no-web-resources-cdn"

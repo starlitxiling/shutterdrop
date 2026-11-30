@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shutterdrop_native/shutterdrop_native.dart';
 
 import '../share/exif_watermark_renderer.dart';
+import 'ble_gps_controller.dart';
 import 'native_usb_session.dart';
 import 'platform_bridge.dart';
 import 'transfer_ledger.dart';
@@ -25,6 +26,14 @@ enum TransferStatus {
   completed,
   failed,
   cancelled,
+}
+
+enum WakeupPhase {
+  idle,
+  bleWaking,
+  bindingWifi,
+  connectingHighSpeed,
+  ready,
 }
 
 class InstantPreviewData {
@@ -89,6 +98,9 @@ class CameraSessionController extends ChangeNotifier {
   bool _isConnecting = false;
   bool _isLoadingMedia = false;
   bool _isSharing = false;
+  bool _isPowerOffSession = false;
+  WakeupPhase _wakeupPhase = WakeupPhase.idle;
+  String? _wakeupStatusMessage;
   String? _statusError;
   String? _lastShareFeedback;
   String? _localIpAddress;
@@ -120,6 +132,9 @@ class CameraSessionController extends ChangeNotifier {
   bool get isConnecting => _isConnecting;
   bool get isLoadingMedia => _isLoadingMedia;
   bool get isSharing => _isSharing;
+  bool get isPowerOffSession => _isPowerOffSession;
+  WakeupPhase get wakeupPhase => _wakeupPhase;
+  String? get wakeupStatusMessage => _wakeupStatusMessage;
   String? get statusError => _statusError;
   String? get lastShareFeedback => _lastShareFeedback;
   String? get localIpAddress => _localIpAddress;
@@ -351,6 +366,115 @@ class CameraSessionController extends ChangeNotifier {
     return item;
   }
 
+  /// Sends a BLE wakeup pulse to a powered-off camera, then immediately establishes
+  /// a high-speed Wi-Fi TCP session (avoiding slow BLE 2MP transfer).
+  Future<bool> wakePowerOffCameraAndConnect({
+    required CameraBrand brand,
+    required BleGpsController ble,
+    String host = '',
+    int? port,
+    String ssid = '',
+    String passphrase = '',
+    bool simulated = false,
+  }) async {
+    await disconnect();
+    _isConnecting = true;
+    _statusError = null;
+    final profile = PowerOffWakeupCatalog.forBrand(brand);
+
+    try {
+      _wakeupPhase = WakeupPhase.bleWaking;
+      _wakeupStatusMessage = '正在通过 BLE (${profile.wakeupCharacteristicUuid.substring(4, 8)}) 唤醒关机中的 ${brand.displayName} Wi-Fi…';
+      notifyListeners();
+
+      if (simulated) {
+        await ble.connectSimulatedBle();
+        await ble.triggerWifiWakeup(
+          characteristicUuid: profile.wakeupCharacteristicUuid,
+        );
+        _wakeupPhase = WakeupPhase.connectingHighSpeed;
+        _wakeupStatusMessage = 'BLE 唤醒成功，已切换至 ${profile.highSpeedProtocolLabel} 高速直传…';
+        notifyListeners();
+
+        final session = await _simulatorStarter(brand);
+        final ok = await _attachSession(session);
+        if (ok) {
+          _isPowerOffSession = true;
+          _wakeupPhase = WakeupPhase.ready;
+          _wakeupStatusMessage = '关机高速取图已就绪（传完可点「远程休眠」恢复省电待机）';
+        }
+        return ok;
+      }
+
+      if (ble.isConnected) {
+        await ble.triggerWifiWakeup(
+          characteristicUuid: profile.wakeupCharacteristicUuid,
+        );
+      } else {
+        await _native.bleTriggerWifiWakeup(
+          characteristicUuid: profile.wakeupCharacteristicUuid,
+        );
+      }
+
+      if (ssid.trim().isNotEmpty) {
+        _wakeupPhase = WakeupPhase.bindingWifi;
+        _wakeupStatusMessage = '正在连接相机热点 "$ssid"…';
+        notifyListeners();
+        final bound = await _native.bindToCameraWifi(
+          ssid: ssid.trim(),
+          passphrase: passphrase,
+        );
+        if (!bound) {
+          throw StateError('无法绑定到相机 Wi-Fi "$ssid"');
+        }
+      }
+
+      _wakeupPhase = WakeupPhase.connectingHighSpeed;
+      _wakeupStatusMessage = '正在建立 ${profile.highSpeedProtocolLabel} 高速通道…';
+      notifyListeners();
+
+      final protocol = switch (brand) {
+        CameraBrand.nikon => WifiProtocol.nikonPtpIp,
+        CameraBrand.canon => WifiProtocol.canonCcapi,
+        CameraBrand.sony => WifiProtocol.sonyHttp,
+        CameraBrand.fujifilm => WifiProtocol.fujifilmPtpIp,
+        _ => WifiProtocol.nikonPtpIp,
+      };
+      final targetHost = host.trim().isNotEmpty ? host.trim() : protocol.defaultHost;
+      final targetPort = port ?? protocol.defaultPort;
+      final session = await connectWifiCameraSession(
+        protocol: protocol,
+        host: targetHost,
+        port: targetPort,
+      );
+      final ok = await _attachSession(session);
+      if (ok) {
+        _isPowerOffSession = true;
+        _wakeupPhase = WakeupPhase.ready;
+        _wakeupStatusMessage = '关机高速取图已就绪（传完可点「远程休眠」恢复省电待机）';
+      }
+      return ok;
+    } catch (e) {
+      _wakeupPhase = WakeupPhase.idle;
+      _wakeupStatusMessage = null;
+      _statusError = '关机 BLE 唤醒连接失败: $e';
+      await disconnect();
+      return false;
+    } finally {
+      _isConnecting = false;
+      notifyListeners();
+    }
+  }
+
+  /// Cuts the Wi-Fi link after finishing a powered-off transfer so the camera
+  /// drops Wi-Fi radio power and returns to low-energy BLE standby.
+  Future<void> sleepBackAndDisconnect({BleGpsController? ble}) async {
+    final brand = activeBrand;
+    ble?.recordCompanionSleep(brand);
+    _wakeupStatusMessage = '已发送远程休眠信号：Wi-Fi 射频已断开，相机恢复包内省电待机';
+    await disconnect();
+  }
+
   Future<void> disconnect() async {
     _allMedia = const [];
     _storages = const [];
@@ -359,6 +483,8 @@ class CameraSessionController extends ChangeNotifier {
     _largePreviewCache.clear();
     _selectedIds.clear();
     _selectedStorageId = null;
+    _isPowerOffSession = false;
+    _wakeupPhase = WakeupPhase.idle;
 
     final sub = _sessionSub;
     _sessionSub = null;

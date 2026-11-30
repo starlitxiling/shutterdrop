@@ -144,7 +144,7 @@ void main() {
     final ftpPushBtn = find.byKey(const Key('btn_sim_sony_ftp_push'));
     await tester.scrollUntilVisible(
       ftpPushBtn,
-      200,
+      -200,
       scrollable: find.byType(Scrollable).first,
     );
     await Scrollable.ensureVisible(
@@ -268,6 +268,37 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    // 0. Test 5-brand Power-Off BLE Wake-to-Wi-Fi Transfer -> Gallery -> Remote Sleep
+    final powerOffBtn = find.byKey(const Key('btn_sim_power_off_wake'));
+    await tester.scrollUntilVisible(
+      powerOffBtn,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await Scrollable.ensureVisible(
+      tester.element(powerOffBtn),
+      alignment: 0.4,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(powerOffBtn);
+    await tester.pumpAndSettle();
+    expect(cam.isConnected, isTrue);
+    expect(cam.isPowerOffSession, isTrue);
+    expect(
+      ble.logs.any((l) => l.note.contains('BLE Wi-Fi high-speed wakeup')),
+      isTrue,
+    );
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    await tester.dragFrom(const Offset(16, 220), const Offset(0, 720));
+    await tester.pumpAndSettle();
+    await tester.dragFrom(const Offset(16, 220), const Offset(0, 500));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_remote_sleep')));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    expect(cam.isPowerOffSession, isFalse);
+
     // 1. Connect Hasselblad simulator
     final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
     await tester.scrollUntilVisible(
@@ -286,6 +317,20 @@ void main() {
     // 2. Open .3FR preview -> switch to Fuji category -> select Nature by Links -> verify Cross-Brand banner -> import .xmp
     await tester.tap(find.text('B000101.3FR'));
     await tester.pumpAndSettle();
+
+    final masterLandscapeCat = find.byKey(const Key('cat_大师·拍景'));
+    await tester.ensureVisible(masterLandscapeCat);
+    await tester.pumpAndSettle();
+    await tester.tap(masterLandscapeCat);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('flt_master_wkw')), findsOneWidget);
+
+    final masterPortraitCat = find.byKey(const Key('cat_大师·拍人'));
+    await tester.ensureVisible(masterPortraitCat);
+    await tester.pumpAndSettle();
+    await tester.tap(masterPortraitCat);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('flt_master_hamada')), findsOneWidget);
 
     final fujiCat = find.byKey(const Key('cat_富士胶片'));
     await tester.ensureVisible(fujiCat);

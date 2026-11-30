@@ -379,6 +379,19 @@ LUT_1D_SIZE 3
           reason: 'Expected built-in recipe for $brand',
         );
       }
+
+      // Lazy caching returns identical CubeLut instance without startup bloat
+      expect(identical(links.lut, links.lut), isTrue);
+
+      final mastersLandscape = BuiltInFilterPresets.all
+          .where((p) => p.category == '大师·拍景')
+          .toList();
+      final mastersPortrait = BuiltInFilterPresets.all
+          .where((p) => p.category == '大师·拍人')
+          .toList();
+      expect(mastersLandscape.length, greaterThanOrEqualTo(4));
+      expect(mastersPortrait.length, greaterThanOrEqualTo(5));
+      expect(mastersPortrait.first.lut, isNotNull);
     });
 
     test('CrossBrandColorProfile neutralizes source cast & XmpPresetParser parses Lightroom .xmp', () {
@@ -404,6 +417,19 @@ LUT_1D_SIZE 3
       expect(recipe.colorBlender['orange']?.brightness, 18);
       final lut = recipe.compileToCubeLut(size: 9);
       expect(lut.is3d, isTrue);
+
+      for (final b in [
+        CameraBrand.nikon,
+        CameraBrand.sony,
+        CameraBrand.canon,
+        CameraBrand.fujifilm,
+        CameraBrand.hasselblad,
+      ]) {
+        final profile = PowerOffWakeupCatalog.forBrand(b);
+        expect(profile.cameraMenuPath, isNotEmpty);
+        expect(profile.speedNote, isNotEmpty);
+        expect(profile.wakeupCharacteristicUuid, isNotEmpty);
+      }
     });
   });
 }

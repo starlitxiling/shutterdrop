@@ -38,7 +38,8 @@ packages/camera_core + camera_drivers               packages/shutterdrop_native
 | Brand Switching | Brand conditionals scattered in UI | Single `CameraSession` interface + capability flags (`CameraCapabilities`) |
 | Color Grading & Cross-Brand Mixing | Brand color styles locked to specific camera bodies | `NikonNp3Parser` + `XmpPresetParser` + `BuiltInFilterPresets` across all 5 brands (`Nature by Links`, Fuji `Classic Neg`, Sony `FL`, Hasselblad `XPan`, Canon Portrait) with automatic `CrossBrandColorProfile` source-cast neutralization |
 | Stranger / Portrait Sharing | Adding WeChat & compressed transfers | Embedded `dart:io` HTTP Guest Drop server + ISO 18004 QR (`QrCodeMatrix`) + optional Cloudflare Worker 5G relay |
-| Instant Sharing | Manual crop/framing before posting | Live `ExifWatermarkRenderer` (Classic White, Dark Film, Minimal Badge, Original) -> PNG + OS share sheet |
+| Power-Off Transfer Speed | SnapBridge falls back to slow BLE 2MP pushes when powered off | `PowerOffWakeupCatalog` sends BLE wake pulse -> promotes directly to 5GHz Wi-Fi TCP (`PTP/IP`, `HTTP`, `CCAPI`) + 1-tap `远程休眠` teardown |
+| Release APK Size | Unstripped `libflutter.so` DWARF bloat (`~165 MB`) | `aarch64-linux-gnu-strip --strip-debug` + R8 `isMinifyEnabled`/`isShrinkResources` + compressed JNI + `--split-debug-info` |
 
 ---
 

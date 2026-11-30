@@ -131,6 +131,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
             children: [
               ConnectScreen(
                 controller: cam,
+                bleController: widget.bleController,
                 onConnectedGoGallery: () => _switchTab(1),
                 onConnectedGoTransfers: () => _switchTab(3),
               ),

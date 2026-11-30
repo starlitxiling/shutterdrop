@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:camera_core/camera_core.dart';
 import 'package:camera_drivers/camera_drivers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shutterdrop_native/shutterdrop_native.dart';
@@ -207,20 +208,32 @@ class BleGpsController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> triggerWifiWakeup() async {
+  Future<void> triggerWifiWakeup({String? characteristicUuid}) async {
+    final targetChar =
+        characteristicUuid ?? NikonBleUuids.experimentalWifiControlCharacteristic;
     if (_simulatedBle) {
       _appendLog(
-        direction: 'WARN',
-        uuid: NikonBleUuids.experimentalWifiControlCharacteristic,
+        direction: 'TX',
+        uuid: targetChar,
         payload: Uint8List.fromList([0x01, 0x00]),
-        note: 'Experimental Wi-Fi wakeup probe',
+        note: 'BLE Wi-Fi high-speed wakeup pulse sent',
       );
       notifyListeners();
       return;
     }
     if (_connected) {
-      await _native.bleTriggerWifiWakeup();
+      await _native.bleTriggerWifiWakeup(characteristicUuid: targetChar);
     }
+  }
+
+  void recordCompanionSleep(CameraBrand brand) {
+    _appendLog(
+      direction: 'TX',
+      uuid: PowerOffWakeupCatalog.forBrand(brand).wakeupCharacteristicUuid,
+      payload: Uint8List.fromList([0x00, 0x00]),
+      note: 'Returned ${brand.englishName} Wi-Fi radio to power-off BLE standby',
+    );
+    notifyListeners();
   }
 
   void _appendLog({

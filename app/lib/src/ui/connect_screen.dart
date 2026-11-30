@@ -1,6 +1,7 @@
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
+import '../state/ble_gps_controller.dart';
 import '../state/camera_session_controller.dart';
 import '../state/platform_bridge.dart';
 import '../theme/shutterdrop_theme.dart';
@@ -9,11 +10,13 @@ class ConnectScreen extends StatefulWidget {
   const ConnectScreen({
     super.key,
     required this.controller,
+    this.bleController,
     required this.onConnectedGoGallery,
     required this.onConnectedGoTransfers,
   });
 
   final CameraSessionController controller;
+  final BleGpsController? bleController;
   final VoidCallback onConnectedGoGallery;
   final VoidCallback onConnectedGoTransfers;
 
@@ -23,6 +26,7 @@ class ConnectScreen extends StatefulWidget {
 
 class _ConnectScreenState extends State<ConnectScreen> {
   WifiProtocol _wifiProtocol = WifiProtocol.nikonPtpIp;
+  CameraBrand _wakeupBrand = CameraBrand.nikon;
   late final TextEditingController _hostController;
   late final TextEditingController _portController;
   final _ssidController = TextEditingController();
@@ -124,6 +128,17 @@ class _ConnectScreenState extends State<ConnectScreen> {
                       fontSize: 12,
                     ),
                   ),
+                  if (cam.isPowerOffSession) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      cam.wakeupStatusMessage ?? '关机 BLE 唤醒 · 高速 Wi-Fi 已连接',
+                      style: const TextStyle(
+                        color: ShutterDropColors.cyan,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Row(
                     children: [
@@ -134,6 +149,17 @@ class _ConnectScreenState extends State<ConnectScreen> {
                           label: const Text('浏览相册 & 水印分享'),
                         ),
                       ),
+                      if (cam.isPowerOffSession) ...[
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          key: const Key('btn_remote_sleep'),
+                          onPressed: () => cam.sleepBackAndDisconnect(
+                            ble: widget.bleController,
+                          ),
+                          icon: const Icon(Icons.bedtime_outlined, size: 17),
+                          label: const Text('远程休眠'),
+                        ),
+                      ],
                     ],
                   ),
                 ],
@@ -417,7 +443,11 @@ class _ConnectScreenState extends State<ConnectScreen> {
         ),
         const SizedBox(height: 14),
 
-        // 4. 5-Brand Virtual Camera Lab (Prioritizing Hasselblad & Sony)
+        // 4. Power-Off High-Speed Transfer (BLE Wake-to-Wi-Fi across 5 brands)
+        _buildPowerOffWakeupCard(cam),
+        const SizedBox(height: 14),
+
+        // 5. 5-Brand Virtual Camera Lab (Prioritizing Hasselblad & Sony)
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -558,6 +588,162 @@ class _ConnectScreenState extends State<ConnectScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildPowerOffWakeupCard(CameraSessionController cam) {
+    final profile = PowerOffWakeupCatalog.forBrand(_wakeupBrand);
+    final ble = widget.bleController;
+    final statusMsg = cam.wakeupStatusMessage;
+
+    return Card(
+      key: const Key('card_power_off_transfer'),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.bluetooth_searching, color: ShutterDropColors.cyan),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '关机高速取图（BLE 唤醒 Wi-Fi）',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              '不用从包里掏出相机开机：先发低功耗 BLE 脉冲唤醒机内 Wi-Fi 射频，再切满速 PTP/IP / HTTP / FTP 通道拿原图，传完可一键休眠。',
+              style: TextStyle(
+                fontSize: 12,
+                color: ShutterDropColors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 10),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: PowerOffWakeupCatalog.all.map((p) {
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      key: Key('wake_brand_${p.brand.name}'),
+                      label: Text(p.brand.displayName),
+                      selected: _wakeupBrand == p.brand,
+                      onSelected: (_) => setState(() => _wakeupBrand = p.brand),
+                    ),
+                  );
+                }).toList(growable: false),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: ShutterDropColors.surfaceElevated,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: ShutterDropColors.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${profile.featureName} → ${profile.highSpeedProtocolLabel}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: ShutterDropColors.cyan,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '机内设置：${profile.cameraMenuPath}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    profile.speedNote,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: ShutterDropColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '续航提示：${profile.batteryNote}',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: ShutterDropColors.gold,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (statusMsg != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                statusMsg,
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: ShutterDropColors.cyan,
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    key: const Key('btn_ble_wake_connect'),
+                    onPressed: (cam.isConnecting || ble == null)
+                        ? null
+                        : () async {
+                            final ok = await cam.wakePowerOffCameraAndConnect(
+                              brand: _wakeupBrand,
+                              ble: ble,
+                              host: _hostController.text,
+                              port: int.tryParse(_portController.text),
+                              ssid: _ssidController.text,
+                              passphrase: _passController.text,
+                              simulated: false,
+                            );
+                            if (ok && mounted) {
+                              widget.onConnectedGoGallery();
+                            }
+                          },
+                    icon: const Icon(Icons.bluetooth_connected, size: 17),
+                    label: const Text('BLE 唤醒真机'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: FilledButton.icon(
+                    key: const Key('btn_sim_power_off_wake'),
+                    onPressed: (cam.isConnecting || ble == null)
+                        ? null
+                        : () async {
+                            final ok = await cam.wakePowerOffCameraAndConnect(
+                              brand: _wakeupBrand,
+                              ble: ble,
+                              simulated: true,
+                            );
+                            if (ok && mounted) {
+                              widget.onConnectedGoGallery();
+                            }
+                          },
+                    icon: const Icon(Icons.bolt, size: 17),
+                    label: const Text('模拟关机唤醒'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
