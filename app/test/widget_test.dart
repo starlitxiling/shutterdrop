@@ -81,14 +81,26 @@ void main() {
     // 4. Switch to BLE & GPS tab and test simulated pairing + GPS push.
     await tester.tap(find.text('蓝牙&GPS'));
     await tester.pumpAndSettle();
+    expect(find.text('扫描 Z5 蓝牙'), findsOneWidget);
+    expect(find.byKey(const ValueKey('btn_sim_ble')), findsOneWidget);
+
     await tester.tap(find.byKey(const ValueKey('btn_sim_ble')));
     await tester.pumpAndSettle();
+    expect(find.text('扫描 Z5 蓝牙'), findsNothing);
+    expect(find.byKey(const ValueKey('btn_sim_ble')), findsNothing);
+    expect(find.byKey(const ValueKey('btn_ble_disconnect')), findsOneWidget);
+
     await tester.tap(find.byKey(const ValueKey('btn_sync_time')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('btn_push_gps')));
     await tester.pumpAndSettle();
 
     expect(ble.logs.any((l) => l.note.contains('Simulated GEO push')), isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('btn_ble_disconnect')));
+    await tester.pumpAndSettle();
+    expect(find.text('扫描 Z5 蓝牙'), findsOneWidget);
+    expect(find.byKey(const ValueKey('btn_sim_ble')), findsOneWidget);
 
     await cam.disconnect();
     await tester.pumpAndSettle();

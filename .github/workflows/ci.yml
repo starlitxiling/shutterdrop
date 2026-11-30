@@ -38,7 +38,8 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
-          flutter build apk --debug
+          flutter build apk --debug --target-platform android-arm64
+          flutter build apk --release --target-platform android-arm64
           flutter build web --release
       - run: |
           cd app/android

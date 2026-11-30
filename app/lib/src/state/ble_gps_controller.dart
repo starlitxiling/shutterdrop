@@ -146,8 +146,8 @@ class BleGpsController extends ChangeNotifier {
 
   Future<void> disconnect() async {
     _gpsSyncEnabled = false;
-    await _native.bleSetGpsSyncEnabled(false);
     if (!_simulatedBle) {
+      await _native.bleSetGpsSyncEnabled(false);
       await _native.bleDisconnect();
     }
     _connected = false;

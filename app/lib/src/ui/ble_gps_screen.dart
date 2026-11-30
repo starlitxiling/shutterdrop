@@ -47,55 +47,68 @@ class BleGpsScreen extends StatelessWidget {
                           ),
                         ),
                         if (controller.isConnected)
-                          TextButton(
+                          FilledButton.tonalIcon(
+                            key: const ValueKey('btn_ble_disconnect'),
                             onPressed: controller.disconnect,
-                            child: const Text('断开'),
+                            icon: const Icon(Icons.link_off_rounded, size: 18),
+                            label: const Text('断开'),
                           ),
                       ],
                     ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        OutlinedButton.icon(
-                          onPressed: controller.isScanning
-                              ? controller.stopScan
-                              : controller.startScan,
-                          icon: Icon(
-                            controller.isScanning
-                                ? Icons.stop_rounded
-                                : Icons.search_rounded,
-                          ),
-                          label: Text(
-                            controller.isScanning ? '停止扫描' : '扫描 Z5 蓝牙',
-                          ),
-                        ),
-                        FilledButton.icon(
-                          key: const ValueKey('btn_sim_ble'),
-                          onPressed: controller.connectSimulatedZ5Ble,
-                          style: FilledButton.styleFrom(
-                            backgroundColor: ZBridgeColors.accent,
-                            foregroundColor: const Color(0xFF141108),
-                          ),
-                          icon: const Icon(Icons.memory_rounded, size: 18),
-                          label: const Text('模拟 Z5 BLE 配对'),
-                        ),
-                      ],
-                    ),
-                    if (controller.discovered.isNotEmpty) ...[
-                      const SizedBox(height: 10),
-                      ...controller.discovered.map(
-                        (d) => ListTile(
-                          dense: true,
-                          title: Text(d.name),
-                          subtitle: Text('${d.deviceId} · RSSI ${d.rssi}'),
-                          trailing: FilledButton(
-                            onPressed: () => controller.connectDevice(d),
-                            child: const Text('配对'),
-                          ),
+                    if (controller.isConnected) ...[
+                      const SizedBox(height: 6),
+                      const Text(
+                        'BLE 已连接，可同步相机时间、写入 GPS 或断开当前配对。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: ZBridgeColors.textSecondary,
                         ),
                       ),
+                    ] else ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: controller.isScanning
+                                ? controller.stopScan
+                                : controller.startScan,
+                            icon: Icon(
+                              controller.isScanning
+                                  ? Icons.stop_rounded
+                                  : Icons.search_rounded,
+                            ),
+                            label: Text(
+                              controller.isScanning ? '停止扫描' : '扫描 Z5 蓝牙',
+                            ),
+                          ),
+                          FilledButton.icon(
+                            key: const ValueKey('btn_sim_ble'),
+                            onPressed: controller.connectSimulatedZ5Ble,
+                            style: FilledButton.styleFrom(
+                              backgroundColor: ZBridgeColors.accent,
+                              foregroundColor: const Color(0xFF141108),
+                            ),
+                            icon: const Icon(Icons.memory_rounded, size: 18),
+                            label: const Text('模拟 Z5 BLE 配对'),
+                          ),
+                        ],
+                      ),
+                      if (controller.discovered.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        ...controller.discovered.map(
+                          (d) => ListTile(
+                            dense: true,
+                            title: Text(d.name),
+                            subtitle: Text('${d.deviceId} · RSSI ${d.rssi}'),
+                            trailing: FilledButton(
+                              onPressed: () => controller.connectDevice(d),
+                              child: const Text('配对'),
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ],
                 ),

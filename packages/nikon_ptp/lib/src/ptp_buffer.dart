@@ -12,6 +12,9 @@ class PtpProtocolException implements Exception {
 
 /// Little-endian binary writer for PTP and PTP/IP datasets.
 class PtpWriter {
+  static const int _twoPow32 = 0x100000000;
+  static const int _uint32Mask = 0xFFFFFFFF;
+
   PtpWriter([int initialCapacity = 128])
       : _buffer = Uint8List(initialCapacity) {
     _view = ByteData.sublistView(_buffer);
@@ -68,7 +71,21 @@ class PtpWriter {
 
   void writeUint64(int value) {
     _ensureCapacity(8);
-    _view.setUint64(_length, value, Endian.little);
+    // Split into two 32-bit little-endian writes: ByteData.setUint64 throws
+    // UnsupportedError when compiled with dart2js (Flutter Web).
+    final int low;
+    final int high;
+    if (value >= 0) {
+      high = (value ~/ _twoPow32) % _twoPow32;
+      low = value % _twoPow32;
+    } else {
+      final unsigned = BigInt.from(value).toUnsigned(64);
+      final mask = BigInt.from(_uint32Mask);
+      low = (unsigned & mask).toInt();
+      high = ((unsigned >> 32) & mask).toInt();
+    }
+    _view.setUint32(_length, low, Endian.little);
+    _view.setUint32(_length + 4, high, Endian.little);
     _length += 8;
   }
 
@@ -193,9 +210,12 @@ class PtpReader {
 
   int readUint64() {
     _require(8);
-    final v = _view.getUint64(_offset, Endian.little);
+    // Combine two 32-bit little-endian reads: ByteData.getUint64 throws
+    // UnsupportedError when compiled with dart2js (Flutter Web).
+    final low = _view.getUint32(_offset, Endian.little);
+    final high = _view.getUint32(_offset + 4, Endian.little);
     _offset += 8;
-    return v;
+    return low + high * PtpWriter._twoPow32;
   }
 
   Uint8List readBytes(int count) {

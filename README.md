@@ -1,6 +1,6 @@
 # Z-Bridge
 
-[中文文档](README.md) · Cross-platform high-speed alternative to Nikon SnapBridge for **Nikon Z5** (and Z-series cameras), built with **Flutter (Android + iOS + Web preview)**, a pure-Dart **PTP/IP + BLE** core, and native **USB-C / Wi-Fi / Photos / CoreBluetooth** bridges.
+Cross-platform high-speed alternative to Nikon SnapBridge for **Nikon Z5** (and Z-series cameras), built with **Flutter (Android + iOS + Web preview)**, a pure-Dart **PTP/IP + BLE** core, and native **USB-C / Wi-Fi / Photos / CoreBluetooth** bridges.
 
 ---
 
@@ -53,12 +53,17 @@ make test-app
 # 4. Run Android Kotlin USB PTP unit tests
 make test-android
 
-# 5. Build debug Android APK
+# 5. Build debug Android APK (arm64-v8a)
 make build-apk
 
-# 6. Run SwiftCore tests + iOS Swift syntax check (macOS host with Xcode)
+# 6. Build release Android APK (arm64-v8a sideload)
+make build-apk-release
+
+# 7. Run SwiftCore tests + iOS Swift syntax check (macOS host with Xcode)
 make test-swift
 ```
+
+> **Android Release Signing Note**: `make build-apk-release` produces a compact `arm64-v8a` release APK at `app/build/app/outputs/flutter-apk/app-release.apk`. By default `app/android/app/build.gradle.kts` signs `release` with debug keys for easy local sideloading; for store or production distribution, add `app/android/key.properties` (already `.gitignore`d) and wire your release `signingConfig` in `app/android/app/build.gradle.kts`.
 
 To run the standalone **Nikon Z5 PTP/IP TCP Simulator** on port `15740`:
 
@@ -76,6 +81,7 @@ make sim-server
 2. **Wi-Fi 5GHz Mode**:
    - On Nikon Z5 menu: **网络菜单 → 连接到智能设备 → Wi-Fi 连接** (enable 5GHz band in camera Wi-Fi settings for maximum speed).
    - Join the Z5 Wi-Fi hotspot (`192.168.1.1:15740`) in Z-Bridge → **Wi-Fi 高速传输**.
+   - **iOS Real-Device Note**: Programmatic Wi-Fi joining via `NEHotspotConfigurationManager` requires the **Hotspot Configuration** capability (`com.apple.developer.networking.HotspotConfiguration` in `Runner.entitlements`) signed with a paid Apple Developer provisioning profile; without it, join the camera Wi-Fi in iOS Settings and connect directly via `192.168.1.1:15740`.
 3. **BLE GPS & Time Sync**:
    - On Nikon Z5: **连接到智能设备 → 配对(蓝牙)**.
    - Use **蓝牙 & GPS** tab to push phone GPS coordinates (`0x2007`) and clock (`0x2006`). Use the built-in **GATT 诊断日志** panel to record firmware-specific Wi-Fi wakeup characteristics on your body.

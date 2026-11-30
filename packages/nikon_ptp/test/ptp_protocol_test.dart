@@ -26,6 +26,39 @@ void main() {
       expect(r.isAtEnd, isTrue);
     });
 
+    test('roundtrips dart2js-safe uint64 boundary values in little-endian order', () {
+      const testValues = <int>[
+        0,
+        1,
+        0x100000000, // 2^32
+        64 * 1024 * 1024 * 1024, // 64 GB
+        0x001FFFFFFFFFFFFF, // max exact JS integer (2^53 - 1)
+      ];
+
+      final w = PtpWriter();
+      for (final value in testValues) {
+        w.writeUint64(value);
+      }
+
+      final bytes = w.toBytes();
+      expect(bytes.length, testValues.length * 8);
+      // Verify 2^32 little-endian layout: [00, 00, 00, 00, 01, 00, 00, 00]
+      expect(bytes.sublist(16, 24), [0, 0, 0, 0, 1, 0, 0, 0]);
+      // Verify 64 GB (0x10_0000_0000) little-endian layout
+      expect(bytes.sublist(24, 32), [0, 0, 0, 0, 0x10, 0, 0, 0]);
+      // Verify 0x001FFFFFFFFFFFFF little-endian layout
+      expect(
+        bytes.sublist(32, 40),
+        [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0x00],
+      );
+
+      final r = PtpReader(bytes);
+      for (final expected in testValues) {
+        expect(r.readUint64(), expected);
+      }
+      expect(r.isAtEnd, isTrue);
+    });
+
     test('throws PtpProtocolException on truncated buffer', () {
       final r = PtpReader(Uint8List.fromList([0x01, 0x02]));
       expect(() => r.readUint32(), throwsA(isA<PtpProtocolException>()));

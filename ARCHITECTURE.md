@@ -49,6 +49,7 @@ packages/nikon_ptp                              packages/zbridge_native
   - `listUsbCameras`, `openUsbSession`, `closeUsbSession`, `usbListMedia`, `usbGetThumbnail`, `usbGetLargePreview`, `usbDownloadToFile`
   - `bindToCameraWifi`, `unbindCameraWifi`, `saveToGallery`
   - `bleStartScan`, `bleStopScan`, `bleConnect`, `bleDisconnect`, `bleWriteCharacteristic`, `bleReadCharacteristic`, `bleSetGpsSyncEnabled`, `bleTriggerWifiWakeup`
+  - `getTempDirectory`, `getStringList`, `setStringList`
 - **EventChannel**: `dev.zbridge.app/events`
   - `usb_attached`, `usb_detached`, `usb_transfer_progress`
   - `ble_device_found`, `ble_state`, `ble_gatt_log`, `location_update`
