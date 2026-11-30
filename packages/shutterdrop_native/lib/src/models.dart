@@ -179,3 +179,46 @@ class BleDiagnosticLog {
   final Uint8List bytes;
   final String message;
 }
+
+class PickedTextFile {
+  const PickedTextFile({
+    required this.filename,
+    required this.content,
+  });
+
+  final String filename;
+  final String content;
+
+  factory PickedTextFile.fromMap(Map<Object?, Object?> map) {
+    return PickedTextFile(
+      filename: (map['filename'] ?? 'custom.cube').toString(),
+      content: (map['content'] ?? '').toString(),
+    );
+  }
+}
+
+class PickedBinaryFile {
+  const PickedBinaryFile({
+    required this.filename,
+    required this.bytes,
+  });
+
+  final String filename;
+  final Uint8List bytes;
+
+  factory PickedBinaryFile.fromMap(Map<Object?, Object?> map) {
+    final raw = map['bytes'];
+    final Uint8List bytes;
+    if (raw is Uint8List) {
+      bytes = raw;
+    } else if (raw is List) {
+      bytes = Uint8List.fromList(raw.whereType<num>().map((e) => e.toInt()).toList());
+    } else {
+      bytes = Uint8List(0);
+    }
+    return PickedBinaryFile(
+      filename: (map['filename'] ?? 'custom.np3').toString(),
+      bytes: bytes,
+    );
+  }
+}

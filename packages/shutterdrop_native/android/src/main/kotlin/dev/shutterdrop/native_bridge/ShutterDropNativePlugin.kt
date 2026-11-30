@@ -1,10 +1,14 @@
 package dev.shutterdrop.native_bridge
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import dev.shutterdrop.native_bridge.ble.BleGattManager
 import dev.shutterdrop.native_bridge.share.NativeShareHelper
 import dev.shutterdrop.native_bridge.storage.MediaStoreSaver
@@ -12,9 +16,12 @@ import dev.shutterdrop.native_bridge.usb.AndroidUsbBulkChannel
 import dev.shutterdrop.native_bridge.usb.UsbPtpProtocol
 import dev.shutterdrop.native_bridge.wifi.WifiNetworkBinder
 import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.embedding.engine.plugins.activity.ActivityAware
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.PluginRegistry
 import java.io.File
 import java.io.FileOutputStream
 import java.net.Inet4Address
@@ -24,7 +31,14 @@ import java.util.concurrent.Executors
 class ShutterDropNativePlugin :
     FlutterPlugin,
     MethodChannel.MethodCallHandler,
-    EventChannel.StreamHandler {
+    EventChannel.StreamHandler,
+    ActivityAware,
+    PluginRegistry.ActivityResultListener {
+
+    companion object {
+        private const val FILE_PICK_REQ_CODE = 42091
+        private const val MAX_TEXT_FILE_BYTES = 8 * 1024 * 1024
+    }
 
     private lateinit var context: Context
     private lateinit var methodChannel: MethodChannel
@@ -32,6 +46,11 @@ class ShutterDropNativePlugin :
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private var activity: Activity? = null
+    private var activityBinding: ActivityPluginBinding? = null
+    private var pendingFilePickResult: MethodChannel.Result? = null
+    private var pendingFilePickBinary: Boolean = false
 
     private var eventSink: EventChannel.EventSink? = null
     private var usbChannel: AndroidUsbBulkChannel? = null
@@ -328,6 +347,21 @@ class ShutterDropNativePlugin :
                 result.success(bleManager.triggerWifiWakeup(charUuid))
             }
 
+            "pickTextFile", "pickBinaryFile" -> {
+                val currentActivity = activity
+                if (currentActivity == null || pendingFilePickResult != null) {
+                    result.success(null)
+                    return
+                }
+                pendingFilePickBinary = call.method == "pickBinaryFile"
+                pendingFilePickResult = result
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                currentActivity.startActivityForResult(intent, FILE_PICK_REQ_CODE)
+            }
+
             "getTempDirectory" -> {
                 result.success(context.cacheDir.absolutePath)
             }
@@ -348,6 +382,81 @@ class ShutterDropNativePlugin :
             }
 
             else -> result.notImplemented()
+        }
+    }
+
+    override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        activity = binding.activity
+        activityBinding = binding
+        binding.addActivityResultListener(this)
+    }
+
+    override fun onDetachedFromActivityForConfigChanges() {
+        activityBinding?.removeActivityResultListener(this)
+        activityBinding = null
+        activity = null
+    }
+
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
+        onAttachedToActivity(binding)
+    }
+
+    override fun onDetachedFromActivity() {
+        activityBinding?.removeActivityResultListener(this)
+        activityBinding = null
+        activity = null
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode != FILE_PICK_REQ_CODE) return false
+        val pending = pendingFilePickResult
+        val isBinary = pendingFilePickBinary
+        pendingFilePickResult = null
+        pendingFilePickBinary = false
+        if (pending == null) return true
+
+        val uri: Uri? = if (resultCode == Activity.RESULT_OK) data?.data else null
+        if (uri == null) {
+            pending.success(null)
+            return true
+        }
+
+        ioExecutor.execute {
+            try {
+                val filename = resolveDisplayName(uri) ?: "custom.np3"
+                val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val raw = stream.readBytes()
+                    if (raw.size > MAX_TEXT_FILE_BYTES) null else raw
+                }
+                if (bytes == null) {
+                    replyMain(pending, null)
+                } else if (isBinary) {
+                    replyMain(pending, mapOf("filename" to filename, "bytes" to bytes))
+                } else {
+                    replyMain(
+                        pending,
+                        mapOf("filename" to filename, "content" to String(bytes, Charsets.UTF_8)),
+                    )
+                }
+            } catch (_: Exception) {
+                replyMain(pending, null)
+            }
+        }
+        return true
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            uri.lastPathSegment
         }
     }
 

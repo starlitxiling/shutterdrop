@@ -1,11 +1,18 @@
+import 'dart:async';
+import 'dart:ui' as ui;
+
 import 'package:camera_core/camera_core.dart';
 import 'package:camera_drivers/camera_drivers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shutterdrop_app/main.dart';
 import 'package:shutterdrop_app/src/share/exif_watermark_renderer.dart';
+import 'package:shutterdrop_app/src/share/guest_drop_server.dart';
+import 'package:shutterdrop_app/src/share/photo_filter_engine.dart';
 import 'package:shutterdrop_app/src/state/ble_gps_controller.dart';
 import 'package:shutterdrop_app/src/state/camera_session_controller.dart';
+import 'package:shutterdrop_app/src/state/filter_library_controller.dart';
+import 'package:shutterdrop_app/src/state/guest_drop_controller.dart';
 
 void main() {
   test('ExifWatermarkRenderer generates valid PNGs for all preset styles', () async {
@@ -153,7 +160,7 @@ void main() {
     expect(find.byKey(const Key('btn_ftp_push_another')), findsOneWidget);
 
     // 4. Switch to BLE & GPS tab and verify paired state
-    await tester.tap(find.text('伴侣&GPS'));
+    await tester.tap(find.text('伴侣'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('btn_ble_sim_pair')));
     await tester.pumpAndSettle();
@@ -167,4 +174,245 @@ void main() {
     await cam.disconnect();
     await tester.pumpAndSettle();
   });
+
+  test('PhotoFilterEngine & ExifWatermarkRenderer apply .cube LUT while keeping border clean',
+      () async {
+    const exif = CameraExifInfo(
+      make: 'HASSELBLAD',
+      model: 'X2D 100C',
+      lensModel: 'XCD 55V',
+      focalLength: '55mm',
+      aperture: 'f/2.5',
+      shutterSpeed: '1/1000s',
+      iso: 64,
+    );
+    final jpeg = JpegFixtureGenerator.generateSceneJpeg(
+      seed: 12,
+      width: 160,
+      height: 120,
+      exif: exif,
+    );
+    final lut = CubeLut.parse(BuiltInFilterPresets.sampleTokyoCubeText());
+    final lutPreset = ColorFilterPreset(
+      id: 'test_lut',
+      name: 'Tokyo Test',
+      subtitle: '3D LUT',
+      category: '自定义 LUT',
+      isCustom: true,
+      lut: lut,
+    );
+
+    final gradedOnly = await PhotoFilterEngine.renderFilteredPng(
+      sourceImageBytes: jpeg,
+      preset: lutPreset,
+      intensity: 1.0,
+    );
+    expect(gradedOnly.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+
+    final framedPng = await ExifWatermarkRenderer.renderCompositePng(
+      sourceImageBytes: jpeg,
+      style: WatermarkStyle.classicWhite,
+      brand: CameraBrand.hasselblad,
+      filename: 'B000101.3FR',
+      exif: exif,
+      filterPreset: lutPreset,
+      filterIntensity: 0.85,
+    );
+    expect(framedPng.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+
+    // Verify top-left corner pixel remains classicWhite (#FAFAFC), untinted by LUT.
+    final c = Completer<ui.Image>();
+    ui.decodeImageFromList(framedPng, c.complete);
+    final uiImg = await c.future;
+    final rgba = await uiImg.toByteData(format: ui.ImageByteFormat.rawRgba);
+    uiImg.dispose();
+    expect(rgba, isNotNull);
+    final r = rgba!.getUint8(0);
+    final g = rgba.getUint8(1);
+    final b = rgba.getUint8(2);
+    expect(r, 0xFA);
+    expect(g, 0xFA);
+    expect(b, 0xFC);
+  });
+
+  testWidgets('Filter Studio (.cube LUT + compare) & No-WeChat Guest Drop QR flow',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    final cam = CameraSessionController(
+      ftpStarter: () async => FtpPushSession(),
+    );
+    final filters = FilterLibraryController();
+    final guestDrop = GuestDropController(
+      lanServerStarter: ({
+        required photos,
+        required photographerCard,
+        required ttlMinutes,
+        advertisedIp,
+      }) async =>
+          _InMemoryGuestDropHandle(
+        token: 'demo99',
+        shareUrl: 'http://172.20.10.1:8788/drop/demo99',
+        port: 8788,
+        expiresAt: DateTime.now().add(Duration(minutes: ttlMinutes)),
+      ),
+    );
+    final ble = BleGpsController();
+
+    await tester.pumpWidget(
+      ShutterDropApp(
+        cameraController: cam,
+        filterController: filters,
+        guestDropController: guestDrop,
+        bleController: ble,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Connect Hasselblad simulator
+    final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
+    await tester.scrollUntilVisible(
+      hasselbladBtn,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await Scrollable.ensureVisible(
+      tester.element(hasselbladBtn),
+      alignment: 0.4,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(hasselbladBtn);
+    await tester.pumpAndSettle();
+
+    // 2. Open .3FR preview -> select Nature by Links -> toggle Compare -> import .NP3
+    await tester.tap(find.text('B000101.3FR'));
+    await tester.pumpAndSettle();
+
+    final linksChip = find.byKey(const Key('flt_nature_by_links'));
+    await tester.ensureVisible(linksChip);
+    await tester.pumpAndSettle();
+    await tester.tap(linksChip);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 250)));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('slider_filter_intensity')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('btn_compare_original')));
+    await tester.pumpAndSettle();
+    expect(find.text('原图对比'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn_compare_original')));
+    await tester.pumpAndSettle();
+
+    final importCubeBtn = find.byKey(const Key('btn_import_cube_in_preview'));
+    await tester.ensureVisible(importCubeBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(importCubeBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_import_sample_np3')));
+    await tester.runAsync(() async {
+      for (var i = 0; i < 40 && filters.customPresets.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    });
+    await tester.pumpAndSettle();
+    expect(filters.customPresets, isNotEmpty);
+
+    // 3. Launch Guest Drop QR right from preview
+    final guestDropBtn = find.byKey(const Key('btn_preview_guest_drop'));
+    await tester.ensureVisible(guestDropBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(guestDropBtn);
+    for (var i = 0;
+        i < 40 && !guestDrop.hasActiveSession && guestDrop.lastError == null;
+        i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+
+    expect(guestDrop.lastError, isNull);
+    expect(guestDrop.hasActiveSession, isTrue);
+    expect(find.byKey(const Key('guest_drop_qr_view')), findsOneWidget);
+
+    // Toggle Hotspot Wi-Fi QR and back
+    final wifiQrBtn = find.byKey(const Key('btn_toggle_wifi_qr'));
+    await tester.ensureVisible(wifiQrBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(wifiQrBtn);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('WIFI:T:'), findsOneWidget);
+    await tester.tap(wifiQrBtn);
+    await tester.pumpAndSettle();
+
+    // Simulate pickup & enable Photographer Card
+    final simPickupBtn = find.byKey(const Key('btn_sim_guest_pickup'));
+    await tester.ensureVisible(simPickupBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(simPickupBtn);
+    await tester.pumpAndSettle();
+    expect(find.text('已访问 1 次'), findsOneWidget);
+    expect(find.text('已保存 1 次'), findsOneWidget);
+
+    // Drag along the outer edge of GuestDropScreen to bring Photographer Card into view
+    await tester.dragFrom(const Offset(16, 620), const Offset(0, -480));
+    await tester.pumpAndSettle();
+
+    final cardSwitch = find.byKey(const Key('switch_photographer_card'));
+    await tester.ensureVisible(cardSwitch);
+    await tester.pumpAndSettle();
+    await tester.tap(cardSwitch);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('input_card_handle')), findsOneWidget);
+
+    // Scroll back to top of GuestDropScreen and destroy drop session
+    await tester.dragFrom(const Offset(16, 220), const Offset(0, 520));
+    await tester.pumpAndSettle();
+    final destroyBtn = find.byKey(const Key('btn_destroy_guest_drop'));
+    await tester.ensureVisible(destroyBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(destroyBtn);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('guest_drop_qr_view')), findsNothing);
+
+    await tester.runAsync(() => cam.disconnect());
+    await tester.pumpAndSettle();
+  });
+}
+
+class _InMemoryGuestDropHandle implements GuestDropServerHandle {
+  _InMemoryGuestDropHandle({
+    required this.token,
+    required this.shareUrl,
+    required this.port,
+    required this.expiresAt,
+  });
+
+  final StreamController<GuestDropServerEvent> _events =
+      StreamController<GuestDropServerEvent>.broadcast();
+  bool _closed = false;
+
+  @override
+  final String token;
+
+  @override
+  final String shareUrl;
+
+  @override
+  final int port;
+
+  @override
+  final DateTime expiresAt;
+
+  @override
+  Stream<GuestDropServerEvent> get events => _events.stream;
+
+  @override
+  bool get isClosed => _closed;
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _events.close();
+  }
 }

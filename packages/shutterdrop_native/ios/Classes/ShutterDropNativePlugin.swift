@@ -10,6 +10,7 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
     private lazy var wifiHelper = WifiHotspotHelper()
     private lazy var photoSaver = PhotoLibrarySaver()
     private lazy var shareSheet = NativeShareSheet()
+    private lazy var documentPicker = DocumentFilePicker()
     private lazy var bleManager = GenericCoreBluetoothManager { [weak self] event in
         self?.emitEvent(event)
     }
@@ -170,6 +171,21 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
         case "bleTriggerWifiWakeup":
             let charUuid = args["characteristicUuid"] as? String
             bleManager.triggerWifiWakeup(characteristicUuid: charUuid, completion: result)
+
+        case "pickTextFile":
+            documentPicker.pickTextFile(completion: result)
+
+        case "pickBinaryFile":
+            documentPicker.pickBinaryFile { file in
+                guard let (filename, data) = file else {
+                    result(nil)
+                    return
+                }
+                result([
+                    "filename": filename,
+                    "bytes": FlutterStandardTypedData(bytes: data),
+                ])
+            }
 
         case "getTempDirectory":
             result(NSTemporaryDirectory())

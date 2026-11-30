@@ -5,6 +5,8 @@ import 'dart:ui' as ui;
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
+import 'photo_filter_engine.dart';
+
 enum WatermarkStyle {
   classicWhite('经典白边', '画廊留白框'),
   darkFilm('暗黑胶片', '哈苏/徕卡风'),
@@ -18,20 +20,34 @@ enum WatermarkStyle {
 }
 
 abstract final class ExifWatermarkRenderer {
-  /// Renders an image + EXIF watermark frame into real PNG bytes via `dart:ui`
-  /// so exported photos can be saved directly to Gallery or shared to WeChat/RedNote.
+  /// Renders an image + optional color filter/`.cube` LUT + EXIF watermark frame
+  /// into real PNG bytes via `dart:ui` so exported photos can be saved directly
+  /// to Gallery, shared to WeChat/RedNote, or served via Guest Drop.
   static Future<Uint8List> renderCompositePng({
     required Uint8List sourceImageBytes,
     required WatermarkStyle style,
     required CameraBrand brand,
     required String filename,
     CameraExifInfo? exif,
+    ColorFilterPreset? filterPreset,
+    double filterIntensity = 1.0,
   }) async {
-    if (style == WatermarkStyle.none) {
-      return sourceImageBytes;
+    var workingBytes = sourceImageBytes;
+    if (filterPreset != null &&
+        !filterPreset.isIdentity &&
+        filterIntensity > 0.001) {
+      workingBytes = await PhotoFilterEngine.renderFilteredPng(
+        sourceImageBytes: sourceImageBytes,
+        preset: filterPreset,
+        intensity: filterIntensity,
+      );
     }
 
-    final decoded = await _decodeUiImage(sourceImageBytes);
+    if (style == WatermarkStyle.none) {
+      return workingBytes;
+    }
+
+    final decoded = await _decodeUiImage(workingBytes);
     final imgW = decoded.width.toDouble();
     final imgH = decoded.height.toDouble();
     final brandColor = Color(brand.accentHex);
@@ -178,7 +194,7 @@ abstract final class ExifWatermarkRenderer {
         );
 
       case WatermarkStyle.none:
-        return sourceImageBytes;
+        return workingBytes;
     }
 
     final picture = recorder.endRecording();
@@ -187,7 +203,7 @@ abstract final class ExifWatermarkRenderer {
     decoded.dispose();
     outImage.dispose();
     if (byteData == null) {
-      return sourceImageBytes;
+      return workingBytes;
     }
     return byteData.buffer.asUint8List();
   }
@@ -250,6 +266,9 @@ class WatermarkPreviewFrame extends StatelessWidget {
     required this.brand,
     required this.filename,
     this.exif,
+    this.filterPreset,
+    this.filterIntensity = 1.0,
+    this.showOriginal = false,
   });
 
   final Uint8List imageBytes;
@@ -257,6 +276,9 @@ class WatermarkPreviewFrame extends StatelessWidget {
   final CameraBrand brand;
   final String filename;
   final CameraExifInfo? exif;
+  final ColorFilterPreset? filterPreset;
+  final double filterIntensity;
+  final bool showOriginal;
 
   @override
   Widget build(BuildContext context) {
@@ -264,13 +286,14 @@ class WatermarkPreviewFrame extends StatelessWidget {
     final modelTitle = ExifWatermarkRenderer._resolveModelTitle(brand, exif);
     final paramsLine = ExifWatermarkRenderer._resolveParamsLine(exif, filename);
 
-    final photo = ClipRRect(
+    final effectivePreset = filterPreset ?? BuiltInFilterPresets.original;
+    final photo = FilteredPhotoPreview(
+      imageBytes: imageBytes,
+      preset: effectivePreset,
+      intensity: filterIntensity,
+      showOriginal: showOriginal,
+      fit: BoxFit.contain,
       borderRadius: BorderRadius.circular(style == WatermarkStyle.none ? 12 : 4),
-      child: Image.memory(
-        imageBytes,
-        fit: BoxFit.contain,
-        gaplessPlayback: true,
-      ),
     );
 
     switch (style) {

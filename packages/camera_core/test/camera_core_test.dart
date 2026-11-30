@@ -175,4 +175,195 @@ void main() {
       }
     });
   });
+
+  group('CubeLut 3D/1D parser, trilinear interpolation & RGBA transform', () {
+    test('respects Adobe R-fastest axis order and trilinear midpoint', () {
+      // 2x2x2 3D LUT with R fastest, G second, B slowest.
+      // Pure red vertex (r=1, g=0, b=0) swaps to warm amber (0.8, 0.2, 0.0).
+      const cubeText = '''
+TITLE "Axis Test"
+LUT_3D_SIZE 2
+DOMAIN_MIN 0.0 0.0 0.0
+DOMAIN_MAX 1.0 1.0 1.0
+0.0 0.0 0.0
+0.8 0.2 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+0.8 0.2 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+''';
+      final lut = CubeLut.parse(cubeText);
+      expect(lut.title, 'Axis Test');
+      expect(lut.size, 2);
+      expect(lut.is3d, isTrue);
+
+      final (rr, rg, rb) = lut.sample(1.0, 0.0, 0.0);
+      expect(rr, closeTo(0.8, 1e-4));
+      expect(rg, closeTo(0.2, 1e-4));
+      expect(rb, closeTo(0.0, 1e-4));
+
+      final (br, bg, bb) = lut.sample(0.0, 0.0, 1.0);
+      expect(br, closeTo(0.0, 1e-4));
+      expect(bg, closeTo(0.0, 1e-4));
+      expect(bb, closeTo(1.0, 1e-4));
+
+      // Midpoint between (0,0,0) and (1,0,0) -> (0.4, 0.1, 0.0).
+      final (mr, mg, mb) = lut.sample(0.5, 0.0, 0.0);
+      expect(mr, closeTo(0.4, 1e-4));
+      expect(mg, closeTo(0.1, 1e-4));
+      expect(mb, closeTo(0.0, 1e-4));
+
+      // Intensity blending and alpha preservation.
+      final rgba = Uint8List.fromList([255, 0, 0, 128]);
+      lut.applyToRgbaInPlace(rgba, intensity: 0.5);
+      // 50% between orig (255,0,0) and sampled (204,51,0) => (~230, ~26, 0, alpha=128)
+      expect(rgba[0], closeTo(230, 2));
+      expect(rgba[1], closeTo(26, 2));
+      expect(rgba[2], 0);
+      expect(rgba[3], 128);
+    });
+
+    test('parses 1D LUT, roundtrips analytical 3D sample, and rejects malformed files', () {
+      const lut1d = '''
+LUT_1D_SIZE 3
+0.0 0.0 0.0
+0.6 0.5 0.4
+1.0 1.0 1.0
+''';
+      final parsed1d = CubeLut.parse(lut1d, fallbackTitle: 'My 1D');
+      expect(parsed1d.is3d, isFalse);
+      expect(parsed1d.title, 'My 1D');
+      final (r, g, b) = parsed1d.sample(0.5, 0.5, 0.5);
+      expect(r, closeTo(0.6, 1e-4));
+      expect(g, closeTo(0.5, 1e-4));
+      expect(b, closeTo(0.4, 1e-4));
+
+      final sampleCube = BuiltInFilterPresets.sampleTokyoCubeText();
+      final reparsed = CubeLut.parse(sampleCube);
+      expect(reparsed.size, 9);
+      expect(reparsed.toCubeText(), contains('LUT_3D_SIZE 9'));
+
+      expect(
+        () => CubeLut.parse('TITLE "Broken"\nLUT_3D_SIZE 3\n0 0 0\n'),
+        throwsFormatException,
+      );
+    });
+  });
+
+  group('QrCodeMatrix & GuestDropHtmlBuilder', () {
+    test('encodes short, LAN, and version-7+ payloads with valid finder & timing modules', () {
+      for (final url in [
+        'http://192.168.1.5:8788/drop/ab12',
+        'http://172.20.10.1:8788/drop/9f3c7d?source=lan&mode=instant',
+        'https://drop.shutterdrop.example.com/drop/token-0123456789abcdef-ghijklmnop-qrstuvwxyz-0123456789abcdef?from=sony-a7rv&album=street',
+      ]) {
+        final qr = QrCodeMatrix.encode(url);
+        expect(qr.size, qr.version * 4 + 17);
+        expect(qr.modules.length, qr.size * qr.size);
+
+        // Top-left 7x7 finder corners + center must be dark, (7,0..7) separator light.
+        expect(qr.isDark(0, 0), isTrue);
+        expect(qr.isDark(6, 0), isTrue);
+        expect(qr.isDark(0, 6), isTrue);
+        expect(qr.isDark(3, 3), isTrue);
+        expect(qr.isDark(7, 7), isFalse);
+
+        // Top-right and bottom-left finders.
+        expect(qr.isDark(qr.size - 1, 0), isTrue);
+        expect(qr.isDark(qr.size - 4, 3), isTrue);
+        expect(qr.isDark(0, qr.size - 1), isTrue);
+        expect(qr.isDark(3, qr.size - 4), isTrue);
+
+        // Dark module always at (8, 4 * version + 9).
+        expect(qr.isDark(8, 4 * qr.version + 9), isTrue);
+
+        // Deterministic output.
+        final qr2 = QrCodeMatrix.encode(url);
+        expect(qr2.modules, qr.modules);
+      }
+
+      expect(
+        QrCodeMatrix.buildWifiPayload(
+          ssid: 'Xiling:Hotspot;1',
+          password: r'pass\word',
+        ),
+        r'WIFI:T:WPA;S:Xiling\:Hotspot\;1;P:pass\\word;;',
+      );
+    });
+
+    test('builds escaped H5 pickup page with optional PhotographerCard', () {
+      final photos = [
+        GuestDropPhoto(
+          id: 'p1',
+          filename: 'B000101<script>.png',
+          mimeType: 'image/png',
+          bytes: Uint8List.fromList([1, 2, 3, 4]),
+          cameraModel: 'X2D 100C',
+          exposureSummary: '55mm f/2.5 1/1000s',
+          filterName: 'Tokyo Neon 3D',
+        ),
+      ];
+
+      final withoutCard = GuestDropHtmlBuilder.buildPickupPageHtml(
+        token: 'tk99',
+        photos: photos,
+        expiresAt: DateTime(2026, 11, 30, 18, 30),
+        photographerCard: const PhotographerCard(enabled: false, displayName: 'Hidden'),
+      );
+      expect(withoutCard, isNot(contains('<script>.png')));
+      expect(withoutCard, contains('B000101&lt;script&gt;.png'));
+      expect(withoutCard, contains('/drop/tk99/file/p1?dl=1'));
+      expect(withoutCard, isNot(contains('摄影师名片')));
+
+      final withCard = GuestDropHtmlBuilder.buildPickupPageHtml(
+        token: 'tk99',
+        photos: photos,
+        expiresAt: DateTime(2026, 11, 30, 18, 30),
+        photographerCard: const PhotographerCard(
+          enabled: true,
+          displayName: '林夕摄影',
+          platform: '小红书',
+          handle: '@linxi_photo',
+          bio: '扫街人像随缘互勉',
+        ),
+      );
+      expect(withCard, contains('摄影师名片 · 小红书'));
+      expect(withCard, contains('@linxi_photo'));
+    });
+  });
+
+  group('Nikon .NP3 Flexible Color & Nature by Links recipe', () {
+    test('encodes, parses binary .NP3, and compiles into responsive 3D LUT', () {
+      final np3Bytes = BuiltInFilterPresets.sampleNatureByLinksNp3Bytes();
+      expect(NikonNp3Parser.looksLikeNp3(np3Bytes, filename: 'Nature_by_Links.NP3'), isTrue);
+
+      final parsed = NikonNp3Parser.parse(np3Bytes, fallbackName: 'Fallback');
+      expect(parsed.name, 'Nature by Links');
+      expect(parsed.saturation, 10);
+      expect(parsed.contrast, 12);
+      expect(parsed.colorBlender['green']?.chroma, 18);
+      expect(parsed.highlightsWheel.hueDegrees, closeTo(42.0, 1.0));
+
+      final lut = parsed.compileToCubeLut(size: 11);
+      expect(lut.is3d, isTrue);
+      expect(lut.size, 11);
+
+      // Foliage green (0.2, 0.65, 0.2) should look more luminous/emerald than raw input
+      final (gr, gg, gb) = lut.sample(0.2, 0.65, 0.2);
+      expect(gg, greaterThan(gr));
+      expect(gg, greaterThan(0.65));
+    });
+
+    test('BuiltInFilterPresets exposes Nature by Links & Nikon Cloud presets', () {
+      final links = BuiltInFilterPresets.all.firstWhere(
+        (p) => p.id == 'nature_by_links',
+      );
+      expect(links.name, 'Nature by Links');
+      expect(links.category, '尼康云创');
+      expect(links.lut, isNotNull);
+      expect(links.lut!.is3d, isTrue);
+    });
+  });
 }

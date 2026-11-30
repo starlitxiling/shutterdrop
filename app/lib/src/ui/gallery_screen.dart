@@ -2,6 +2,8 @@ import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
 import '../state/camera_session_controller.dart';
+import '../state/filter_library_controller.dart';
+import '../state/guest_drop_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 import 'media_preview_dialog.dart';
 
@@ -9,12 +11,18 @@ class GalleryScreen extends StatelessWidget {
   const GalleryScreen({
     super.key,
     required this.controller,
+    required this.filterController,
+    required this.guestDropController,
     required this.onGoConnect,
+    required this.onGoGuestDrop,
     required this.onGoTransfers,
   });
 
   final CameraSessionController controller;
+  final FilterLibraryController filterController;
+  final GuestDropController guestDropController;
   final VoidCallback onGoConnect;
+  final VoidCallback onGoGuestDrop;
   final VoidCallback onGoTransfers;
 
   @override
@@ -192,6 +200,30 @@ class GalleryScreen extends StatelessWidget {
                     child: const Text('清空'),
                   ),
                   const Spacer(),
+                  OutlinedButton.icon(
+                    key: const Key('btn_batch_guest_drop'),
+                    onPressed: guestDropController.isBusy
+                        ? null
+                        : () async {
+                            final chosen = items
+                                .where(
+                                  (m) => controller.selectedIds.contains(m.id),
+                                )
+                                .toList(growable: false);
+                            final ok = await guestDropController.startDropFromMedia(
+                              items: chosen,
+                              cam: controller,
+                              filters: filterController,
+                            );
+                            if (ok) {
+                              controller.clearSelection();
+                              onGoGuestDrop();
+                            }
+                          },
+                    icon: const Icon(Icons.qr_code_2, size: 17),
+                    label: Text('扫码送图 ($selectedCount)'),
+                  ),
+                  const SizedBox(width: 8),
                   FilledButton.icon(
                     onPressed: () {
                       controller.enqueueSelected();
@@ -214,7 +246,10 @@ class GalleryScreen extends StatelessWidget {
       builder: (_) => MediaPreviewDialog(
         item: item,
         controller: controller,
+        filterController: filterController,
+        guestDropController: guestDropController,
         onQueuedDownload: onGoTransfers,
+        onLaunchGuestDrop: onGoGuestDrop,
       ),
     );
   }

@@ -32,4 +32,20 @@ void main() {
     expect(PlatformCapabilities.webFallback.supportsBleGatt, isFalse);
     expect(PlatformCapabilities.webFallback.supportsNativeShare, isFalse);
   });
+
+  test('PickedTextFile and PickedBinaryFile parse filename and payload safely', () {
+    final picked = PickedTextFile.fromMap({
+      'filename': 'Tokyo_Film.cube',
+      'content': 'LUT_3D_SIZE 2\n0 0 0\n',
+    });
+    expect(picked.filename, 'Tokyo_Film.cube');
+    expect(picked.content, contains('LUT_3D_SIZE 2'));
+
+    final pickedBin = PickedBinaryFile.fromMap({
+      'filename': 'Nature_by_Links.NP3',
+      'bytes': [0x4E, 0x50, 0x33, 0x00],
+    });
+    expect(pickedBin.filename, 'Nature_by_Links.NP3');
+    expect(pickedBin.bytes, [0x4E, 0x50, 0x33, 0x00]);
+  });
 }

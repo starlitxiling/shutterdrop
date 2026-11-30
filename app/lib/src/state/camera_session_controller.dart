@@ -493,6 +493,8 @@ class CameraSessionController extends ChangeNotifier {
   Future<String> sharePreviewWithWatermark({
     required CameraMediaItem item,
     required WatermarkStyle style,
+    ColorFilterPreset? filterPreset,
+    double filterIntensity = 1.0,
   }) async {
     _isSharing = true;
     _lastShareFeedback = null;
@@ -508,14 +510,20 @@ class CameraSessionController extends ChangeNotifier {
         brand: activeBrand,
         filename: item.filename,
         exif: preview.exif ?? item.exif,
+        filterPreset: filterPreset,
+        filterIntensity: filterIntensity,
       );
-      final isPlainJpg = style == WatermarkStyle.none;
+      final hasFilter = filterPreset != null &&
+          !filterPreset.isIdentity &&
+          filterIntensity > 0.001;
+      final isPlainJpg = style == WatermarkStyle.none && !hasFilter;
       final baseName = item.filename.contains('.')
           ? item.filename.substring(0, item.filename.lastIndexOf('.'))
           : item.filename;
+      final suffix = hasFilter ? '${filterPreset.id}_${style.name}' : style.name;
       final outName = isPlainJpg
           ? '${baseName}_share.jpg'
-          : '${baseName}_${style.name}.png';
+          : '${baseName}_$suffix.png';
       final feedback = await saveAndShareMediaBytes(
         bytes: rendered,
         filename: outName,
@@ -524,6 +532,64 @@ class CameraSessionController extends ChangeNotifier {
       );
       _lastShareFeedback = feedback;
       return feedback;
+    } finally {
+      _isSharing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> saveFilteredExportToGallery({
+    required CameraMediaItem item,
+    required WatermarkStyle style,
+    ColorFilterPreset? filterPreset,
+    double filterIntensity = 1.0,
+  }) async {
+    _isSharing = true;
+    notifyListeners();
+    try {
+      final preview = await fetchInstantPreview(item);
+      if (preview == null) {
+        throw StateError('无法提取可导出的图像预览');
+      }
+      final rendered = await ExifWatermarkRenderer.renderCompositePng(
+        sourceImageBytes: preview.jpegBytes,
+        style: style,
+        brand: activeBrand,
+        filename: item.filename,
+        exif: preview.exif ?? item.exif,
+        filterPreset: filterPreset,
+        filterIntensity: filterIntensity,
+      );
+      final hasFilter = filterPreset != null &&
+          !filterPreset.isIdentity &&
+          filterIntensity > 0.001;
+      final isPlainJpg = style == WatermarkStyle.none && !hasFilter;
+      final baseName = item.filename.contains('.')
+          ? item.filename.substring(0, item.filename.lastIndexOf('.'))
+          : item.filename;
+      final outName = isPlainJpg
+          ? '${baseName}_export.jpg'
+          : '${baseName}_graded.png';
+      final path = await resolveTempFilePath(outName);
+      if (path == null) {
+        final kb = (rendered.length / 1024).toStringAsFixed(0);
+        _lastShareFeedback = '已合成滤镜成片 ($kb KB · $outName)';
+        return _lastShareFeedback!;
+      }
+      final target = await openDiskStreamTarget(outName);
+      if (target != null) {
+        target.addChunk(rendered);
+        await target.finish();
+        final savedLocation = await publishFileToGallery(
+          filePath: target.path,
+          filename: outName,
+          mimeType: isPlainJpg ? 'image/jpeg' : 'image/png',
+        );
+        _lastShareFeedback = '已导出到 $savedLocation ($outName)';
+        return _lastShareFeedback!;
+      }
+      _lastShareFeedback = '已导出成片 $outName';
+      return _lastShareFeedback!;
     } finally {
       _isSharing = false;
       notifyListeners();

@@ -241,6 +241,28 @@ class ShutterDropNative {
 
   // --- Lightweight Cache & Ledger Persistence ---
 
+  Future<PickedTextFile?> pickTextFile({
+    List<String> extensions = const ['cube'],
+  }) async {
+    final map = await _invokeSafe<Map<Object?, Object?>>(
+      'pickTextFile',
+      {'extensions': extensions},
+    );
+    if (map == null) return null;
+    return PickedTextFile.fromMap(map);
+  }
+
+  Future<PickedBinaryFile?> pickBinaryFile({
+    List<String> extensions = const ['np3', 'cube'],
+  }) async {
+    final map = await _invokeSafe<Map<Object?, Object?>>(
+      'pickBinaryFile',
+      {'extensions': extensions},
+    );
+    if (map == null) return null;
+    return PickedBinaryFile.fromMap(map);
+  }
+
   Future<String?> getTempDirectory() async {
     return _invokeSafe<String>('getTempDirectory');
   }

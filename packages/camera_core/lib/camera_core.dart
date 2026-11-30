@@ -5,9 +5,13 @@
 library;
 
 export 'src/camera_contract.dart';
+export 'src/media/cube_lut.dart';
 export 'src/media/exif_parser.dart';
 export 'src/media/jpeg_fixture_generator.dart';
+export 'src/media/nikon_np3_parser.dart';
+export 'src/media/qr_code.dart';
 export 'src/media/raw_preview_extractor.dart';
+export 'src/share/guest_drop_models.dart';
 export 'src/ptp/ptp_buffer.dart';
 export 'src/ptp/ptp_constants.dart';
 export 'src/ptp/ptp_engine.dart';
