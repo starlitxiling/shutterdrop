@@ -1,21 +1,18 @@
 import 'dart:async';
 
+import 'package:camera_core/camera_core.dart';
+import 'package:camera_drivers/camera_drivers.dart';
 import 'package:flutter/foundation.dart';
-import 'package:nikon_ptp/nikon_ptp.dart';
-import 'package:zbridge_native/zbridge_native.dart';
+import 'package:shutterdrop_native/shutterdrop_native.dart';
 
+import '../share/exif_watermark_renderer.dart';
+import 'native_usb_session.dart';
 import 'platform_bridge.dart';
 import 'transfer_ledger.dart';
 
-enum ConnectionMode {
-  disconnected,
-  usb,
-  wifiPtpIp,
-  simulator,
-}
-
 enum MediaFilter {
   all,
+  picked,
   jpeg,
   raw,
   video,
@@ -30,6 +27,18 @@ enum TransferStatus {
   cancelled,
 }
 
+class InstantPreviewData {
+  const InstantPreviewData({
+    required this.jpegBytes,
+    required this.sourceLabel,
+    this.exif,
+  });
+
+  final Uint8List jpegBytes;
+  final String sourceLabel;
+  final CameraExifInfo? exif;
+}
+
 class TransferTaskItem {
   TransferTaskItem({
     required this.item,
@@ -38,6 +47,8 @@ class TransferTaskItem {
     this.speedBytesPerSec = 0,
     this.errorMessage,
     this.savedLocation,
+    this.localFilePath,
+    this.previewBytes,
   });
 
   final CameraMediaItem item;
@@ -46,6 +57,8 @@ class TransferTaskItem {
   double speedBytesPerSec;
   String? errorMessage;
   String? savedLocation;
+  String? localFilePath;
+  Uint8List? previewBytes;
   final CancelToken cancelToken = CancelToken();
 
   double get progress => item.sizeBytes > 0
@@ -56,78 +69,101 @@ class TransferTaskItem {
 class CameraSessionController extends ChangeNotifier {
   CameraSessionController({
     TransferLedger? ledger,
-    ZBridgeNative? native,
-    Future<SimulatorHandle> Function()? simulatorStarter,
+    ShutterDropNative? native,
+    Future<CameraSession> Function(CameraBrand brand)? simulatorStarter,
+    Future<FtpPushSession> Function()? ftpStarter,
   })  : _ledger = ledger ?? TransferLedger(),
-        _native = native ?? ZBridgeNative.instance,
-        _simulatorStarter = simulatorStarter ?? startPlatformZ5Simulator;
+        _native = native ?? ShutterDropNative.instance,
+        _simulatorStarter = simulatorStarter ?? createSimulatorSession,
+        _ftpStarter = ftpStarter ?? startPlatformFtpReceiver;
 
   final TransferLedger _ledger;
-  final ZBridgeNative _native;
-  final Future<SimulatorHandle> Function() _simulatorStarter;
+  final ShutterDropNative _native;
+  final Future<CameraSession> Function(CameraBrand brand) _simulatorStarter;
+  final Future<FtpPushSession> Function() _ftpStarter;
 
-  ConnectionMode _mode = ConnectionMode.disconnected;
+  CameraSession? _session;
+  StreamSubscription<NativeEvent>? _nativeSub;
+  StreamSubscription<CameraSessionEvent>? _sessionSub;
+
   bool _isConnecting = false;
   bool _isLoadingMedia = false;
+  bool _isSharing = false;
   String? _statusError;
-  String _cameraModel = '未连接相机';
-  String _transportBadge = '离线';
-
-  PtpEngine? _engine;
-  SimulatorHandle? _simulatorHandle;
-  StreamSubscription<NativeEvent>? _nativeSub;
+  String? _lastShareFeedback;
+  String? _localIpAddress;
 
   List<NativeUsbCamera> _usbCameras = const [];
-  List<PtpStorageInfo> _storages = const [];
+  List<CameraStorage> _storages = const [];
   List<CameraMediaItem> _allMedia = const [];
-  final Map<int, Uint8List> _thumbCache = {};
-  final Set<int> _thumbInFlight = {};
-  final Map<int, Uint8List> _largePreviewCache = {};
+  final Map<String, Uint8List> _thumbCache = {};
+  final Set<String> _thumbInFlight = {};
+  final Map<String, InstantPreviewData> _largePreviewCache = {};
 
-  int? _selectedSlot; // null = all slots, 1 = Slot 1, 2 = Slot 2
+  String? _selectedStorageId;
   MediaFilter _mediaFilter = MediaFilter.all;
-  final Set<int> _selectedHandles = {};
+  final Set<String> _selectedIds = {};
 
   final List<TransferTaskItem> _tasks = [];
   bool _processingQueue = false;
+  bool _disposed = false;
   int _totalTransferredBytes = 0;
   double _currentSpeedBytesPerSec = 0;
 
-  ConnectionMode get mode => _mode;
-  bool get isConnected => _mode != ConnectionMode.disconnected;
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  bool get isConnected => _session?.isConnected == true;
   bool get isConnecting => _isConnecting;
   bool get isLoadingMedia => _isLoadingMedia;
+  bool get isSharing => _isSharing;
   String? get statusError => _statusError;
-  String get cameraModel => _cameraModel;
-  String get transportBadge => _transportBadge;
+  String? get lastShareFeedback => _lastShareFeedback;
+  String? get localIpAddress => _localIpAddress;
+
+  CameraBrand get activeBrand => _session?.brand ?? CameraBrand.generic;
+  CameraConnectionKind? get connectionKind => _session?.connectionKind;
+  CameraCapabilities get capabilities =>
+      _session?.capabilities ?? const CameraCapabilities();
+  String get cameraModel => _session?.cameraModel ?? '未连接相机';
+  String get transportBadge => _session?.transportLabel ?? '离线';
 
   List<NativeUsbCamera> get usbCameras => _usbCameras;
-  List<PtpStorageInfo> get storages => _storages;
-  int? get selectedSlot => _selectedSlot;
+  List<CameraStorage> get storages => _storages;
+  String? get selectedStorageId => _selectedStorageId;
   MediaFilter get mediaFilter => _mediaFilter;
-  Set<int> get selectedHandles => Set.unmodifiable(_selectedHandles);
+  Set<String> get selectedIds => Set.unmodifiable(_selectedIds);
   List<TransferTaskItem> get tasks => List.unmodifiable(_tasks);
   int get totalTransferredBytes => _totalTransferredBytes;
   double get currentSpeedMBps => _currentSpeedBytesPerSec / (1024 * 1024);
 
   int get activeTransferCount => _tasks
-      .where((t) =>
-          t.status == TransferStatus.queued ||
-          t.status == TransferStatus.downloading)
+      .where(
+        (t) =>
+            t.status == TransferStatus.queued ||
+            t.status == TransferStatus.downloading,
+      )
       .length;
 
   int get completedTransferCount =>
       _tasks.where((t) => t.status == TransferStatus.completed).length;
 
+  int get pickedCount => _allMedia.where(isPicked).length;
+
   bool isTransferred(CameraMediaItem item) => _ledger.contains(item.dedupKey);
+  bool isPicked(CameraMediaItem item) => _ledger.isPicked(item.dedupKey);
 
   List<CameraMediaItem> get filteredMedia {
     return _allMedia.where((item) {
-      if (_selectedSlot != null && item.slotNumber != _selectedSlot) {
+      if (_selectedStorageId != null && item.storageId != _selectedStorageId) {
         return false;
       }
       return switch (_mediaFilter) {
         MediaFilter.all => true,
+        MediaFilter.picked => isPicked(item),
         MediaFilter.jpeg => item.mediaKind == MediaKind.jpeg,
         MediaFilter.raw => item.mediaKind == MediaKind.raw,
         MediaFilter.video => item.mediaKind == MediaKind.video,
@@ -140,17 +176,19 @@ class CameraSessionController extends ChangeNotifier {
     await _ledger.load();
     _nativeSub ??= _native.nativeEvents.listen(_onNativeEvent);
     await refreshUsbCameras();
+    _localIpAddress = await _native.getLocalIpAddress();
   }
 
   void _onNativeEvent(NativeEvent event) {
     if (event.type == 'usb_attached' || event.type == 'usb_detached') {
       unawaited(refreshUsbCameras());
     } else if (event.type == 'usb_transfer_progress') {
-      final handle = (event.payload['handle'] as num?)?.toInt();
+      final handleNum = (event.payload['handle'] as num?)?.toInt();
       final bytes = (event.payload['bytesReceived'] as num?)?.toInt();
-      if (handle != null && bytes != null) {
+      if (handleNum != null && bytes != null) {
+        final targetId = PtpEngine.formatHandleId(handleNum);
         for (final t in _tasks) {
-          if (t.item.handle == handle &&
+          if (t.item.id == targetId &&
               t.status == TransferStatus.downloading) {
             t.bytesReceived = bytes;
             notifyListeners();
@@ -166,26 +204,47 @@ class CameraSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<bool> connectSimulator() async {
+  Future<bool> _attachSession(CameraSession session) async {
+    _session = session;
+    _sessionSub = session.events.listen(_onSessionEvent);
+    _storages = await session.listStorages();
+    await reloadMedia();
+    return true;
+  }
+
+  void _onSessionEvent(CameraSessionEvent event) {
+    if (event is MediaAddedEvent) {
+      if (event.item != null) {
+        _allMedia = [event.item!, ..._allMedia];
+        _tasks.insert(
+          0,
+          TransferTaskItem(
+            item: event.item!,
+            status: TransferStatus.completed,
+            bytesReceived: event.item!.sizeBytes,
+            savedLocation: 'FTP 实时入库',
+          ),
+        );
+        _totalTransferredBytes += event.item!.sizeBytes;
+        unawaited(_ledger.markTransferred(event.item!.dedupKey));
+        notifyListeners();
+      } else {
+        unawaited(reloadMedia());
+      }
+    }
+  }
+
+  Future<bool> connectBrandSimulator(CameraBrand brand) async {
     await disconnect();
     _isConnecting = true;
     _statusError = null;
     notifyListeners();
 
     try {
-      final handle = await _simulatorStarter();
-      _simulatorHandle = handle;
-      final engine = PtpEngine(handle.transport);
-      final info = await engine.connectAndOpenSession();
-      _engine = engine;
-      _mode = ConnectionMode.simulator;
-      _cameraModel = '${info.manufacturer.split(' ').first} ${info.model}';
-      _transportBadge = 'Z5 虚拟相机';
-      _storages = await engine.getStorages();
-      await reloadMedia();
-      return true;
+      final session = await _simulatorStarter(brand);
+      return await _attachSession(session);
     } catch (e) {
-      _statusError = '启动虚拟相机失败: $e';
+      _statusError = '启动 ${brand.displayName} 虚拟相机失败: $e';
       await disconnect();
       return false;
     } finally {
@@ -195,6 +254,7 @@ class CameraSessionController extends ChangeNotifier {
   }
 
   Future<bool> connectWifi({
+    required WifiProtocol protocol,
     required String host,
     required int port,
     String ssid = '',
@@ -217,16 +277,12 @@ class CameraSessionController extends ChangeNotifier {
         }
       }
 
-      final transport = await createTcpPtpIpTransport(host: host, port: port);
-      final engine = PtpEngine(transport);
-      final info = await engine.connectAndOpenSession();
-      _engine = engine;
-      _mode = ConnectionMode.wifiPtpIp;
-      _cameraModel = '${info.manufacturer.split(' ').first} ${info.model}';
-      _transportBadge = 'Wi-Fi PTP/IP · $host';
-      _storages = await engine.getStorages();
-      await reloadMedia();
-      return true;
+      final session = await connectWifiCameraSession(
+        protocol: protocol,
+        host: host.trim(),
+        port: port,
+      );
+      return await _attachSession(session);
     } catch (e) {
       _statusError = 'Wi-Fi 连接失败: $e';
       await disconnect();
@@ -237,37 +293,20 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
-  Future<bool> connectUsb([String? deviceId]) async {
+  Future<bool> connectUsb([NativeUsbCamera? explicitDevice]) async {
     await disconnect();
     _isConnecting = true;
     _statusError = null;
     notifyListeners();
 
     try {
-      final targetId = deviceId ??
-          (_usbCameras.isNotEmpty ? _usbCameras.first.deviceId : '');
-      final opened = await _native.openUsbSession(targetId);
-      if (!opened) {
-        throw StateError('未检测到可用 USB-C 相机或未授予 USB 权限');
+      final device = explicitDevice ?? _usbCameras.firstOrNull;
+      if (device == null) {
+        throw StateError('未检测到 USB-C 相机，请确认 OTG 连接线并授予权限');
       }
-      _mode = ConnectionMode.usb;
-      _cameraModel = 'Nikon Z 5 (USB-C)';
-      _transportBadge = 'USB-C 有线直连';
-      _storages = const [
-        PtpStorageInfo(
-          storageId: NikonConstants.z5Slot1StorageId,
-          storageType: 4,
-          filesystemType: 2,
-          accessCapability: 0,
-          maxCapacityBytes: 0,
-          freeSpaceBytes: 0,
-          freeSpaceInImages: 0,
-          storageDescription: 'USB Storage',
-          volumeLabel: 'Z5_USB',
-        ),
-      ];
-      await reloadMedia();
-      return true;
+      final usbSession = NativeUsbCameraSession(device: device, native: _native);
+      await usbSession.connect();
+      return await _attachSession(usbSession);
     } catch (e) {
       _statusError = 'USB 连接失败: $e';
       await disconnect();
@@ -278,71 +317,84 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
+  Future<bool> startFtpReceiver() async {
+    await disconnect();
+    _isConnecting = true;
+    _statusError = null;
+    notifyListeners();
+
+    try {
+      final ftpSession = await _ftpStarter();
+      _localIpAddress ??= ftpSession.listenHost;
+      return await _attachSession(ftpSession);
+    } catch (e) {
+      _statusError = '启动 FTP 接收端失败: $e';
+      await disconnect();
+      return false;
+    } finally {
+      _isConnecting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<CameraMediaItem?> simulateFtpPush({
+    CameraBrand senderBrand = CameraBrand.sony,
+  }) async {
+    if (_session is! FtpPushSession) {
+      final started = await startFtpReceiver();
+      if (!started) return null;
+    }
+    final ftp = _session;
+    if (ftp is! FtpPushSession) return null;
+    final item = await ftp.simulateCameraPush(senderBrand: senderBrand);
+    _safeNotify();
+    return item;
+  }
+
   Future<void> disconnect() async {
     _allMedia = const [];
     _storages = const [];
     _thumbCache.clear();
     _thumbInFlight.clear();
     _largePreviewCache.clear();
-    _selectedHandles.clear();
-    _selectedSlot = null;
+    _selectedIds.clear();
+    _selectedStorageId = null;
 
-    if (_mode == ConnectionMode.usb) {
-      await _native.closeUsbSession();
-    } else if (_mode == ConnectionMode.wifiPtpIp) {
-      await _native.unbindCameraWifi();
-    }
-    if (_engine != null) {
-      await _engine!.disconnectAndClose();
-      _engine = null;
-    }
-    if (_simulatorHandle != null) {
-      await _simulatorHandle!.stop();
-      _simulatorHandle = null;
+    final sub = _sessionSub;
+    _sessionSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
     }
 
-    _mode = ConnectionMode.disconnected;
-    _cameraModel = '未连接相机';
-    _transportBadge = '离线';
-    notifyListeners();
+    final current = _session;
+    _session = null;
+    if (current != null) {
+      if (current.connectionKind == CameraConnectionKind.wifiPtpIp ||
+          current.connectionKind == CameraConnectionKind.wifiHttp) {
+        await _native.unbindCameraWifi();
+      }
+      await current.disconnect();
+    }
+    _safeNotify();
   }
 
   Future<void> reloadMedia() async {
-    if (!isConnected) return;
+    final session = _session;
+    if (session == null || !session.isConnected) return;
     _isLoadingMedia = true;
     notifyListeners();
     try {
-      if (_mode == ConnectionMode.usb) {
-        final entries = await _native.usbListMedia(limit: 120);
-        _allMedia = entries
-            .map(
-              (e) => CameraMediaItem(
-                handle: e.handle,
-                storageId: e.storageId,
-                filename: e.filename,
-                formatCode: e.formatCode,
-                sizeBytes: e.sizeBytes,
-                width: e.width,
-                height: e.height,
-                captureDate: e.captureTimestampMs != null
-                    ? DateTime.fromMillisecondsSinceEpoch(e.captureTimestampMs!)
-                    : null,
-              ),
-            )
-            .toList(growable: false);
-      } else if (_engine != null) {
-        _allMedia = await _engine!.listMediaPage(limit: 120, newestFirst: true);
-      }
+      _allMedia = await session.listMedia(limit: 120);
     } catch (e) {
-      _statusError = '读取照片列表失败: $e';
+      _statusError = '读取媒体列表失败: $e';
     } finally {
       _isLoadingMedia = false;
       notifyListeners();
     }
   }
 
-  void setSlotFilter(int? slot) {
-    _selectedSlot = slot;
+  void setStorageFilter(String? storageId) {
+    _selectedStorageId = storageId;
     notifyListeners();
   }
 
@@ -351,80 +403,157 @@ class CameraSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void toggleSelection(int handle) {
-    if (_selectedHandles.contains(handle)) {
-      _selectedHandles.remove(handle);
+  void toggleSelection(String id) {
+    if (_selectedIds.contains(id)) {
+      _selectedIds.remove(id);
     } else {
-      _selectedHandles.add(handle);
+      _selectedIds.add(id);
     }
+    notifyListeners();
+  }
+
+  Future<void> togglePick(CameraMediaItem item) async {
+    final next = !isPicked(item);
+    await _ledger.setPicked(item.dedupKey, next);
     notifyListeners();
   }
 
   void selectAllUntransferred() {
     for (final item in filteredMedia) {
       if (!isTransferred(item)) {
-        _selectedHandles.add(item.handle);
+        _selectedIds.add(item.id);
       }
     }
     notifyListeners();
   }
 
   void clearSelection() {
-    _selectedHandles.clear();
+    _selectedIds.clear();
     notifyListeners();
   }
 
-  Uint8List? cachedThumbnail(int handle) => _thumbCache[handle];
+  Uint8List? cachedThumbnail(String id) => _thumbCache[id];
 
-  Future<Uint8List?> ensureThumbnail(int handle) async {
-    final existing = _thumbCache[handle];
+  Future<Uint8List?> ensureThumbnail(String id) async {
+    final existing = _thumbCache[id];
     if (existing != null) return existing;
-    if (_thumbInFlight.contains(handle)) return null;
-    _thumbInFlight.add(handle);
+    if (_thumbInFlight.contains(id)) return null;
+    final session = _session;
+    if (session == null) return null;
+    _thumbInFlight.add(id);
 
     try {
-      Uint8List? data;
-      if (_mode == ConnectionMode.usb) {
-        data = await _native.usbGetThumbnail(handle);
-      } else if (_engine != null) {
-        data = await _engine!.getThumbnail(handle);
-      }
+      final data = await session.getThumbnail(id);
       if (data != null && data.isNotEmpty) {
-        _thumbCache[handle] = data;
+        _thumbCache[id] = data;
         notifyListeners();
       }
       return data;
     } catch (_) {
       return null;
     } finally {
-      _thumbInFlight.remove(handle);
+      _thumbInFlight.remove(id);
     }
   }
 
-  Future<Uint8List?> fetchLargePreview(int handle) async {
-    final cached = _largePreviewCache[handle];
+  Future<InstantPreviewData?> fetchInstantPreview(CameraMediaItem item) async {
+    final cached = _largePreviewCache[item.id];
     if (cached != null) return cached;
+    final session = _session;
+    if (session == null) return null;
+
     try {
-      Uint8List? data;
-      if (_mode == ConnectionMode.usb) {
-        data = await _native.usbGetLargePreview(handle);
-      } else if (_engine != null) {
-        data = await _engine!.getLargePreview(handle);
-      }
-      if (data != null && data.isNotEmpty) {
-        _largePreviewCache[handle] = data;
-      }
+      final raw = await session.getLargePreview(item.id) ??
+          await session.getThumbnail(item.id);
+      if (raw == null || raw.isEmpty) return null;
+      final extracted = RawPreviewExtractor.extract(
+        raw,
+        filename: item.filename,
+      );
+      final data = InstantPreviewData(
+        jpegBytes: extracted?.jpegBytes ?? raw,
+        sourceLabel: item.isRaw
+            ? '${item.formatTag} 内嵌高清预览'
+            : (extracted?.sourceLabel ?? item.formatTag),
+        exif: extracted?.exif ?? item.exif,
+      );
+      _largePreviewCache[item.id] = data;
       return data;
     } catch (_) {
-      return _thumbCache[handle];
+      final thumb = _thumbCache[item.id];
+      if (thumb == null) return null;
+      return InstantPreviewData(
+        jpegBytes: thumb,
+        sourceLabel: item.formatTag,
+        exif: item.exif,
+      );
     }
+  }
+
+  Future<String> sharePreviewWithWatermark({
+    required CameraMediaItem item,
+    required WatermarkStyle style,
+  }) async {
+    _isSharing = true;
+    _lastShareFeedback = null;
+    notifyListeners();
+    try {
+      final preview = await fetchInstantPreview(item);
+      if (preview == null) {
+        throw StateError('无法提取可分享的预览图像');
+      }
+      final rendered = await ExifWatermarkRenderer.renderCompositePng(
+        sourceImageBytes: preview.jpegBytes,
+        style: style,
+        brand: activeBrand,
+        filename: item.filename,
+        exif: preview.exif ?? item.exif,
+      );
+      final isPlainJpg = style == WatermarkStyle.none;
+      final baseName = item.filename.contains('.')
+          ? item.filename.substring(0, item.filename.lastIndexOf('.'))
+          : item.filename;
+      final outName = isPlainJpg
+          ? '${baseName}_share.jpg'
+          : '${baseName}_${style.name}.png';
+      final feedback = await saveAndShareMediaBytes(
+        bytes: rendered,
+        filename: outName,
+        mimeType: isPlainJpg ? 'image/jpeg' : 'image/png',
+        shareText: 'Shot on ${preview.exif?.model ?? cameraModel} · ShutterDrop',
+      );
+      _lastShareFeedback = feedback;
+      return feedback;
+    } finally {
+      _isSharing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> shareCompletedTask(TransferTaskItem task) async {
+    if (task.localFilePath != null && !task.item.isRaw) {
+      final shared = await _native.shareFile(
+        filePath: task.localFilePath!,
+        mimeType: task.item.mimeType,
+        text: 'Shot on $cameraModel · ShutterDrop',
+      );
+      if (shared) {
+        _lastShareFeedback = '已调起系统分享：${task.item.filename}';
+        notifyListeners();
+        return _lastShareFeedback!;
+      }
+    }
+    return sharePreviewWithWatermark(
+      item: task.item,
+      style: WatermarkStyle.classicWhite,
+    );
   }
 
   void enqueueSelected() {
     final items = _allMedia
-        .where((m) => _selectedHandles.contains(m.handle))
+        .where((m) => _selectedIds.contains(m.id))
         .toList(growable: false);
-    _selectedHandles.clear();
+    _selectedIds.clear();
     enqueueItems(items);
   }
 
@@ -432,7 +561,7 @@ class CameraSessionController extends ChangeNotifier {
     for (final item in items) {
       final alreadyQueued = _tasks.any(
         (t) =>
-            t.item.handle == item.handle &&
+            t.item.id == item.id &&
             (t.status == TransferStatus.queued ||
                 t.status == TransferStatus.downloading),
       );
@@ -470,57 +599,77 @@ class CameraSessionController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    final session = _session;
+    if (session == null) {
+      task.status = TransferStatus.failed;
+      task.errorMessage = '相机未连接';
+      notifyListeners();
+      return;
+    }
 
     task.status = TransferStatus.downloading;
     task.errorMessage = null;
     notifyListeners();
 
     try {
-      if (_mode == ConnectionMode.usb) {
-        final path = await resolveTempFilePath(task.item.filename);
-        if (path == null) {
+      if (session is NativeUsbCameraSession) {
+        final targetPath = await resolveTempFilePath(task.item.filename);
+        if (targetPath == null) {
           throw StateError('无法分配本地临时文件');
         }
         final sw = Stopwatch()..start();
-        final ok = await _native.usbDownloadToFile(
-          handle: task.item.handle,
-          targetPath: path,
+        final ok = await session.downloadDirectlyToFile(
+          mediaId: task.item.id,
+          targetPath: targetPath,
         );
         if (!ok) {
-          throw StateError('USB 读取对象失败');
+          throw StateError('USB 读取原文件失败');
         }
-        await _native.saveToGallery(
-          filePath: path,
-          filename: task.item.filename,
-          mimeType: task.item.mimeType,
-        );
         final elapsed = sw.elapsedMicroseconds / 1e6;
         task.bytesReceived = task.item.sizeBytes;
         task.speedBytesPerSec =
             elapsed > 0 ? task.item.sizeBytes / elapsed : 0.0;
-        task.savedLocation = '相册 / Z-Bridge';
-      } else if (_engine != null) {
-        final bytes = await _engine!.downloadObjectBytes(
-          task.item.handle,
-          expectedSize: task.item.sizeBytes,
-          cancelToken: task.cancelToken,
-          onProgress: (p) {
-            task.bytesReceived = p.bytesReceived;
-            task.speedBytesPerSec = p.bytesPerSecond;
-            _currentSpeedBytesPerSec = p.bytesPerSecond;
-            notifyListeners();
-          },
-        );
-        final savedPath = await saveBytesToTempAndGallery(
-          bytes: bytes,
+        task.localFilePath = targetPath;
+        task.savedLocation = await publishFileToGallery(
+          filePath: targetPath,
           filename: task.item.filename,
           mimeType: task.item.mimeType,
         );
-        task.bytesReceived = bytes.length;
-        task.savedLocation =
-            savedPath != null ? '相册 / Z-Bridge' : '内存校验通过 (${bytes.length} B)';
       } else {
-        throw StateError('相机未连接');
+        // Stream chunks directly to disk on IO so 200MB .3FR never sits in RAM.
+        final diskTarget = await openDiskStreamTarget(task.item.filename);
+        var receivedBytes = 0;
+        try {
+          await session.downloadMedia(
+            task.item.id,
+            cancelToken: task.cancelToken,
+            onChunk: (chunk) {
+              receivedBytes += chunk.length;
+              diskTarget?.addChunk(chunk);
+            },
+            onProgress: (p) {
+              task.bytesReceived = p.bytesReceived;
+              task.speedBytesPerSec = p.bytesPerSecond;
+              _currentSpeedBytesPerSec = p.bytesPerSecond;
+              notifyListeners();
+            },
+          );
+          if (diskTarget != null) {
+            await diskTarget.finish();
+            task.localFilePath = diskTarget.path;
+            task.savedLocation = await publishFileToGallery(
+              filePath: diskTarget.path,
+              filename: task.item.filename,
+              mimeType: task.item.mimeType,
+            );
+          } else {
+            task.savedLocation = '内存校验通过 ($receivedBytes B)';
+          }
+          task.bytesReceived = receivedBytes;
+        } catch (e) {
+          await diskTarget?.finish();
+          rethrow;
+        }
       }
 
       task.status = TransferStatus.completed;
@@ -551,15 +700,19 @@ class CameraSessionController extends ChangeNotifier {
   }
 
   void clearCompletedTasks() {
-    _tasks.removeWhere((t) =>
-        t.status == TransferStatus.completed ||
-        t.status == TransferStatus.cancelled);
+    _tasks.removeWhere(
+      (t) =>
+          t.status == TransferStatus.completed ||
+          t.status == TransferStatus.cancelled,
+    );
     notifyListeners();
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _nativeSub?.cancel();
+    _sessionSub?.cancel();
     unawaited(disconnect());
     super.dispose();
   }

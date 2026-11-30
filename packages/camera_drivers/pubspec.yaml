@@ -1,0 +1,16 @@
+name: camera_drivers
+description: Multi-brand camera protocol drivers (Hasselblad, Sony, Nikon, Canon, Fujifilm), built-in FTP push receiver, and offline simulators for ShutterDrop.
+version: 0.2.0
+publish_to: none
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  camera_core:
+    path: ../camera_core
+  crypto: ^3.0.6
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.8

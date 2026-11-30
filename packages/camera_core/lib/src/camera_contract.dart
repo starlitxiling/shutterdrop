@@ -1,0 +1,426 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+/// Supported camera brands across USB-C, Wi-Fi PTP/IP, HTTP/CCAPI, and FTP.
+enum CameraBrand {
+  hasselblad(
+    displayName: '哈苏 Hasselblad',
+    englishName: 'HASSELBLAD',
+    accentHex: 0xFFFF5A1F,
+    primaryRawExt: '3FR',
+    defaultProtocolLabel: 'USB-C MTP / SSD',
+  ),
+  sony(
+    displayName: '索尼 Sony',
+    englishName: 'SONY',
+    accentHex: 0xFFF26522,
+    primaryRawExt: 'ARW',
+    defaultProtocolLabel: 'FTP 推图 / HTTP',
+  ),
+  nikon(
+    displayName: '尼康 Nikon',
+    englishName: 'NIKON',
+    accentHex: 0xFFFFE600,
+    primaryRawExt: 'NEF',
+    defaultProtocolLabel: 'PTP/IP + BLE',
+  ),
+  canon(
+    displayName: '佳能 Canon',
+    englishName: 'CANON',
+    accentHex: 0xFFE01E26,
+    primaryRawExt: 'CR3',
+    defaultProtocolLabel: 'CCAPI REST',
+  ),
+  fujifilm(
+    displayName: '富士 Fujifilm',
+    englishName: 'FUJIFILM',
+    accentHex: 0xFF00A86B,
+    primaryRawExt: 'RAF',
+    defaultProtocolLabel: 'PTP/IP 55740',
+  ),
+  generic(
+    displayName: '通用相机',
+    englishName: 'CAMERA',
+    accentHex: 0xFF38BDF8,
+    primaryRawExt: 'RAW',
+    defaultProtocolLabel: 'USB / FTP',
+  );
+
+  const CameraBrand({
+    required this.displayName,
+    required this.englishName,
+    required this.accentHex,
+    required this.primaryRawExt,
+    required this.defaultProtocolLabel,
+  });
+
+  final String displayName;
+  final String englishName;
+  final int accentHex;
+  final String primaryRawExt;
+  final String defaultProtocolLabel;
+
+  static CameraBrand fromVendorId(int vendorId) {
+    return switch (vendorId) {
+      0x1D5C || 0x2C70 || 0x0525 => CameraBrand.hasselblad,
+      0x054C => CameraBrand.sony,
+      0x04B0 => CameraBrand.nikon,
+      0x04A9 => CameraBrand.canon,
+      0x04CB => CameraBrand.fujifilm,
+      _ => CameraBrand.generic,
+    };
+  }
+
+  static CameraBrand fromManufacturerOrModel(String text) {
+    final lower = text.toLowerCase();
+    if (lower.contains('hasselblad') || lower.contains('x2d') || lower.contains('907x')) {
+      return CameraBrand.hasselblad;
+    }
+    if (lower.contains('sony') || lower.contains('ilce') || lower.contains('a7')) {
+      return CameraBrand.sony;
+    }
+    if (lower.contains('nikon') || lower.contains('z 5') || lower.contains('z5') || lower.contains('z 8') || lower.contains('z8')) {
+      return CameraBrand.nikon;
+    }
+    if (lower.contains('canon') || lower.contains('eos')) {
+      return CameraBrand.canon;
+    }
+    if (lower.contains('fuji') || lower.contains('x-t') || lower.contains('gfx')) {
+      return CameraBrand.fujifilm;
+    }
+    return CameraBrand.generic;
+  }
+}
+
+enum CameraConnectionKind {
+  usb,
+  wifiPtpIp,
+  wifiHttp,
+  ftpReceiver,
+  simulator,
+}
+
+enum MediaKind {
+  jpeg,
+  raw,
+  video,
+  other,
+}
+
+class CameraCapabilities {
+  const CameraCapabilities({
+    this.supportsMultiStorage = true,
+    this.supportsLargePreview = true,
+    this.supportsResumableDownload = false,
+    this.supportsBleGps = false,
+    this.supportsLivePush = false,
+    this.supportsRawEmbeddedPreview = true,
+    this.supports64BitObjects = true,
+  });
+
+  final bool supportsMultiStorage;
+  final bool supportsLargePreview;
+  final bool supportsResumableDownload;
+  final bool supportsBleGps;
+  final bool supportsLivePush;
+  final bool supportsRawEmbeddedPreview;
+  final bool supports64BitObjects;
+}
+
+class CameraStorage {
+  const CameraStorage({
+    required this.id,
+    required this.label,
+    this.maxCapacityBytes = 0,
+    this.freeSpaceBytes = 0,
+    this.slotIndex = 1,
+  });
+
+  final String id;
+  final String label;
+  final int maxCapacityBytes;
+  final int freeSpaceBytes;
+  final int slotIndex;
+}
+
+class CameraExifInfo {
+  const CameraExifInfo({
+    this.make,
+    this.model,
+    this.lensModel,
+    this.focalLength,
+    this.aperture,
+    this.shutterSpeed,
+    this.iso,
+    this.dateTaken,
+  });
+
+  final String? make;
+  final String? model;
+  final String? lensModel;
+  final String? focalLength;
+  final String? aperture;
+  final String? shutterSpeed;
+  final int? iso;
+  final DateTime? dateTaken;
+
+  String get exposureSummary {
+    final parts = <String>[
+      if (focalLength != null && focalLength!.isNotEmpty) focalLength!,
+      if (aperture != null && aperture!.isNotEmpty) aperture!,
+      if (shutterSpeed != null && shutterSpeed!.isNotEmpty) shutterSpeed!,
+      if (iso != null && iso! > 0) 'ISO $iso',
+    ];
+    return parts.join('  ·  ');
+  }
+
+  String get cameraAndLensSummary {
+    final parts = <String>[
+      if (model != null && model!.isNotEmpty) model!,
+      if (lensModel != null && lensModel!.isNotEmpty) lensModel!,
+    ];
+    return parts.join(' · ');
+  }
+}
+
+class CameraMediaItem {
+  const CameraMediaItem({
+    required this.id,
+    required this.storageId,
+    required this.storageLabel,
+    required this.filename,
+    required this.mediaKind,
+    required this.formatTag,
+    required this.sizeBytes,
+    this.width = 0,
+    this.height = 0,
+    this.captureDate,
+    this.isProtected = false,
+    this.exif,
+  });
+
+  /// Opaque driver-specific media identifier (e.g. `0x00010001`, HTTP path, FTP key).
+  final String id;
+  final String storageId;
+  final String storageLabel;
+  final String filename;
+  final MediaKind mediaKind;
+  final String formatTag;
+  final int sizeBytes;
+  final int width;
+  final int height;
+  final DateTime? captureDate;
+  final bool isProtected;
+  final CameraExifInfo? exif;
+
+  bool get isRaw => mediaKind == MediaKind.raw;
+
+  String get mimeType => mimeTypeForFilename(filename, mediaKind);
+
+  /// Stable deduplication key across reconnects when driver IDs shift.
+  String get dedupKey => '$storageId:$filename:$sizeBytes';
+
+  static String extractFormatTag(String filename, MediaKind kind) {
+    final dot = filename.lastIndexOf('.');
+    if (dot >= 0 && dot < filename.length - 1) {
+      return filename.substring(dot + 1).toUpperCase();
+    }
+    return switch (kind) {
+      MediaKind.jpeg => 'JPG',
+      MediaKind.raw => 'RAW',
+      MediaKind.video => 'MP4',
+      MediaKind.other => 'FILE',
+    };
+  }
+
+  static MediaKind classifyMediaKind(String filename, [int formatCode = 0]) {
+    final lower = filename.toLowerCase();
+    if (lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.hif') ||
+        lower.endsWith('.heif') ||
+        formatCode == 0x3801) {
+      return MediaKind.jpeg;
+    }
+    if (lower.endsWith('.3fr') ||
+        lower.endsWith('.fff') ||
+        lower.endsWith('.arw') ||
+        lower.endsWith('.srf') ||
+        lower.endsWith('.sr2') ||
+        lower.endsWith('.nef') ||
+        lower.endsWith('.nrw') ||
+        lower.endsWith('.cr3') ||
+        lower.endsWith('.cr2') ||
+        lower.endsWith('.raf') ||
+        lower.endsWith('.dng') ||
+        formatCode == 0x3800 ||
+        formatCode == 0x3000 ||
+        formatCode == 0xB101) {
+      return MediaKind.raw;
+    }
+    if (lower.endsWith('.mov') ||
+        lower.endsWith('.mp4') ||
+        formatCode == 0x300D ||
+        formatCode == 0xB982) {
+      return MediaKind.video;
+    }
+    return MediaKind.other;
+  }
+
+  static String mimeTypeForFilename(String filename, [MediaKind? kind]) {
+    final ext = extractFormatTag(filename, kind ?? MediaKind.other);
+    return switch (ext) {
+      'JPG' || 'JPEG' => 'image/jpeg',
+      'HIF' || 'HEIF' => 'image/heif',
+      'PNG' => 'image/png',
+      '3FR' || 'FFF' => 'image/x-hasselblad-3fr',
+      'ARW' => 'image/x-sony-arw',
+      'NEF' || 'NRW' => 'image/x-nikon-nef',
+      'CR3' || 'CR2' => 'image/x-canon-cr3',
+      'RAF' => 'image/x-fuji-raf',
+      'DNG' => 'image/x-adobe-dng',
+      'MOV' => 'video/quicktime',
+      'MP4' => 'video/mp4',
+      _ => 'application/octet-stream',
+    };
+  }
+
+  static DateTime? parsePtpDateTime(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.length < 15) return null;
+    final match = RegExp(
+      r'^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})',
+    ).firstMatch(trimmed);
+    if (match == null) return null;
+    final y = int.parse(match.group(1)!);
+    final m = int.parse(match.group(2)!);
+    final d = int.parse(match.group(3)!);
+    final hh = int.parse(match.group(4)!);
+    final mm = int.parse(match.group(5)!);
+    final ss = int.parse(match.group(6)!);
+    return DateTime(y, m, d, hh, mm, ss);
+  }
+
+  static String formatPtpDateTime(DateTime dt) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    final y = dt.year.toString().padLeft(4, '0');
+    return '$y${two(dt.month)}${two(dt.day)}T${two(dt.hour)}${two(dt.minute)}${two(dt.second)}';
+  }
+}
+
+sealed class CameraSessionEvent {
+  const CameraSessionEvent();
+}
+
+class MediaAddedEvent extends CameraSessionEvent {
+  const MediaAddedEvent({this.item, this.mediaId});
+
+  final CameraMediaItem? item;
+  final String? mediaId;
+}
+
+class DisconnectedEvent extends CameraSessionEvent {
+  const DisconnectedEvent(this.reason);
+
+  final String reason;
+}
+
+class InfoEvent extends CameraSessionEvent {
+  const InfoEvent(this.message);
+
+  final String message;
+}
+
+class TransferProgress {
+  const TransferProgress({
+    required this.bytesReceived,
+    required this.totalBytes,
+    required this.bytesPerSecond,
+  });
+
+  final int bytesReceived;
+  final int totalBytes;
+  final double bytesPerSecond;
+
+  double get fraction =>
+      totalBytes > 0 ? (bytesReceived / totalBytes).clamp(0.0, 1.0) : 0.0;
+}
+
+class CancelToken {
+  bool _cancelled = false;
+  final List<void Function()> _listeners = [];
+
+  bool get isCancelled => _cancelled;
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    for (final listener in List<void Function()>.from(_listeners)) {
+      listener();
+    }
+    _listeners.clear();
+  }
+
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+}
+
+/// Brand-agnostic camera session implemented by USB, PTP/IP, CCAPI, Sony HTTP,
+/// built-in FTP push receiver, and offline camera simulators.
+abstract class CameraSession {
+  CameraBrand get brand;
+  String get cameraModel;
+  String get transportLabel;
+  CameraConnectionKind get connectionKind;
+  CameraCapabilities get capabilities;
+  bool get isConnected;
+  Stream<CameraSessionEvent> get events;
+
+  Future<List<CameraStorage>> listStorages();
+
+  Future<List<CameraMediaItem>> listMedia({
+    String? storageId,
+    int offset = 0,
+    int limit = 120,
+  });
+
+  Future<Uint8List?> getThumbnail(String mediaId);
+
+  Future<Uint8List?> getLargePreview(String mediaId);
+
+  Future<void> downloadMedia(
+    String mediaId, {
+    required FutureOr<void> Function(Uint8List chunk) onChunk,
+    void Function(TransferProgress progress)? onProgress,
+    CancelToken? cancelToken,
+  });
+
+  Future<void> disconnect();
+}
+
+/// Optional BLE companion codec abstraction per camera brand.
+abstract class CameraBleCompanion {
+  CameraBrand get brand;
+  String get serviceUuid;
+  String get timeCharacteristicUuid;
+  String get geoCharacteristicUuid;
+
+  Uint8List encodeTime(
+    DateTime localTime, {
+    Duration? utcOffset,
+    bool dst = false,
+  });
+
+  Uint8List encodeGps({
+    required double latitude,
+    required double longitude,
+    double altitudeMeters = 0.0,
+    required DateTime utcTime,
+    bool validFix = true,
+  });
+}

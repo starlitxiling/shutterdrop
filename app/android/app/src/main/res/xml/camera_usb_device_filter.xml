@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Sony Corporation: 0x054C (1356) -->
+    <usb-device vendor-id="1356" />
+    <!-- Nikon Corporation: 0x04B0 (1200) -->
+    <usb-device vendor-id="1200" />
+    <!-- Canon Inc.: 0x04A9 (1193) -->
+    <usb-device vendor-id="1193" />
+    <!-- Fujifilm Corporation: 0x04CB (1227) -->
+    <usb-device vendor-id="1227" />
+    <!-- Hasselblad USB Vendor IDs: 0x1D5C (7516), 0x2C70 (11376), 0x0525 (1317) -->
+    <usb-device vendor-id="7516" />
+    <usb-device vendor-id="11376" />
+    <usb-device vendor-id="1317" />
+    <!-- Generic Still Image Class (Class 6, Subclass 1, Protocol 1) fallback -->
+    <usb-device class="6" subclass="1" protocol="1" />
+</resources>

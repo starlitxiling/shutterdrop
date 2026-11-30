@@ -17,6 +17,20 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.1.2"
+  camera_core:
+    dependency: "direct main"
+    description:
+      path: "../packages/camera_core"
+      relative: true
+    source: path
+    version: "0.2.0"
+  camera_drivers:
+    dependency: "direct main"
+    description:
+      path: "../packages/camera_drivers"
+      relative: true
+    source: path
+    version: "0.2.0"
   characters:
     dependency: transitive
     description:
@@ -131,13 +145,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.18.0"
-  nikon_ptp:
-    dependency: "direct main"
-    description:
-      path: "../packages/nikon_ptp"
-      relative: true
-    source: path
-    version: "0.1.0"
   path:
     dependency: transitive
     description:
@@ -146,6 +153,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.9.1"
+  shutterdrop_native:
+    dependency: "direct main"
+    description:
+      path: "../packages/shutterdrop_native"
+      relative: true
+    source: path
+    version: "0.2.0"
   sky_engine:
     dependency: transitive
     description: flutter
@@ -215,13 +229,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "15.4.0"
-  zbridge_native:
-    dependency: "direct main"
-    description:
-      path: "../packages/zbridge_native"
-      relative: true
-    source: path
-    version: "0.1.0"
 sdks:
   dart: ">=3.10.0-0 <4.0.0"
   flutter: ">=3.24.0"

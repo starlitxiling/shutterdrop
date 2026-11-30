@@ -1,55 +1,53 @@
-# Z-Bridge Architecture
+# ShutterDrop Architecture
 
-## 1. Cross-Platform Layering
+## 1. Four-Layer Hardware Abstraction
 
 ```text
-+-------------------------------------------------------------------+
-|                         app/ (Flutter UI)                         |
-|  Connect Hub  |  Fast Gallery  |  Transfer Queue  |  BLE & GPS    |
-+-------------------------------+-----------------------------------+
-                                |
-        +-----------------------+-----------------------+
-        v                                               v
-packages/nikon_ptp                              packages/zbridge_native
-(Pure Dart + dart:io TCP)                       (Method/Event Channels)
-- PtpEngine                                     - Android (Kotlin):
-- PtpIpTransport (TCP 15740)                      * UsbPtpProtocol (Class 6)
-- NikonBleCodec (0x2006 / 0x2007)                 * WifiNetworkBinder (API 29+)
-- InMemoryNikonZ5Transport                        * MediaStoreSaver (IS_PENDING)
-- NikonZ5PtpIpServer (TCP Simulator)              * NikonBleManager + FGS
-                                                - iOS (Swift):
-                                                  * ImageCaptureUsbBridge
-                                                  * WifiHotspotHelper (NEHotspot)
-                                                  * PhotoLibrarySaver (Photos)
-                                                  * NikonCoreBluetoothManager
++------------------------------------------------------------------------+
+|  Layer 4: app/ (Flutter UI, Controllers & EXIF Watermark Studio)       |
+|  Connect (by transport mode) | Gallery (picks/RAW) | Transfers & Share |
++------------------------------------+-----------------------------------+
+                                     | talks only to CameraSession
+         +---------------------------+---------------------------+
+         v                                                       v
+packages/camera_core + camera_drivers               packages/shutterdrop_native
+- CameraSession / CameraCapabilities                - Android (Kotlin):
+- Hasselblad (1TB SSD, .3FR/.FFF)                     * UsbPtpProtocol (64-bit)
+- Sony (HTTP JSON-RPC + RFC 959 FTP Push)             * NativeShareHelper (FileProvider)
+- Nikon (PTP/IP 15740 + BLE 0xDE00)                   * MediaStoreSaver / WifiNetworkBinder
+- Canon (CCAPI HTTP REST + .CR3)                      * BleGattManager + ForegroundService
+- Fujifilm (PTP/IP 55740 + .RAF)                    - iOS (Swift):
+- Pure-Dart ExifParser & RawPreviewExtractor          * ImageCaptureUsbBridge (ICCameraDevice)
+                                                      * NativeShareSheet (UIActivityVC)
+                                                      * PhotoLibrarySaver / CoreBluetooth
 ```
 
-### Why Web-Safe Split in `nikon_ptp`?
-- `package:nikon_ptp/nikon_ptp.dart` contains zero `dart:io` imports, enabling Flutter Web compilation and headless browser UI verification alongside Android/iOS/Desktop.
-- `package:nikon_ptp/io.dart` exports `PtpIpTransport` and `NikonZ5PtpIpServer` for native Socket targets.
+### Web-Safe Isolation
+- `package:camera_core/camera_core.dart` and `package:camera_drivers/camera_drivers.dart` have **zero `dart:io` imports** and use `dart2js`-safe 32-bit split arithmetic for 64-bit PTP integers (`PtpReader.readUint64` / `PtpWriter.writeUint64`).
+- Socket, HTTP server, and RFC 959 FTP server implementations reside exclusively in `io.dart` entrypoints.
 
 ---
 
-## 2. Protocol Optimizations for Nikon Z5
+## 2. Performance & Sharing Optimizations
 
-| Stage | SnapBridge Bottleneck | Z-Bridge Optimization |
+| Stage | Bottleneck | ShutterDrop Optimization |
 | :--- | :--- | :--- |
-| Enumeration | Sequential `GetObjectInfo` oldest-first | Reverse-sorted handles + bulk `GetObjectPropList (0x9805)` with automatic `0x1008` fallback |
-| Preview | Pulls large JPEGs or slow BLE thumbnails | Two-tier: `GetThumb (0x100A)` for grid, `NikonGetLargeThumb (0x90C4)` for full-screen inspect |
-| Transfer | Small socket buffers / BLE fallback | 256 KB streaming chunk pipeline directly to disk / `MediaStore` / `PHPhotoLibrary` |
-| Reliability | Android drops internet-less camera AP | `WifiNetworkSpecifier` + `bindProcessToNetwork`; `GetPartialObject (0x101B)` resume |
-| Dual Slots | Confusing card mixing | Explicit Nikon Z5 Slot 1 (`0x00010001`) / Slot 2 (`0x00020001`) filtering |
+| Large RAW Preview | Downloading 200 MB `.3FR` / `.ARW` to preview | Pure-Dart `RawPreviewExtractor` pulls embedded JPEG + EXIF directly (`0x90C4`, `PRVW`, `FUJIFILMCCD-RAW`, TIFF IFD) |
+| Large RAW Transfer | Holding 200 MB files in Dart `Uint8List` | Chunked streaming directly to disk (`IOSink` / Android `FileOutputStream` / iOS `ICCameraDevice`) |
+| Wireless Push | Proprietary Wi-Fi encryption (Sony/Canon/Nikon) | Built-in RFC 959 FTP Push receiver (`FtpPushReceiverServer`) for 5GHz full-speed auto-push |
+| Brand Switching | Brand conditionals scattered in UI | Single `CameraSession` interface + capability flags (`CameraCapabilities`) |
+| Instant Sharing | Manual crop/framing before posting | Live `ExifWatermarkRenderer` (Classic White, Dark Film, Minimal Badge, Original) -> PNG + OS share sheet |
 
 ---
 
-## 3. Native Bridge Channel Contract (`dev.zbridge.app`)
+## 3. Native Bridge Channel Contract (`dev.shutterdrop.app`)
 
-- **MethodChannel**: `dev.zbridge.app/camera`
+- **MethodChannel**: `dev.shutterdrop.app/camera`
   - `getCapabilities`
-  - `listUsbCameras`, `openUsbSession`, `closeUsbSession`, `usbListMedia`, `usbGetThumbnail`, `usbGetLargePreview`, `usbDownloadToFile`
-  - `bindToCameraWifi`, `unbindCameraWifi`, `saveToGallery`
+  - `listUsbCameras`, `openUsbSession`, `closeUsbSession`, `usbListStorages`, `usbListMedia`, `usbGetThumbnail`, `usbGetLargePreview`, `usbDownloadToFile`
+  - `bindToCameraWifi`, `unbindCameraWifi`, `getLocalIpAddress`, `saveToGallery`, `shareFile`
   - `bleStartScan`, `bleStopScan`, `bleConnect`, `bleDisconnect`, `bleWriteCharacteristic`, `bleReadCharacteristic`, `bleSetGpsSyncEnabled`, `bleTriggerWifiWakeup`
   - `getTempDirectory`, `getStringList`, `setStringList`
-- **EventChannel**: `dev.zbridge.app/events`
+- **EventChannel**: `dev.shutterdrop.app/events`
   - `usb_attached`, `usb_detached`, `usb_transfer_progress`
   - `ble_device_found`, `ble_state`, `ble_gatt_log`, `location_update`

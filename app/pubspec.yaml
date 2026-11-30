@@ -1,18 +1,20 @@
-name: zbridge_app
-description: High-speed Nikon Z5 SnapBridge alternative with USB-C PTP, Wi-Fi PTP/IP, and BLE GPS/Time sync.
+name: shutterdrop_app
+description: ShutterDrop — High-speed multi-brand camera transfer, RAW instant preview, EXIF watermark frames & 1-tap sharing (Hasselblad, Sony, Nikon, Canon, Fujifilm).
 publish_to: none
-version: 0.1.0+1
+version: 0.2.0+1
 
 environment:
   sdk: ^3.5.0
 
 dependencies:
+  camera_core:
+    path: ../packages/camera_core
+  camera_drivers:
+    path: ../packages/camera_drivers
   flutter:
     sdk: flutter
-  nikon_ptp:
-    path: ../packages/nikon_ptp
-  zbridge_native:
-    path: ../packages/zbridge_native
+  shutterdrop_native:
+    path: ../packages/shutterdrop_native
 
 dev_dependencies:
   flutter_test:

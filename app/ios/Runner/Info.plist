@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Z-Bridge</string>
+	<string>ShutterDrop</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>zbridge_app</string>
+	<string>ShutterDrop</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -27,15 +27,15 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Z-Bridge connects directly to your Nikon camera over Wi-Fi PTP/IP (port 15740) for high-speed photo and video transfer.</string>
+	<string>ShutterDrop connects to cameras over Wi-Fi (PTP/IP, CCAPI, Sony HTTP, FTP) for high-speed photo and video transfer.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Z-Bridge uses Bluetooth Low Energy to pair with your Nikon Z5 for clock sync and GPS tagging.</string>
+	<string>ShutterDrop uses Bluetooth Low Energy to pair with supported cameras for clock sync and GPS tagging.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Z-Bridge reads your GPS coordinates to geotag photos on your Nikon camera.</string>
+	<string>ShutterDrop reads your GPS coordinates to geotag photos on compatible cameras.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Z-Bridge periodically sends GPS coordinates over BLE to geotag photos even when the screen is off.</string>
+	<string>ShutterDrop periodically sends GPS coordinates over BLE to geotag photos in the background.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Z-Bridge saves imported JPEG, NEF RAW, and MOV/MP4 files into your Z-Bridge Photos album.</string>
+	<string>ShutterDrop saves imported JPEG, RAW, watermark composites, and video files into your ShutterDrop Photos album.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>

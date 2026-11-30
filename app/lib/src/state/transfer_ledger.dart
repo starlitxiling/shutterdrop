@@ -1,42 +1,65 @@
-import 'package:zbridge_native/zbridge_native.dart';
+import 'package:shutterdrop_native/shutterdrop_native.dart';
 
-/// Persists transferred `dedupKey`s so already-imported shots on SD cards
-/// are highlighted and skipped during one-tap "全选未传".
+/// Persists transferred and star-picked (`精选`) `dedupKey`s across reconnects.
 class TransferLedger {
-  static const _storageKey = 'zbridge_transferred_keys_v1';
+  TransferLedger({ShutterDropNative? native})
+      : _native = native ?? ShutterDropNative.instance;
 
-  final Set<String> _keys = <String>{};
+  static const _transferredKey = 'shutterdrop_transferred_keys_v1';
+  static const _pickedKey = 'shutterdrop_picked_keys_v1';
+
+  final ShutterDropNative _native;
+  final Set<String> _transferred = <String>{};
+  final Set<String> _picked = <String>{};
   bool _loaded = false;
 
-  Set<String> get keys => Set<String>.unmodifiable(_keys);
+  Set<String> get keys => Set.unmodifiable(_transferred);
+  Set<String> get pickedKeys => Set.unmodifiable(_picked);
 
-  bool contains(String dedupKey) => _keys.contains(dedupKey);
+  bool contains(String dedupKey) => _transferred.contains(dedupKey);
+  bool isPicked(String dedupKey) => _picked.contains(dedupKey);
 
   Future<void> load() async {
     if (_loaded) return;
     _loaded = true;
     try {
-      final list = await ZBridgeNative.instance.getStringList(_storageKey);
-      _keys.addAll(list);
+      _transferred.addAll(await _native.getStringList(_transferredKey));
+      _picked.addAll(await _native.getStringList(_pickedKey));
     } catch (_) {
       // Safe no-op on Web/tests without native plugin channel.
     }
   }
 
   Future<void> markTransferred(String dedupKey) async {
-    _keys.add(dedupKey);
+    _transferred.add(dedupKey);
     try {
-      await ZBridgeNative.instance.setStringList(
-        _storageKey,
-        _keys.toList(growable: false),
+      await _native.setStringList(
+        _transferredKey,
+        _transferred.toList(growable: false),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> setPicked(String dedupKey, bool picked) async {
+    if (picked) {
+      _picked.add(dedupKey);
+    } else {
+      _picked.remove(dedupKey);
+    }
+    try {
+      await _native.setStringList(
+        _pickedKey,
+        _picked.toList(growable: false),
       );
     } catch (_) {}
   }
 
   Future<void> clear() async {
-    _keys.clear();
+    _transferred.clear();
+    _picked.clear();
     try {
-      await ZBridgeNative.instance.setStringList(_storageKey, const []);
+      await _native.setStringList(_transferredKey, const []);
+      await _native.setStringList(_pickedKey, const []);
     } catch (_) {}
   }
 }

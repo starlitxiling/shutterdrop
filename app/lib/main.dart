@@ -2,16 +2,16 @@ import 'package:flutter/material.dart';
 
 import 'src/state/ble_gps_controller.dart';
 import 'src/state/camera_session_controller.dart';
-import 'src/theme/zbridge_theme.dart';
-import 'src/ui/zbridge_shell.dart';
+import 'src/theme/shutterdrop_theme.dart';
+import 'src/ui/shutterdrop_shell.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const ZBridgeApp());
+  runApp(const ShutterDropApp());
 }
 
-class ZBridgeApp extends StatefulWidget {
-  const ZBridgeApp({
+class ShutterDropApp extends StatefulWidget {
+  const ShutterDropApp({
     super.key,
     this.cameraController,
     this.bleController,
@@ -21,10 +21,10 @@ class ZBridgeApp extends StatefulWidget {
   final BleGpsController? bleController;
 
   @override
-  State<ZBridgeApp> createState() => _ZBridgeAppState();
+  State<ShutterDropApp> createState() => _ShutterDropAppState();
 }
 
-class _ZBridgeAppState extends State<ZBridgeApp> {
+class _ShutterDropAppState extends State<ShutterDropApp> {
   late final CameraSessionController _cameraController;
   late final BleGpsController _bleController;
   late final bool _ownsControllers;
@@ -51,10 +51,10 @@ class _ZBridgeAppState extends State<ZBridgeApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Z-Bridge',
+      title: 'ShutterDrop',
       debugShowCheckedModeBanner: false,
-      theme: buildZBridgeTheme(),
-      home: ZBridgeShell(
+      theme: buildShutterDropTheme(),
+      home: ShutterDropShell(
         cameraController: _cameraController,
         bleController: _bleController,
       ),

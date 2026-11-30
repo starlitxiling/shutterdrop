@@ -1,14 +1,14 @@
 import 'dart:async';
 
+import 'package:camera_drivers/camera_drivers.dart';
 import 'package:flutter/foundation.dart';
-import 'package:nikon_ptp/nikon_ptp.dart';
-import 'package:zbridge_native/zbridge_native.dart';
+import 'package:shutterdrop_native/shutterdrop_native.dart';
 
 class BleGpsController extends ChangeNotifier {
-  BleGpsController({ZBridgeNative? native})
-      : _native = native ?? ZBridgeNative.instance;
+  BleGpsController({ShutterDropNative? native})
+      : _native = native ?? ShutterDropNative.instance;
 
-  final ZBridgeNative _native;
+  final ShutterDropNative _native;
   StreamSubscription<NativeEvent>? _sub;
 
   bool _scanning = false;
@@ -92,17 +92,17 @@ class BleGpsController extends ChangeNotifier {
     }
   }
 
-  Future<void> startScan() async {
+  Future<void> startScan({String? serviceUuid}) async {
     _discovered.clear();
     _scanning = true;
     _appendLog(
       direction: 'INFO',
-      uuid: NikonBleUuids.smartDeviceService,
+      uuid: serviceUuid ?? NikonBleUuids.smartDeviceService,
       payload: Uint8List(0),
-      note: 'Scanning for Nikon BLE Smart-Device service...',
+      note: 'Scanning nearby camera BLE companion services...',
     );
     notifyListeners();
-    await _native.bleStartScan();
+    await _native.bleStartScan(serviceUuid: serviceUuid);
   }
 
   Future<void> stopScan() async {
@@ -111,12 +111,12 @@ class BleGpsController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> connectSimulatedZ5Ble() async {
+  Future<void> connectSimulatedBle() async {
     _scanning = false;
     _simulatedBle = true;
     _connected = true;
     _connectedDeviceName = 'Nikon Z 5 (BLE 模拟配对)';
-    final idBytes = NikonBleCodec.buildDeviceNamePayload('ZBridge_Android');
+    final idBytes = NikonBleCodec.buildDeviceNamePayload('ShutterDrop_App');
     _appendLog(
       direction: 'TX',
       uuid: NikonBleUuids.deviceIdCharacteristic,
@@ -133,7 +133,7 @@ class BleGpsController extends ChangeNotifier {
       _simulatedBle = false;
       _connected = true;
       _connectedDeviceName = device.name;
-      final idBytes = NikonBleCodec.buildDeviceNamePayload('ZBridge_Client');
+      final idBytes = NikonBleCodec.buildDeviceNamePayload('ShutterDrop_App');
       await _native.bleWriteCharacteristic(
         serviceUuid: NikonBleUuids.smartDeviceService,
         characteristicUuid: NikonBleUuids.deviceIdCharacteristic,
@@ -213,7 +213,7 @@ class BleGpsController extends ChangeNotifier {
         direction: 'WARN',
         uuid: NikonBleUuids.experimentalWifiControlCharacteristic,
         payload: Uint8List.fromList([0x01, 0x00]),
-        note: 'Experimental Wi-Fi wakeup probe (verify on real Z5 firmware)',
+        note: 'Experimental Wi-Fi wakeup probe',
       );
       notifyListeners();
       return;

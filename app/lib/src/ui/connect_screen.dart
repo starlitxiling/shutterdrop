@@ -1,499 +1,563 @@
+import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
-import 'package:nikon_ptp/nikon_ptp.dart';
 
 import '../state/camera_session_controller.dart';
-import '../theme/zbridge_theme.dart';
+import '../state/platform_bridge.dart';
+import '../theme/shutterdrop_theme.dart';
 
 class ConnectScreen extends StatefulWidget {
   const ConnectScreen({
     super.key,
     required this.controller,
-    required this.onConnectedNavigateToGallery,
+    required this.onConnectedGoGallery,
+    required this.onConnectedGoTransfers,
   });
 
   final CameraSessionController controller;
-  final VoidCallback onConnectedNavigateToGallery;
+  final VoidCallback onConnectedGoGallery;
+  final VoidCallback onConnectedGoTransfers;
 
   @override
   State<ConnectScreen> createState() => _ConnectScreenState();
 }
 
 class _ConnectScreenState extends State<ConnectScreen> {
-  final _ipController = TextEditingController(text: NikonConstants.defaultCameraIp);
-  final _portController =
-      TextEditingController(text: NikonConstants.defaultPtpIpPort.toString());
-  final _ssidController = TextEditingController(text: 'Nikon_Z_5_');
+  WifiProtocol _wifiProtocol = WifiProtocol.nikonPtpIp;
+  late final TextEditingController _hostController;
+  late final TextEditingController _portController;
+  final _ssidController = TextEditingController();
   final _passController = TextEditingController();
-  bool _bindOsWifi = true;
+  bool _bindOsWifi = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _hostController = TextEditingController(text: _wifiProtocol.defaultHost);
+    _portController = TextEditingController(
+      text: _wifiProtocol.defaultPort.toString(),
+    );
+  }
 
   @override
   void dispose() {
-    _ipController.dispose();
+    _hostController.dispose();
     _portController.dispose();
     _ssidController.dispose();
     _passController.dispose();
     super.dispose();
   }
 
+  void _selectProtocol(WifiProtocol protocol) {
+    setState(() {
+      _wifiProtocol = protocol;
+      _hostController.text = protocol.defaultHost;
+      _portController.text = protocol.defaultPort.toString();
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final cam = widget.controller;
+    final brandColor = ShutterDropColors.forBrand(cam.activeBrand);
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
       children: [
-        _StatusHeroCard(
-          controller: cam,
-          onOpenGallery: widget.onConnectedNavigateToGallery,
-        ),
-        if (cam.statusError != null) ...[
-          const SizedBox(height: 12),
+        if (cam.statusError != null)
           Container(
+            margin: const EdgeInsets.only(bottom: 12),
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: ZBridgeColors.danger.withValues(alpha: 0.14),
+              color: ShutterDropColors.danger.withValues(alpha: 0.14),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: ZBridgeColors.danger.withValues(alpha: 0.4),
-              ),
+              border: Border.all(color: ShutterDropColors.danger),
             ),
             child: Row(
               children: [
-                const Icon(Icons.error_outline, color: ZBridgeColors.danger, size: 18),
-                const SizedBox(width: 8),
+                const Icon(
+                  Icons.error_outline,
+                  color: ShutterDropColors.danger,
+                ),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     cam.statusError!,
-                    style: const TextStyle(fontSize: 12, color: ZBridgeColors.textPrimary),
+                    style: const TextStyle(fontSize: 13),
                   ),
                 ),
               ],
             ),
           ),
-        ],
-        const SizedBox(height: 16),
-        _buildSimulatorCard(cam),
-        const SizedBox(height: 14),
-        _buildUsbCard(cam),
-        const SizedBox(height: 14),
-        _buildWifiCard(cam),
-      ],
-    );
-  }
 
-  Widget _buildSimulatorCard(CameraSessionController cam) {
-    final active = cam.mode == ConnectionMode.simulator;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                _IconBadge(
-                  icon: Icons.memory_rounded,
-                  color: ZBridgeColors.accent,
-                ),
-                const SizedBox(width: 12),
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+        if (cam.isConnected)
+          Card(
+            color: brandColor.withValues(alpha: 0.10),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     children: [
-                      Text(
-                        'Nikon Z5 虚拟相机联调',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                      Icon(Icons.check_circle, color: brandColor),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${cam.cameraModel} · 已就绪',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 15,
+                          ),
+                        ),
                       ),
-                      SizedBox(height: 2),
-                      Text(
-                        '无真机离线测试双 UHS-II 卡槽、缩略图、NEF/MOV 传输',
-                        style: TextStyle(fontSize: 12, color: ZBridgeColors.textSecondary),
+                      TextButton(
+                        onPressed: cam.disconnect,
+                        child: const Text('断开'),
                       ),
                     ],
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                key: const ValueKey('btn_connect_simulator'),
-                onPressed: cam.isConnecting
-                    ? null
-                    : () async {
-                        if (active) {
-                          await cam.disconnect();
-                        } else {
-                          final ok = await cam.connectSimulator();
-                          if (ok && mounted) {
-                            widget.onConnectedNavigateToGallery();
-                          }
-                        }
-                      },
-                style: FilledButton.styleFrom(
-                  backgroundColor: active
-                      ? ZBridgeColors.surfaceElevated
-                      : ZBridgeColors.accent,
-                  foregroundColor: active
-                      ? ZBridgeColors.textPrimary
-                      : const Color(0xFF141108),
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                ),
-                icon: Icon(active ? Icons.power_settings_new : Icons.play_arrow_rounded),
-                label: Text(
-                  active ? '断开虚拟相机' : '一键启动 Z5 模拟会话',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildUsbCard(CameraSessionController cam) {
-    final cameras = cam.usbCameras;
-    final active = cam.mode == ConnectionMode.usb;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const _IconBadge(
-                  icon: Icons.usb_rounded,
-                  color: ZBridgeColors.cyan,
-                ),
-                const SizedBox(width: 12),
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  const SizedBox(height: 6),
+                  Text(
+                    '链路: ${cam.transportBadge} · 存储卷: ${cam.storages.length} 个',
+                    style: const TextStyle(
+                      color: ShutterDropColors.textSecondary,
+                      fontSize: 12,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
                     children: [
-                      Text(
-                        'USB-C 有线极速直连',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                      ),
-                      SizedBox(height: 2),
-                      Text(
-                        'USB 3.2 Gen 1 · 256KB 流式通道直写相册',
-                        style: TextStyle(fontSize: 12, color: ZBridgeColors.textSecondary),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: widget.onConnectedGoGallery,
+                          icon: const Icon(Icons.photo_library_outlined),
+                          label: const Text('浏览相册 & 水印分享'),
+                        ),
                       ),
                     ],
                   ),
-                ),
-                IconButton(
-                  tooltip: '刷新 USB 设备',
-                  onPressed: cam.refreshUsbCameras,
-                  icon: const Icon(Icons.refresh_rounded, size: 20),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            if (cameras.isEmpty)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: ZBridgeColors.surfaceElevated,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: const Text(
-                  '未检测到 USB-C 相机。请使用数据线连接尼康 Z5 并开启相机电源。',
-                  style: TextStyle(fontSize: 12, color: ZBridgeColors.textSecondary),
-                ),
-              )
-            else
-              ...cameras.map(
-                (d) => Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: ListTile(
-                    tileColor: ZBridgeColors.surfaceElevated,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    title: Text(d.productName, style: const TextStyle(fontSize: 13)),
-                    subtitle: Text(
-                      'VID 0x${d.vendorId.toRadixString(16)} · PID 0x${d.productId.toRadixString(16)}',
-                      style: const TextStyle(fontSize: 11, color: ZBridgeColors.textSecondary),
-                    ),
-                    trailing: FilledButton(
-                      onPressed: cam.isConnecting
-                          ? null
-                          : () async {
-                              if (active) {
-                                await cam.disconnect();
-                              } else {
-                                final ok = await cam.connectUsb(d.deviceId);
-                                if (ok && mounted) {
-                                  widget.onConnectedNavigateToGallery();
-                                }
-                              }
-                            },
-                      child: Text(active ? '断开' : '连接'),
-                    ),
-                  ),
-                ),
+                ],
               ),
-          ],
-        ),
-      ),
-    );
-  }
+            ),
+          ),
 
-  Widget _buildWifiCard(CameraSessionController cam) {
-    final active = cam.mode == ConnectionMode.wifiPtpIp;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Row(
+        if (cam.isConnected) const SizedBox(height: 14),
+
+        // 1. USB-C Wired Mode (Universal across all 5 brands)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _IconBadge(
-                  icon: Icons.wifi_tethering_rounded,
-                  color: Color(0xFF60A5FA),
-                ),
-                SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Wi-Fi 5GHz PTP/IP 直连',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                      ),
-                      SizedBox(height: 2),
-                      Text(
-                        'TCP 15740 双通道 · 支持无外网时锁定相机热点',
-                        style: TextStyle(fontSize: 12, color: ZBridgeColors.textSecondary),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(
-                  flex: 3,
-                  child: TextField(
-                    controller: _ipController,
-                    decoration: const InputDecoration(labelText: '相机 IP 地址'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  flex: 2,
-                  child: TextField(
-                    controller: _portController,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(labelText: 'PTP/IP 端口'),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              title: const Text(
-                '自动绑定相机 Wi-Fi 热点（防系统切回 5G 断流）',
-                style: TextStyle(fontSize: 13),
-              ),
-              value: _bindOsWifi,
-              onChanged: (v) => setState(() => _bindOsWifi = v),
-            ),
-            if (_bindOsWifi) ...[
-              TextField(
-                controller: _ssidController,
-                decoration: const InputDecoration(labelText: '相机热点 SSID（可选）'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _passController,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: 'WPA2 密码（如已设置）'),
-              ),
-              const SizedBox(height: 12),
-            ],
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                key: const ValueKey('btn_connect_wifi'),
-                onPressed: cam.isConnecting
-                    ? null
-                    : () async {
-                        if (active) {
-                          await cam.disconnect();
-                        } else {
-                          final port = int.tryParse(_portController.text.trim()) ??
-                              NikonConstants.defaultPtpIpPort;
-                          final ok = await cam.connectWifi(
-                            host: _ipController.text.trim(),
-                            port: port,
-                            ssid: _ssidController.text.trim(),
-                            passphrase: _passController.text,
-                            bindOsWifi: _bindOsWifi,
-                          );
-                          if (ok && mounted) {
-                            widget.onConnectedNavigateToGallery();
-                          }
-                        }
-                      },
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  side: const BorderSide(color: ZBridgeColors.border),
-                ),
-                icon: Icon(active ? Icons.link_off : Icons.wifi_rounded),
-                label: Text(active ? '断开 Wi-Fi PTP/IP' : '连接 PTP/IP 相机'),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _StatusHeroCard extends StatelessWidget {
-  const _StatusHeroCard({
-    required this.controller,
-    required this.onOpenGallery,
-  });
-
-  final CameraSessionController controller;
-  final VoidCallback onOpenGallery;
-
-  @override
-  Widget build(BuildContext context) {
-    final connected = controller.isConnected;
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: connected
-              ? [const Color(0xFF1E2633), const Color(0xFF151921)]
-              : [ZBridgeColors.surface, ZBridgeColors.surface],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: connected
-              ? ZBridgeColors.accent.withValues(alpha: 0.45)
-              : ZBridgeColors.border,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                Row(
                   children: [
-                    Text(
-                      connected ? controller.cameraModel : '等待连接 Nikon Z5',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
+                    const Icon(
+                      Icons.usb_rounded,
+                      color: ShutterDropColors.cyan,
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        'USB-C 有线极速直连（五品牌通用）',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      connected
-                          ? '通道: ${controller.transportBadge}'
-                          : '支持 USB-C 有线、5GHz Wi-Fi PTP/IP 或虚拟相机模式',
-                      style: const TextStyle(
+                    IconButton(
+                      tooltip: '刷新 USB 设备',
+                      onPressed: cam.refreshUsbCameras,
+                      icon: const Icon(Icons.refresh, size: 20),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  '自动识别哈苏（含内置 1TB SSD）、索尼、尼康、佳能、富士，支持大体积 RAW 边读边落盘。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: ShutterDropColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (cam.usbCameras.isEmpty)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: ShutterDropColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: ShutterDropColors.border),
+                    ),
+                    child: const Text(
+                      '未检测到 OTG 相机。插上数据线后系统将自动弹出权限授权。',
+                      style: TextStyle(
                         fontSize: 12,
-                        color: ZBridgeColors.textSecondary,
+                        color: ShutterDropColors.textSecondary,
+                      ),
+                    ),
+                  )
+                else
+                  ...cam.usbCameras.map(
+                    (d) => ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const CircleAvatar(
+                        backgroundColor: ShutterDropColors.surfaceElevated,
+                        child: Icon(
+                          Icons.camera_alt,
+                          color: ShutterDropColors.cyan,
+                        ),
+                      ),
+                      title: Text(d.productName),
+                      subtitle: Text(
+                        '${d.manufacturerName} · VID 0x${d.vendorId.toRadixString(16).toUpperCase()}',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      trailing: FilledButton(
+                        onPressed: cam.isConnecting
+                            ? null
+                            : () async {
+                                final ok = await cam.connectUsb(d);
+                                if (ok && mounted) {
+                                  widget.onConnectedGoGallery();
+                                }
+                              },
+                        child: const Text('直连'),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // 2. Wi-Fi Wireless Mode (Protocol selector)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.wifi, color: ShutterDropColors.gold),
+                    SizedBox(width: 8),
+                    Text(
+                      'Wi-Fi 无线连接（多协议适配）',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ],
                 ),
-              ),
-              if (connected)
-                FilledButton(
-                  onPressed: onOpenGallery,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: ZBridgeColors.accent,
-                    foregroundColor: const Color(0xFF141108),
-                  ),
-                  child: const Text('浏览相册'),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: WifiProtocol.values.map((p) {
+                    final selected = _wifiProtocol == p;
+                    return ChoiceChip(
+                      label: Text(p.label),
+                      selected: selected,
+                      onSelected: (_) => _selectProtocol(p),
+                    );
+                  }).toList(growable: false),
                 ),
-            ],
-          ),
-          if (connected && controller.storages.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            Row(
-              children: controller.storages.map((s) {
-                final maxGb = s.maxCapacityBytes > 0
-                    ? (s.maxCapacityBytes / (1024 * 1024 * 1024)).round()
-                    : 0;
-                final freeGb = s.freeSpaceBytes > 0
-                    ? (s.freeSpaceBytes / (1024 * 1024 * 1024)).round()
-                    : 0;
-                return Expanded(
-                  child: Container(
-                    margin: const EdgeInsets.only(right: 8),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: ZBridgeColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(10),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _hostController,
+                        decoration: const InputDecoration(labelText: '相机 IP'),
+                      ),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '卡槽 ${s.slotNumber}',
-                          style: const TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: ZBridgeColors.accent,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          maxGb > 0 ? '可用 $freeGb / $maxGb GB' : s.volumeLabel,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: ZBridgeColors.textSecondary,
-                          ),
-                        ),
-                      ],
+                    const SizedBox(width: 10),
+                    SizedBox(
+                      width: 102,
+                      child: TextField(
+                        controller: _portController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(labelText: '端口'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  value: _bindOsWifi,
+                  onChanged: (v) => setState(() => _bindOsWifi = v),
+                  title: const Text(
+                    '自动绑定到相机无外网热点',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                ),
+                if (_bindOsWifi) ...[
+                  TextField(
+                    controller: _ssidController,
+                    decoration: const InputDecoration(
+                      labelText: '相机 Wi-Fi SSID',
                     ),
                   ),
-                );
-              }).toList(growable: false),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _passController,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'Wi-Fi 密码'),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                const SizedBox(height: 6),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: cam.isConnecting
+                        ? null
+                        : () async {
+                            final port = int.tryParse(_portController.text) ??
+                                _wifiProtocol.defaultPort;
+                            final ok = await cam.connectWifi(
+                              protocol: _wifiProtocol,
+                              host: _hostController.text,
+                              port: port,
+                              ssid: _ssidController.text,
+                              passphrase: _passController.text,
+                              bindOsWifi: _bindOsWifi,
+                            );
+                            if (ok && mounted) {
+                              widget.onConnectedGoGallery();
+                            }
+                          },
+                    icon: const Icon(Icons.link),
+                    label: Text('通过 ${_wifiProtocol.label} 连接'),
+                  ),
+                ),
+              ],
             ),
-          ],
-        ],
-      ),
-    );
-  }
-}
+          ),
+        ),
+        const SizedBox(height: 14),
 
-class _IconBadge extends StatelessWidget {
-  const _IconBadge({required this.icon, required this.color});
-  final IconData icon;
-  final Color color;
+        // 3. Built-in High-Speed FTP Push Receiver (Sony / Nikon / Canon pro workflow)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.bolt, color: ShutterDropColors.accent),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '极速 FTP 接收端（索尼等全系 5GHz 无线推图）',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '相机配置目标地址 ${cam.localIpAddress ?? '本机局域网 IP'}:2121（账号 shutter / 密码 drop），拍完即自动推送到手机并弹出分享。',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: ShutterDropColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        key: const Key('btn_start_ftp_receiver'),
+                        onPressed: cam.isConnecting
+                            ? null
+                            : () async {
+                                final ok = await cam.startFtpReceiver();
+                                if (ok && mounted) {
+                                  widget.onConnectedGoTransfers();
+                                }
+                              },
+                        icon: const Icon(Icons.wifi_tethering),
+                        label: const Text('开启 FTP 接收'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: FilledButton.icon(
+                        key: const Key('btn_sim_sony_ftp_push'),
+                        onPressed: cam.isConnecting
+                            ? null
+                            : () async {
+                                await cam.simulateFtpPush(
+                                  senderBrand: CameraBrand.sony,
+                                );
+                                if (mounted) {
+                                  widget.onConnectedGoTransfers();
+                                }
+                              },
+                        icon: const Icon(Icons.upload_file),
+                        label: const Text('模拟索尼推图'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
 
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 40,
-      height: 40,
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(11),
-      ),
-      child: Icon(icon, color: color, size: 22),
+        // 4. 5-Brand Virtual Camera Lab (Prioritizing Hasselblad & Sony)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(
+                      Icons.science_outlined,
+                      color: ShutterDropColors.gold,
+                    ),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '五品牌离线虚拟相机实验室',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  '无真机即可体验 5 大品牌多卡槽浏览、RAW 内嵌高清预览提取与 EXIF 水印分享：',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: ShutterDropColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                ...[
+                  (
+                    brand: CameraBrand.hasselblad,
+                    title: '启动哈苏 X2D 100C 模拟',
+                    subtitle: '内置 1TB SSD + CFexpress · .3FR/.FFF',
+                  ),
+                  (
+                    brand: CameraBrand.sony,
+                    title: '启动索尼 α7R V 模拟',
+                    subtitle: 'HTTP JSON-RPC + CFexpress · .ARW/.HIF',
+                  ),
+                  (
+                    brand: CameraBrand.nikon,
+                    title: '启动尼康 Z5 模拟',
+                    subtitle: 'PTP/IP 双 SD 卡 + BLE GPS · .NEF/.MOV',
+                  ),
+                  (
+                    brand: CameraBrand.canon,
+                    title: '启动佳能 EOS R5 模拟',
+                    subtitle: 'CCAPI REST + CFexpress · .CR3/.MP4',
+                  ),
+                  (
+                    brand: CameraBrand.fujifilm,
+                    title: '启动富士 X-T5 模拟',
+                    subtitle: '55740 PTP/IP 双卡槽 · .RAF/.JPG',
+                  ),
+                ].map(
+                  (entry) {
+                    final accent = ShutterDropColors.forBrand(entry.brand);
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton(
+                          key: Key('btn_sim_${entry.brand.name}'),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 11,
+                            ),
+                            side: BorderSide(
+                              color: accent.withValues(alpha: 0.45),
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          onPressed: cam.isConnecting
+                              ? null
+                              : () async {
+                                  final ok = await cam.connectBrandSimulator(
+                                    entry.brand,
+                                  );
+                                  if (ok && mounted) {
+                                    widget.onConnectedGoGallery();
+                                  }
+                                },
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 10,
+                                height: 10,
+                                decoration: BoxDecoration(
+                                  color: accent,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      entry.title,
+                                      style: const TextStyle(
+                                        color: ShutterDropColors.textPrimary,
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                    Text(
+                                      entry.subtitle,
+                                      style: const TextStyle(
+                                        color: ShutterDropColors.textSecondary,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const Icon(
+                                Icons.arrow_forward_ios_rounded,
+                                size: 14,
+                                color: ShutterDropColors.textSecondary,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

@@ -1,6 +1,6 @@
 {
-    "name": "zbridge_app",
-    "short_name": "zbridge_app",
+    "name": "ShutterDrop",
+    "short_name": "ShutterDrop",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",

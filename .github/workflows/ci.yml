@@ -1,4 +1,4 @@
-name: Z-Bridge CI
+name: ShutterDrop CI
 
 on:
   push:
@@ -7,13 +7,18 @@ on:
     branches: [main]
 
 jobs:
-  dart-ptp:
+  dart-packages:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
       - run: |
-          cd packages/nikon_ptp
+          cd packages/camera_core
+          dart pub get
+          dart analyze --fatal-infos
+          dart test
+      - run: |
+          cd packages/camera_drivers
           dart pub get
           dart analyze --fatal-infos
           dart test
@@ -30,9 +35,10 @@ jobs:
         with:
           channel: stable
       - run: |
-          cd packages/zbridge_native
+          cd packages/shutterdrop_native
           flutter pub get
           flutter analyze
+          flutter test
       - run: |
           cd app
           flutter pub get
@@ -40,17 +46,17 @@ jobs:
           flutter test
           flutter build apk --debug --target-platform android-arm64
           flutter build apk --release --target-platform android-arm64
-          flutter build web --release
+          flutter build web --release --no-web-resources-cdn
       - run: |
           cd app/android
-          ./gradlew :zbridge_native:testDebugUnitTest
+          ./gradlew :shutterdrop_native:testDebugUnitTest
 
   ios-swift:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - run: |
-          cd packages/zbridge_native/ios/SwiftCore
+          cd packages/shutterdrop_native/ios/SwiftCore
           swift test
           cd ../Classes
           swiftc -parse *.swift

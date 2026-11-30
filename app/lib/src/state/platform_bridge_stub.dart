@@ -1,46 +1,99 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:nikon_ptp/nikon_ptp.dart';
+import 'package:camera_core/camera_core.dart';
+import 'package:camera_drivers/camera_drivers.dart';
 
-class SimulatorHandle {
-  const SimulatorHandle({
-    required this.transport,
-    required this.stop,
+enum WifiProtocol {
+  nikonPtpIp(
+    label: 'Nikon PTP/IP',
+    defaultHost: '192.168.1.1',
+    defaultPort: CameraProtocolConstants.defaultPtpIpPort,
+    brand: CameraBrand.nikon,
+  ),
+  canonCcapi(
+    label: 'Canon CCAPI',
+    defaultHost: '192.168.1.2',
+    defaultPort: CameraProtocolConstants.defaultCcapiPort,
+    brand: CameraBrand.canon,
+  ),
+  sonyHttp(
+    label: 'Sony HTTP',
+    defaultHost: '192.168.122.1',
+    defaultPort: CameraProtocolConstants.defaultSonyHttpPort,
+    brand: CameraBrand.sony,
+  ),
+  fujifilmPtpIp(
+    label: 'Fujifilm 55740',
+    defaultHost: '192.168.0.1',
+    defaultPort: CameraProtocolConstants.fujifilmPtpIpPort,
+    brand: CameraBrand.fujifilm,
+  );
+
+  const WifiProtocol({
+    required this.label,
+    required this.defaultHost,
+    required this.defaultPort,
+    required this.brand,
   });
 
-  final PtpTransport transport;
-  final Future<void> Function() stop;
+  final String label;
+  final String defaultHost;
+  final int defaultPort;
+  final CameraBrand brand;
 }
 
-Future<PtpTransport> createTcpPtpIpTransport({
+class StreamedDiskTarget {
+  StreamedDiskTarget({required this.path});
+  final String path;
+  void addChunk(Uint8List chunk) {}
+  Future<void> finish() async {}
+}
+
+Future<CameraSession> connectWifiCameraSession({
+  required WifiProtocol protocol,
   required String host,
   required int port,
 }) {
-  return Future<PtpTransport>.error(
+  return Future<CameraSession>.error(
     UnsupportedError(
-      'Web 浏览器沙盒不支持原生 TCP Socket，请使用“Z5 虚拟相机联调模式”或在 Android/iOS 上使用 Wi-Fi 直连。',
+      'Web 浏览器沙盒不支持原生 TCP Socket，请使用下方「虚拟相机实验室」或「FTP 模拟推图」。',
     ),
   );
 }
 
-Future<SimulatorHandle> startPlatformZ5Simulator() async {
-  return SimulatorHandle(
-    transport: InMemoryNikonZ5Transport(
-      dataset: NikonZ5Dataset(compactPayloads: true),
-      simulatedChunkDelay: const Duration(milliseconds: 25),
-    ),
-    stop: () async {},
+Future<FtpPushSession> startPlatformFtpReceiver({
+  int port = CameraProtocolConstants.defaultFtpPort,
+}) async {
+  return FtpPushSession(
+    listenHost: '192.168.x.x (Web 模拟)',
+    listenPort: port,
+    connectionKind: CameraConnectionKind.ftpReceiver,
   );
 }
 
 Future<String?> resolveTempFilePath(String filename) async => null;
 
-Future<String?> saveBytesToTempAndGallery({
+Future<StreamedDiskTarget?> openDiskStreamTarget(String filename) async => null;
+
+Future<void> streamFileInChunks(
+  String path, {
+  required FutureOr<void> Function(Uint8List chunk) onChunk,
+  CancelToken? cancelToken,
+}) async {}
+
+Future<String> publishFileToGallery({
+  required String filePath,
+  required String filename,
+  required String mimeType,
+}) async =>
+    '内存校验通过';
+
+Future<String> saveAndShareMediaBytes({
   required Uint8List bytes,
   required String filename,
   required String mimeType,
+  String? shareText,
 }) async {
-  // On Web/sandboxed environments, bytes stay validated in memory.
-  return null;
+  return '已生成 ${(bytes.length / 1024).toStringAsFixed(0)} KB 水印成片 ($filename)';
 }
