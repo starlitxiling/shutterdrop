@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f docker-compose.yml
 
-.PHONY: docker-build shell test-core test-drivers test-native test-app test-android test-swift analyze build-apk build-apk-release build-web sim-server verify-all
+.PHONY: docker-build shell test-core test-drivers test-native test-app test-android test-swift analyze build-apk build-apk-release build-apk-prod build-web sim-server audit-apk smoke-mumu verify-fast verify-release verify-all
 
 docker-build:
 	$(COMPOSE) build dev
@@ -35,10 +35,23 @@ build-apk:
 build-apk-release:
 	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build apk --release --target-platform android-arm64 --split-debug-info=build/app/outputs/symbols --obfuscate"
 
+build-apk-prod:
+	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build apk --release --target-platform android-arm64 --split-debug-info=build/app/outputs/symbols --obfuscate --dart-define=ENABLE_DEMO_SIM=false"
+
 build-web:
 	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build web --release --no-web-resources-cdn"
 
 sim-server:
 	$(COMPOSE) up camera-sim
+
+audit-apk:
+	./scripts/audit_apk.sh
+
+smoke-mumu:
+	./scripts/smoke_mumu.sh
+
+verify-fast: test-core test-drivers test-native test-app
+
+verify-release: verify-fast test-android build-apk-release audit-apk
 
 verify-all: test-core test-drivers test-native test-app test-android test-swift build-apk build-apk-release build-web

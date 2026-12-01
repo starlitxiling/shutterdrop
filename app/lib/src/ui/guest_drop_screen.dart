@@ -2,6 +2,7 @@ import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../config/app_build_config.dart';
 import '../share/exif_watermark_renderer.dart';
 import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
@@ -274,7 +275,11 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
               OutlinedButton.icon(
                 onPressed: widget.onGoConnect,
                 icon: const Icon(Icons.cable),
-                label: const Text('先连接相机或打开五品牌虚拟实验室选片'),
+                label: const Text(
+                  AppBuildConfig.enableDemoSim
+                      ? '先连接相机或打开五品牌虚拟实验室选片'
+                      : '先连接相机选片',
+                ),
               )
             else
               Row(
@@ -459,15 +464,17 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
             const SizedBox(height: 12),
             Row(
               children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    key: const Key('btn_sim_guest_pickup'),
-                    onPressed: gd.simulateGuestPickup,
-                    icon: const Icon(Icons.touch_app_outlined, size: 17),
-                    label: const Text('模拟路人扫码取图'),
+                if (AppBuildConfig.enableDemoSim) ...[
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('btn_sim_guest_pickup'),
+                      onPressed: gd.simulateGuestPickup,
+                      icon: const Icon(Icons.touch_app_outlined, size: 17),
+                      label: const Text('模拟路人扫码取图'),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
+                  const SizedBox(width: 8),
+                ],
                 Expanded(
                   child: FilledButton.tonalIcon(
                     key: const Key('btn_destroy_guest_drop'),

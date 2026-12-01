@@ -1,6 +1,7 @@
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
+import '../config/app_build_config.dart';
 import '../state/ble_gps_controller.dart';
 import '../state/camera_session_controller.dart';
 import '../state/platform_bridge.dart';
@@ -417,24 +418,26 @@ class _ConnectScreenState extends State<ConnectScreen> {
                         label: const Text('开启 FTP 接收'),
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: FilledButton.icon(
-                        key: const Key('btn_sim_sony_ftp_push'),
-                        onPressed: cam.isConnecting
-                            ? null
-                            : () async {
-                                await cam.simulateFtpPush(
-                                  senderBrand: CameraBrand.sony,
-                                );
-                                if (mounted) {
-                                  widget.onConnectedGoTransfers();
-                                }
-                              },
-                        icon: const Icon(Icons.upload_file),
-                        label: const Text('模拟索尼推图'),
+                    if (AppBuildConfig.enableDemoSim) ...[
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.icon(
+                          key: const Key('btn_sim_sony_ftp_push'),
+                          onPressed: cam.isConnecting
+                              ? null
+                              : () async {
+                                  await cam.simulateFtpPush(
+                                    senderBrand: CameraBrand.sony,
+                                  );
+                                  if (mounted) {
+                                    widget.onConnectedGoTransfers();
+                                  }
+                                },
+                          icon: const Icon(Icons.upload_file),
+                          label: const Text('模拟索尼推图'),
+                        ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ],
@@ -445,10 +448,11 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
         // 4. Power-Off High-Speed Transfer (BLE Wake-to-Wi-Fi across 5 brands)
         _buildPowerOffWakeupCard(cam),
-        const SizedBox(height: 14),
 
         // 5. 5-Brand Virtual Camera Lab (Prioritizing Hasselblad & Sony)
-        Card(
+        if (AppBuildConfig.enableDemoSim) ...[
+          const SizedBox(height: 14),
+          Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Column(
@@ -587,6 +591,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
             ),
           ),
         ),
+        ],
       ],
     );
   }
@@ -719,26 +724,28 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     label: const Text('BLE 唤醒真机'),
                   ),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: FilledButton.icon(
-                    key: const Key('btn_sim_power_off_wake'),
-                    onPressed: (cam.isConnecting || ble == null)
-                        ? null
-                        : () async {
-                            final ok = await cam.wakePowerOffCameraAndConnect(
-                              brand: _wakeupBrand,
-                              ble: ble,
-                              simulated: true,
-                            );
-                            if (ok && mounted) {
-                              widget.onConnectedGoGallery();
-                            }
-                          },
-                    icon: const Icon(Icons.bolt, size: 17),
-                    label: const Text('模拟关机唤醒'),
+                if (AppBuildConfig.enableDemoSim) ...[
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.icon(
+                      key: const Key('btn_sim_power_off_wake'),
+                      onPressed: (cam.isConnecting || ble == null)
+                          ? null
+                          : () async {
+                              final ok = await cam.wakePowerOffCameraAndConnect(
+                                brand: _wakeupBrand,
+                                ble: ble,
+                                simulated: true,
+                              );
+                              if (ok && mounted) {
+                                widget.onConnectedGoGallery();
+                              }
+                            },
+                      icon: const Icon(Icons.bolt, size: 17),
+                      label: const Text('模拟关机唤醒'),
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ],

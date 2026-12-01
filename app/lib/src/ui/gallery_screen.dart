@@ -1,6 +1,7 @@
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
+import '../config/app_build_config.dart';
 import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
 import '../state/guest_drop_controller.dart';
@@ -46,7 +47,9 @@ class GalleryScreen extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               const Text(
-                '请通过 USB-C、Wi-Fi、FTP 接收端或五品牌虚拟相机加载照片。',
+                AppBuildConfig.enableDemoSim
+                    ? '请通过 USB-C、Wi-Fi、FTP 接收端或五品牌虚拟相机加载照片。'
+                    : '请通过 USB-C、Wi-Fi 或 FTP 接收端加载相机照片。',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13,

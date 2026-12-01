@@ -64,10 +64,17 @@ make test-android
 
 # 5. Build Android arm64 APKs & Flutter Web release
 make build-apk
-make build-apk-release
+make build-apk-release   # QA/demo release APK (ENABLE_DEMO_SIM=true)
+make build-apk-prod      # Clean production APK (ENABLE_DEMO_SIM=false)
+make audit-apk           # Verify <15 MiB size, Defl:N & stripped .dynsym ELF symbols
+make smoke-mumu          # Run automated E2E smoke test on MuMu Android 12 emulator
 make build-web
 
-# 6. Run SwiftCore tests + iOS Swift syntax check (macOS host with Xcode)
+# 6. Streamlined test suites (see TESTING.md for full pipeline & RC checklist)
+make verify-fast
+make verify-release
+
+# 7. Run SwiftCore tests + iOS Swift syntax check (macOS host with Xcode)
 make test-swift
 ```
 

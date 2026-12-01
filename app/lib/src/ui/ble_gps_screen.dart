@@ -2,6 +2,7 @@ import 'package:camera_drivers/camera_drivers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../config/app_build_config.dart';
 import '../state/ble_gps_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 
@@ -82,12 +83,13 @@ class BleGpsScreen extends StatelessWidget {
                           controller.isScanning ? '停止扫描' : '扫描相机蓝牙',
                         ),
                       ),
-                      FilledButton.tonalIcon(
-                        key: const Key('btn_ble_sim_pair'),
-                        onPressed: controller.connectSimulatedBle,
-                        icon: const Icon(Icons.memory),
-                        label: const Text('模拟 BLE 配对'),
-                      ),
+                      if (AppBuildConfig.enableDemoSim)
+                        FilledButton.tonalIcon(
+                          key: const Key('btn_ble_sim_pair'),
+                          onPressed: controller.connectSimulatedBle,
+                          icon: const Icon(Icons.memory),
+                          label: const Text('模拟 BLE 配对'),
+                        ),
                     ],
                   ),
                 if (!controller.isConnected &&
@@ -225,7 +227,9 @@ class BleGpsScreen extends StatelessWidget {
                 const Divider(height: 20, color: ShutterDropColors.border),
                 if (controller.logs.isEmpty)
                   const Text(
-                    '暂无 BLE 收发日志，请先进行真机扫描或点击“模拟 BLE 配对”。',
+                    AppBuildConfig.enableDemoSim
+                        ? '暂无 BLE 收发日志，请先进行真机扫描或点击“模拟 BLE 配对”。'
+                        : '暂无 BLE 收发日志，请先扫描并配对相机蓝牙。',
                     style: TextStyle(
                       fontSize: 12,
                       color: ShutterDropColors.textSecondary,
