@@ -141,7 +141,7 @@ abstract final class GuestDropHtmlBuilder {
     <section class="creator">
       <div class="creator-title">摄影师名片 · ${_esc(photographerCard.platform)}</div>
       <div class="creator-name">${_esc(photographerCard.displayName.isEmpty ? 'ShutterDrop 摄影师' : photographerCard.displayName)}</div>
-      ${photographerCard.handle.trim().isNotEmpty ? '<div class="creator-handle"><code id="creator-handle">${_esc(photographerCard.handle.trim())}</code><button type="button" onclick="copyHandle()">复制主页号</button></div>' : ''}
+      ${photographerCard.handle.trim().isNotEmpty ? '<div class="creator-handle"><code id="creator-handle">${_esc(photographerCard.handle.trim())}</code><button id="copy-handle-btn" type="button" onclick="copyHandle()">复制主页号</button></div>' : ''}
       ${photographerCard.bio.trim().isNotEmpty ? '<p class="creator-bio">${_esc(photographerCard.bio.trim())}</p>' : ''}
     </section>'''
         : '';
@@ -153,131 +153,213 @@ abstract final class GuestDropHtmlBuilder {
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>ShutterDrop 现场取图</title>
   <style>
-    :root { color-scheme: dark; }
+    :root { color-scheme: light; }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
-      background: #0d0f13;
-      color: #f4f6fa;
-      padding: 18px 14px 36px;
+      background: #FAF9F6;
+      color: #1E1D1B;
+      padding: 20px 16px 40px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
     }
     .wrap { max-width: 560px; margin: 0 auto; }
     header {
-      background: #161a21;
-      border: 1px solid #2a313f;
+      background: #FFFFFF;
+      border: 1px solid rgba(24, 24, 27, 0.08);
       border-radius: 16px;
-      padding: 16px;
-      margin-bottom: 14px;
+      padding: 20px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04), 0 6px 20px rgba(24, 24, 27, 0.03);
     }
     .brand {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-weight: 800;
-      font-size: 17px;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.01em;
+      color: #1E1D1B;
     }
     .brand span.pill {
-      font-size: 11px;
-      font-weight: 700;
-      color: #2dd4bf;
-      background: rgba(45, 212, 191, 0.14);
-      border: 1px solid rgba(45, 212, 191, 0.45);
-      padding: 3px 9px;
-      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #1E1D1B;
+      background: #F3F1EC;
+      border: 1px solid rgba(24, 24, 27, 0.08);
+      padding: 4px 10px;
+      border-radius: 9999px;
+      font-variant-numeric: tabular-nums;
+    }
+    .brand span.pill::before {
+      content: "";
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 9999px;
+      background: #2D7A4F;
+      flex-shrink: 0;
     }
     .sub {
-      margin: 8px 0 0;
+      margin: 10px 0 0;
       font-size: 13px;
-      line-height: 1.5;
-      color: #98a2b3;
+      line-height: 1.65;
+      color: #6B6862;
+      font-variant-numeric: tabular-nums;
     }
     .card {
-      background: #161a21;
-      border: 1px solid #2a313f;
+      background: #FFFFFF;
+      border: 1px solid rgba(24, 24, 27, 0.08);
       border-radius: 16px;
       overflow: hidden;
-      margin-bottom: 14px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04), 0 6px 20px rgba(24, 24, 27, 0.03);
     }
-    .thumb-wrap { background: #090b0f; text-align: center; }
+    .thumb-wrap {
+      background: #F3F1EC;
+      text-align: center;
+      border-bottom: 1px solid rgba(24, 24, 27, 0.06);
+    }
     .thumb-wrap img {
       display: block;
       width: 100%;
       max-height: 70vh;
       object-fit: contain;
     }
-    .meta { padding: 12px 14px 14px; }
+    .meta { padding: 16px 20px 20px; }
     .row-top {
       display: flex;
       justify-content: space-between;
       align-items: baseline;
-      gap: 8px;
-      margin-bottom: 8px;
+      gap: 12px;
+      margin-bottom: 10px;
     }
-    .fname { font-weight: 700; font-size: 14px; word-break: break-all; }
-    .fsize { font-size: 12px; color: #98a2b3; white-space: nowrap; }
-    .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .fname {
+      font-weight: 700;
+      font-size: 14px;
+      color: #1E1D1B;
+      word-break: break-all;
+    }
+    .fsize {
+      font-size: 12px;
+      color: #6B6862;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 14px;
+      font-variant-numeric: tabular-nums;
+    }
     .badge {
       font-size: 11px;
-      padding: 3px 8px;
+      font-weight: 500;
+      padding: 3px 9px;
       border-radius: 8px;
-      background: #1e242e;
-      border: 1px solid #2a313f;
-      color: #e2e8f0;
+      background: #F3F1EC;
+      border: 1px solid rgba(24, 24, 27, 0.08);
+      color: #6B6862;
     }
     .badge.accent {
-      color: #ff6b35;
-      background: rgba(255, 107, 53, 0.14);
-      border-color: rgba(255, 107, 53, 0.45);
+      color: #C85A32;
+      background: #F6EBE5;
+      border-color: rgba(200, 90, 50, 0.22);
+      font-weight: 600;
     }
     .dl-btn {
       display: block;
       width: 100%;
       text-align: center;
       text-decoration: none;
-      background: #ff6b35;
-      color: #ffffff;
-      font-weight: 700;
+      background: #1E1D1B;
+      color: #FAF9F6;
+      font-weight: 600;
       font-size: 14px;
-      padding: 11px 14px;
-      border-radius: 12px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      transition: background-color 160ms ease, transform 160ms ease;
+    }
+    .dl-btn:hover { background: #33312E; }
+    .dl-btn:active { transform: scale(0.99); }
+    .dl-btn:focus-visible {
+      outline: 2px solid #C85A32;
+      outline-offset: 2px;
     }
     .creator {
-      background: #161a21;
-      border: 1px solid #2a313f;
+      background: #FFFFFF;
+      border: 1px solid rgba(24, 24, 27, 0.08);
       border-radius: 16px;
-      padding: 14px;
-      margin-top: 6px;
+      padding: 20px;
+      margin-top: 8px;
+      box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
     }
-    .creator-title { font-size: 11px; color: #ff6b35; font-weight: 700; }
-    .creator-name { font-size: 16px; font-weight: 700; margin-top: 4px; }
+    .creator-title {
+      font-size: 12px;
+      color: #C85A32;
+      font-weight: 600;
+    }
+    .creator-name {
+      font-size: 16px;
+      font-weight: 700;
+      color: #1E1D1B;
+      margin-top: 4px;
+    }
     .creator-handle {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 8px;
-      margin-top: 8px;
+      margin-top: 10px;
     }
     .creator-handle code {
-      background: #1e242e;
-      padding: 5px 9px;
-      border-radius: 8px;
-      font-size: 13px;
-    }
-    .creator-handle button {
-      border: 1px solid #2a313f;
-      background: #1e242e;
-      color: #f4f6fa;
+      background: #F3F1EC;
+      border: 1px solid rgba(24, 24, 27, 0.08);
+      color: #1E1D1B;
       padding: 5px 10px;
       border-radius: 8px;
-      font-size: 12px;
-      cursor: pointer;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
-    .creator-bio { margin: 8px 0 0; font-size: 13px; color: #98a2b3; }
+    .creator-handle button {
+      border: 1px solid rgba(24, 24, 27, 0.14);
+      background: #FFFFFF;
+      color: #1E1D1B;
+      padding: 5px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 160ms ease, transform 160ms ease;
+    }
+    .creator-handle button:hover { background: #F3F1EC; }
+    .creator-handle button:active { transform: scale(0.98); }
+    .creator-handle button:focus-visible {
+      outline: 2px solid #C85A32;
+      outline-offset: 2px;
+    }
+    .creator-bio {
+      margin: 10px 0 0;
+      font-size: 13px;
+      color: #6B6862;
+      line-height: 1.65;
+    }
     footer {
       text-align: center;
-      color: #64748b;
+      color: #9A968E;
       font-size: 11px;
-      margin-top: 14px;
+      margin-top: 20px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .dl-btn, .creator-handle button { transition: none; }
+      .dl-btn:active, .creator-handle button:active { transform: none; }
     }
   </style>
 </head>
@@ -299,9 +381,15 @@ abstract final class GuestDropHtmlBuilder {
   <script>
     function copyHandle() {
       var el = document.getElementById('creator-handle');
+      var btn = document.getElementById('copy-handle-btn');
       if (!el) return;
       if (navigator.clipboard) {
-        navigator.clipboard.writeText(el.innerText);
+        navigator.clipboard.writeText(el.innerText).then(function() {
+          if (btn) {
+            btn.textContent = '已复制';
+            setTimeout(function() { btn.textContent = '复制主页号'; }, 1600);
+          }
+        }).catch(function() {});
       }
     }
   </script>

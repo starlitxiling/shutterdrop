@@ -105,52 +105,75 @@ void main() {
 
     expect(find.text('ShutterDrop'), findsOneWidget);
 
-    // 1. Scroll to Virtual Camera Lab and connect Hasselblad X2D 100C simulator
-    final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
+    // 1. Open Virtual Camera Lab bottom sheet and connect Hasselblad X2D 100C simulator
+    final simRow = find.byKey(const Key('row_more_simulator'));
     await tester.scrollUntilVisible(
-      hasselbladBtn,
+      simRow,
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await Scrollable.ensureVisible(
-      tester.element(hasselbladBtn),
+      tester.element(simRow),
       alignment: 0.4,
     );
     await tester.pumpAndSettle();
-    expect(find.text('五品牌离线虚拟相机实验室'), findsOneWidget);
+    expect(find.text('离线体验（五品牌虚拟相机）'), findsOneWidget);
+    await tester.tap(simRow);
+    await tester.pumpAndSettle();
+
+    final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
+    await tester.ensureVisible(hasselbladBtn);
+    await tester.pumpAndSettle();
     await tester.tap(hasselbladBtn);
     await tester.pumpAndSettle();
 
     expect(find.text('内置 1TB SSD'), findsOneWidget);
     expect(find.text('B000101.3FR'), findsOneWidget);
 
-    // 2. Open .3FR preview -> switch watermark preset -> share -> download original
+    // 2. Open .3FR preview -> switch watermark preset -> download original (opens Transfers sheet)
     await tester.tap(find.text('B000101.3FR'));
     await tester.pumpAndSettle();
 
     expect(find.text('3FR 内嵌高清预览'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('wm_darkFilm')));
+    final wmDarkFilm = find.byKey(const Key('wm_darkFilm'));
+    await tester.ensureVisible(wmDarkFilm);
+    await tester.pumpAndSettle();
+    await tester.tap(wmDarkFilm);
     await tester.pumpAndSettle();
     expect(find.text('SHUTTERDROP'), findsOneWidget);
 
-    await tester.tap(find.byKey(const Key('btn_download_original')));
+    final dlOrigBtn = find.byKey(const Key('btn_download_original'));
+    await tester.ensureVisible(dlOrigBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(dlOrigBtn);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
     await tester.pumpAndSettle();
+    expect(find.text('传输队列'), findsOneWidget);
     expect(find.textContaining('B000101.3FR'), findsWidgets);
 
-    // 3. Switch back to Connect -> trigger Sony FTP Push
+    // Close Transfers modal bottom sheet
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    // 3. Switch back to Connect -> open FTP sheet -> trigger Sony FTP Push
     await tester.tap(find.text('连接'));
     await tester.pumpAndSettle();
-    final ftpPushBtn = find.byKey(const Key('btn_sim_sony_ftp_push'));
+    final ftpRow = find.byKey(const Key('row_more_ftp'));
     await tester.scrollUntilVisible(
-      ftpPushBtn,
-      -200,
+      ftpRow,
+      200,
       scrollable: find.byType(Scrollable).first,
     );
     await Scrollable.ensureVisible(
-      tester.element(ftpPushBtn),
+      tester.element(ftpRow),
       alignment: 0.4,
     );
+    await tester.pumpAndSettle();
+    await tester.tap(ftpRow);
+    await tester.pumpAndSettle();
+
+    final ftpPushBtn = find.byKey(const Key('btn_sim_sony_ftp_push'));
+    await tester.ensureVisible(ftpPushBtn);
     await tester.pumpAndSettle();
     await tester.tap(ftpPushBtn);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
@@ -159,9 +182,14 @@ void main() {
     expect(cam.connectionKind, CameraConnectionKind.ftpReceiver);
     expect(find.byKey(const Key('btn_ftp_push_another')), findsOneWidget);
 
-    // 4. Switch to BLE & GPS tab and verify paired state
-    await tester.tap(find.text('伴侣'));
+    // Close Transfers modal bottom sheet
+    await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
+
+    // 4. Open BLE & GPS Companion sheet from AppBar and verify paired state
+    await tester.tap(find.byKey(const Key('btn_open_ble_gps')));
+    await tester.pumpAndSettle();
+    expect(find.text('蓝牙伴侣'), findsWidgets);
     await tester.tap(find.byKey(const Key('btn_ble_sim_pair')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('btn_ble_scan')), findsNothing);
@@ -170,6 +198,9 @@ void main() {
     await tester.tap(find.byKey(const Key('btn_push_gps')));
     await tester.pumpAndSettle();
     expect(ble.logs.any((l) => l.note.contains('Simulated GEO push')), isTrue);
+
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
 
     await cam.disconnect();
     await tester.pumpAndSettle();
@@ -299,17 +330,23 @@ void main() {
     await tester.pumpAndSettle();
     expect(cam.isPowerOffSession, isFalse);
 
-    // 1. Connect Hasselblad simulator
-    final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
+    // 1. Open Virtual Camera Lab bottom sheet and connect Hasselblad simulator
+    final simRow = find.byKey(const Key('row_more_simulator'));
     await tester.scrollUntilVisible(
-      hasselbladBtn,
+      simRow,
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await Scrollable.ensureVisible(
-      tester.element(hasselbladBtn),
+      tester.element(simRow),
       alignment: 0.4,
     );
+    await tester.pumpAndSettle();
+    await tester.tap(simRow);
+    await tester.pumpAndSettle();
+
+    final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
+    await tester.ensureVisible(hasselbladBtn);
     await tester.pumpAndSettle();
     await tester.tap(hasselbladBtn);
     await tester.pumpAndSettle();

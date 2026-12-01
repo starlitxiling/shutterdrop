@@ -1,3 +1,4 @@
+import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
 import '../state/ble_gps_controller.dart';
@@ -36,6 +37,88 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
     setState(() => _tabIndex = index);
   }
 
+  void _openTransfersSheet() {
+    _openUtilitySheet(
+      title: '传输队列',
+      body: AnimatedBuilder(
+        animation: widget.cameraController,
+        builder: (context, _) =>
+            TransfersScreen(controller: widget.cameraController),
+      ),
+    );
+  }
+
+  void _openBleGpsSheet() {
+    _openUtilitySheet(
+      title: '蓝牙伴侣',
+      body: AnimatedBuilder(
+        animation: widget.bleController,
+        builder: (context, _) => BleGpsScreen(controller: widget.bleController),
+      ),
+    );
+  }
+
+  void _openUtilitySheet({
+    required String title,
+    required Widget body,
+  }) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: false,
+      backgroundColor: ShutterDropColors.canvas,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) {
+        return FractionallySizedBox(
+          heightFactor: 0.88,
+          child: Column(
+            children: [
+              const SizedBox(height: 10),
+              Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: ShutterDropColors.borderStrong,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 10, 10, 10),
+                child: Row(
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        color: ShutterDropColors.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        size: 20,
+                        color: ShutterDropColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(child: body),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -47,9 +130,10 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
       ]),
       builder: (context, _) {
         final cam = widget.cameraController;
-        final activeCount = cam.activeTransferCount;
+        final activeTransfers = cam.activeTransferCount > 0 ||
+            cam.connectionKind == CameraConnectionKind.ftpReceiver;
+        final bleConnected = widget.bleController.isConnected;
         final hasGuestDrop = widget.guestDropController.hasActiveSession;
-        final brandColor = ShutterDropColors.forBrand(cam.activeBrand);
 
         return Scaffold(
           appBar: AppBar(
@@ -57,73 +141,97 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
             title: Row(
               children: [
                 Container(
-                  width: 32,
-                  height: 32,
+                  width: 28,
+                  height: 28,
                   decoration: BoxDecoration(
-                    color: ShutterDropColors.accent.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: ShutterDropColors.accent.withValues(alpha: 0.5),
-                    ),
+                    color: ShutterDropColors.ink,
+                    borderRadius: BorderRadius.circular(8),
                   ),
                   child: const Icon(
                     Icons.camera_outlined,
-                    color: ShutterDropColors.accent,
-                    size: 18,
+                    color: ShutterDropColors.canvas,
+                    size: 16,
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
                 const Text('ShutterDrop'),
-                const Spacer(),
-                Flexible(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: cam.isConnected
-                          ? brandColor.withValues(alpha: 0.16)
-                          : ShutterDropColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: cam.isConnected
-                            ? brandColor.withValues(alpha: 0.55)
-                            : ShutterDropColors.border,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
                       ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            color: cam.isConnected
-                                ? brandColor
-                                : ShutterDropColors.textSecondary,
-                            shape: BoxShape.circle,
-                          ),
+                      decoration: BoxDecoration(
+                        color: cam.isConnected
+                            ? ShutterDropColors.surface
+                            : ShutterDropColors.surfaceElevated,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: ShutterDropColors.border,
                         ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            cam.isConnected ? cam.cameraModel : '未连接相机',
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
                               color: cam.isConnected
-                                  ? ShutterDropColors.textPrimary
-                                  : ShutterDropColors.textSecondary,
+                                  ? ShutterDropColors.success
+                                  : ShutterDropColors.textMuted,
+                              shape: BoxShape.circle,
                             ),
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              cam.isConnected ? cam.cameraModel : '未连接相机',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: cam.isConnected
+                                    ? ShutterDropColors.textPrimary
+                                    : ShutterDropColors.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ],
+            ),
+            actions: [
+              _UtilityIconButton(
+                key: const Key('btn_open_transfers'),
+                tooltip: '传输队列',
+                icon: Icons.swap_vert_rounded,
+                hasStatusDot: activeTransfers,
+                dotColor: ShutterDropColors.accent,
+                onPressed: _openTransfersSheet,
+              ),
+              _UtilityIconButton(
+                key: const Key('btn_open_ble_gps'),
+                tooltip: '蓝牙伴侣',
+                icon: bleConnected
+                    ? Icons.bluetooth_connected_rounded
+                    : Icons.bluetooth_rounded,
+                hasStatusDot: bleConnected,
+                dotColor: ShutterDropColors.success,
+                onPressed: _openBleGpsSheet,
+              ),
+              const SizedBox(width: 6),
+            ],
+            bottom: const PreferredSize(
+              preferredSize: Size.fromHeight(1),
+              child: Divider(height: 1),
             ),
           ),
           body: IndexedStack(
@@ -133,7 +241,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                 controller: cam,
                 bleController: widget.bleController,
                 onConnectedGoGallery: () => _switchTab(1),
-                onConnectedGoTransfers: () => _switchTab(3),
+                onConnectedGoTransfers: _openTransfersSheet,
               ),
               GalleryScreen(
                 controller: cam,
@@ -141,7 +249,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                 guestDropController: widget.guestDropController,
                 onGoConnect: () => _switchTab(0),
                 onGoGuestDrop: () => _switchTab(2),
-                onGoTransfers: () => _switchTab(3),
+                onGoTransfers: _openTransfersSheet,
               ),
               GuestDropScreen(
                 cameraController: cam,
@@ -150,59 +258,117 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                 onGoConnect: () => _switchTab(0),
                 onGoGallery: () => _switchTab(1),
               ),
-              TransfersScreen(controller: cam),
-              BleGpsScreen(controller: widget.bleController),
             ],
           ),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: _tabIndex,
-            onDestinationSelected: _switchTab,
-            destinations: [
-              const NavigationDestination(
-                icon: Icon(Icons.cable_outlined),
-                selectedIcon: Icon(Icons.cable),
-                label: '连接',
+          bottomNavigationBar: Container(
+            decoration: const BoxDecoration(
+              border: Border(
+                top: BorderSide(color: ShutterDropColors.border, width: 1),
               ),
-              const NavigationDestination(
-                icon: Icon(Icons.photo_library_outlined),
-                selectedIcon: Icon(Icons.photo_library),
-                label: '相册',
-              ),
-              NavigationDestination(
-                icon: Badge(
-                  isLabelVisible: hasGuestDrop,
-                  backgroundColor: ShutterDropColors.success,
-                  child: const Icon(Icons.qr_code_2_outlined),
+            ),
+            child: NavigationBar(
+              selectedIndex: _tabIndex,
+              onDestinationSelected: _switchTab,
+              destinations: [
+                const NavigationDestination(
+                  icon: Icon(Icons.link_rounded),
+                  selectedIcon: Icon(Icons.link_rounded),
+                  label: '连接',
                 ),
-                selectedIcon: const Icon(Icons.qr_code_2),
-                label: '送图',
-              ),
-              NavigationDestination(
-                icon: Badge(
-                  isLabelVisible: activeCount > 0,
-                  label: Text('$activeCount'),
-                  child: const Icon(Icons.bolt_outlined),
+                const NavigationDestination(
+                  icon: Icon(Icons.photo_library_outlined),
+                  selectedIcon: Icon(Icons.photo_library_rounded),
+                  label: '相册',
                 ),
-                selectedIcon: Badge(
-                  isLabelVisible: activeCount > 0,
-                  label: Text('$activeCount'),
-                  child: const Icon(Icons.bolt),
+                NavigationDestination(
+                  icon: _DotIcon(
+                    icon: Icons.qr_code_2_outlined,
+                    showDot: hasGuestDrop,
+                    dotColor: ShutterDropColors.success,
+                  ),
+                  selectedIcon: _DotIcon(
+                    icon: Icons.qr_code_2_rounded,
+                    showDot: hasGuestDrop,
+                    dotColor: ShutterDropColors.success,
+                  ),
+                  label: '送图',
                 ),
-                label: '传输',
-              ),
-              NavigationDestination(
-                icon: Badge(
-                  isLabelVisible: widget.bleController.isConnected,
-                  backgroundColor: ShutterDropColors.cyan,
-                  child: const Icon(Icons.bluetooth_outlined),
-                ),
-                selectedIcon: const Icon(Icons.bluetooth_connected),
-                label: '伴侣',
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },
+    );
+  }
+}
+
+class _UtilityIconButton extends StatelessWidget {
+  const _UtilityIconButton({
+    super.key,
+    required this.tooltip,
+    required this.icon,
+    required this.hasStatusDot,
+    required this.dotColor,
+    required this.onPressed,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final bool hasStatusDot;
+  final Color dotColor;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: tooltip,
+      onPressed: onPressed,
+      visualDensity: VisualDensity.compact,
+      icon: _DotIcon(
+        icon: icon,
+        showDot: hasStatusDot,
+        dotColor: dotColor,
+        size: 21,
+      ),
+    );
+  }
+}
+
+class _DotIcon extends StatelessWidget {
+  const _DotIcon({
+    required this.icon,
+    required this.showDot,
+    required this.dotColor,
+    this.size = 22,
+  });
+
+  final IconData icon;
+  final bool showDot;
+  final Color dotColor;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!showDot) {
+      return Icon(icon, size: size);
+    }
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Icon(icon, size: size),
+        Positioned(
+          right: -2,
+          top: -2,
+          child: Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(
+              color: dotColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

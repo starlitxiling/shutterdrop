@@ -161,15 +161,20 @@ print(f"  3/7 Master LUT + MediaStore export OK (/sdcard/DCIM/ShutterDrop/DSC_04
 # Step 4: Dismiss preview dialog -> Guest Drop -> Real embedded HTTP server
 adb("shell", "input", "keyevent", "4")
 time.sleep(0.9)
-scroll_and_tap(r"送图", direction="up", max_swipes=0, wait_after_s=1.0, min_y=1140, max_y=1280)
-scroll_and_tap(r"生成取图码", direction="down", max_swipes=2, wait_after_s=1.8, max_y=1150)
-screencap("04_guest_drop_qr.png")
+scroll_and_tap(r"送图", direction="up", max_swipes=0, wait_after_s=1.0, min_y=1140, max_y=1280, clickable_only=True)
+scroll_and_tap(r"生成取图码", direction="down", max_swipes=2, wait_after_s=1.5, max_y=1150, clickable_only=True)
 
-xml_text = dump_xml()
-m = re.search(r"(http://[^\s\"'<>]+(/drop/[A-Za-z0-9]+))", xml_text)
-if not m:
+drop_path = None
+for _ in range(10):
+    xml_text = dump_xml()
+    m = re.search(r"(http://[^\s\"'<>]+(/drop/[A-Za-z0-9]+))", xml_text)
+    if m:
+        drop_path = m.group(2)
+        break
+    time.sleep(0.6)
+screencap("04_guest_drop_qr.png")
+if not drop_path:
     raise RuntimeError("Could not find live /drop/<token> URL in Guest Drop QR screen")
-drop_path = m.group(2)
 
 adb("forward", "tcp:18788", "tcp:8788")
 with urllib.request.urlopen(f"http://127.0.0.1:18788{drop_path}", timeout=5) as resp:
@@ -191,12 +196,17 @@ with urllib.request.urlopen(f"http://127.0.0.1:18788{img_path}", timeout=5) as r
         raise RuntimeError(f"Unexpected Guest Drop image response: status={resp.status}, ctype={ctype}, size={len(img_bytes)}")
 print(f"  4/7 Live Guest Drop HTTP server OK ({drop_path}, image {len(img_bytes)} B)")
 
-# Step 5: Transfers & Companion tabs
-scroll_and_tap(r"传输", direction="up", max_swipes=0, wait_after_s=0.8, min_y=1140, max_y=1280)
+# Step 5: Transfers & Companion sheets (via AppBar utility buttons)
+scroll_and_tap(r"传输队列", direction="up", max_swipes=0, wait_after_s=0.9, min_y=0, max_y=220)
 screencap("05_transfers.png")
-scroll_and_tap(r"伴侣", direction="up", max_swipes=0, wait_after_s=0.8, min_y=1140, max_y=1280)
+adb("shell", "input", "keyevent", "4")
+time.sleep(0.7)
+
+scroll_and_tap(r"蓝牙伴侣", direction="up", max_swipes=0, wait_after_s=0.9, min_y=0, max_y=220)
 screencap("06_companion.png")
-print("  5/7 Transfers & Companion tabs OK")
+adb("shell", "input", "keyevent", "4")
+time.sleep(0.7)
+print("  5/7 Transfers & Companion sheets OK")
 
 # Step 6: Connect tab -> Remote Sleep
 scroll_and_tap(r"连接", direction="up", max_swipes=0, wait_after_s=0.8, min_y=1140, max_y=1280)

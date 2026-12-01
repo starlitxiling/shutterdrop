@@ -1,6 +1,7 @@
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
+import '../config/app_build_config.dart';
 import '../state/camera_session_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 
@@ -20,10 +21,10 @@ class TransfersScreen extends StatelessWidget {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
           child: Card(
             child: Padding(
-              padding: const EdgeInsets.all(14),
+              padding: const EdgeInsets.all(18),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -34,15 +35,27 @@ class TransfersScreen extends StatelessWidget {
                           label: '当前速率',
                           value:
                               '${controller.currentSpeedMBps.toStringAsFixed(1)} MB/s',
-                          highlight: true,
+                          highlight: controller.currentSpeedMBps > 0,
                         ),
                       ),
+                      Container(
+                        width: 1,
+                        height: 30,
+                        color: ShutterDropColors.border,
+                      ),
+                      const SizedBox(width: 14),
                       Expanded(
                         child: _StatColumn(
                           label: '累计导入',
                           value: '$totalMb MB',
                         ),
                       ),
+                      Container(
+                        width: 1,
+                        height: 30,
+                        color: ShutterDropColors.border,
+                      ),
+                      const SizedBox(width: 14),
                       Expanded(
                         child: _StatColumn(
                           label: '已完成',
@@ -51,14 +64,14 @@ class TransfersScreen extends StatelessWidget {
                       ),
                     ],
                   ),
-                  if (isFtpMode) ...[
-                    const SizedBox(height: 12),
-                    FilledButton.tonalIcon(
+                  if (isFtpMode && AppBuildConfig.enableDemoSim) ...[
+                    const SizedBox(height: 14),
+                    OutlinedButton.icon(
                       key: const Key('btn_ftp_push_another'),
                       onPressed: () => controller.simulateFtpPush(
                         senderBrand: CameraBrand.sony,
                       ),
-                      icon: const Icon(Icons.add_a_photo_outlined, size: 18),
+                      icon: const Icon(Icons.add_a_photo_outlined, size: 17),
                       label: const Text('触发一次相机 FTP 推图（索尼 α7R V）'),
                     ),
                   ],
@@ -67,14 +80,18 @@ class TransfersScreen extends StatelessWidget {
             ),
           ),
         ),
-
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
           child: Row(
             children: [
               Text(
                 '传输与接收队列 (${tasks.length})',
-                style: const TextStyle(fontWeight: FontWeight.w700),
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                  color: ShutterDropColors.textPrimary,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
               ),
               const Spacer(),
               if (tasks.isNotEmpty)
@@ -85,18 +102,52 @@ class TransfersScreen extends StatelessWidget {
             ],
           ),
         ),
-
         Expanded(
           child: tasks.isEmpty
-              ? const Center(
-                  child: Text(
-                    '暂无传输任务，请在“相册”中点击预览或批量导入，或开启 FTP 接收端。',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: ShutterDropColors.textSecondary),
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 32),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 48,
+                          height: 48,
+                          decoration: const BoxDecoration(
+                            color: ShutterDropColors.surfaceElevated,
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.swap_vert_rounded,
+                            size: 22,
+                            color: ShutterDropColors.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          '暂无传输任务',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: ShutterDropColors.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          '在“相册”中选择照片导入，或在连接页开启 FTP 自动传图。',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 1.5,
+                            color: ShutterDropColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 )
               : ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
                   itemCount: tasks.length,
                   separatorBuilder: (_, __) => const SizedBox(height: 10),
                   itemBuilder: (context, index) {
@@ -129,18 +180,21 @@ class _StatColumn extends StatelessWidget {
         Text(
           label,
           style: const TextStyle(
-            fontSize: 11,
+            fontSize: 11.5,
             color: ShutterDropColors.textSecondary,
           ),
         ),
-        const SizedBox(height: 2),
+        const SizedBox(height: 4),
         Text(
           value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 15,
             fontWeight: FontWeight.w700,
+            fontFeatures: const [FontFeature.tabularFigures()],
             color: highlight
-                ? ShutterDropColors.cyan
+                ? ShutterDropColors.accent
                 : ShutterDropColors.textPrimary,
           ),
         ),
@@ -162,33 +216,52 @@ class _TransferTile extends StatelessWidget {
 
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
-                _statusIcon(task.status),
+                _statusDot(task.status),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '${task.item.filename} ($totalMb MB)',
+                    task.item.filename,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13.5,
+                      color: ShutterDropColors.textPrimary,
                     ),
                   ),
                 ),
+                const SizedBox(width: 8),
+                Text(
+                  '$totalMb MB',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: ShutterDropColors.textSecondary,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(width: 4),
                 if (task.status == TransferStatus.downloading ||
                     task.status == TransferStatus.queued)
                   IconButton(
                     tooltip: '取消',
+                    visualDensity: VisualDensity.compact,
                     onPressed: () => controller.cancelTask(task),
-                    icon: const Icon(Icons.close, size: 18),
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: ShutterDropColors.textSecondary,
+                    ),
                   )
                 else if (task.status == TransferStatus.completed)
                   IconButton(
-                    tooltip: '一键分享',
+                    tooltip: '分享',
+                    visualDensity: VisualDensity.compact,
                     onPressed: () async {
                       final msg = await controller.shareCompletedTask(task);
                       if (context.mounted) {
@@ -198,9 +271,9 @@ class _TransferTile extends StatelessWidget {
                       }
                     },
                     icon: const Icon(
-                      Icons.ios_share,
+                      Icons.ios_share_rounded,
                       size: 18,
-                      color: ShutterDropColors.accent,
+                      color: ShutterDropColors.ink,
                     ),
                   )
                 else if (task.status == TransferStatus.failed ||
@@ -212,33 +285,41 @@ class _TransferTile extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 8),
-            LinearProgressIndicator(
-              value: task.status == TransferStatus.completed
-                  ? 1.0
-                  : task.progress,
-              backgroundColor: ShutterDropColors.surfaceElevated,
-              color: task.status == TransferStatus.failed
-                  ? ShutterDropColors.danger
-                  : task.status == TransferStatus.completed
-                      ? ShutterDropColors.success
-                      : ShutterDropColors.cyan,
-              minHeight: 6,
+            ClipRRect(
               borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: task.status == TransferStatus.completed
+                    ? 1.0
+                    : task.progress,
+                backgroundColor: ShutterDropColors.surfaceElevated,
+                color: switch (task.status) {
+                  TransferStatus.failed => ShutterDropColors.danger,
+                  TransferStatus.completed => ShutterDropColors.success,
+                  TransferStatus.downloading => ShutterDropColors.ink,
+                  TransferStatus.queued ||
+                  TransferStatus.cancelled =>
+                    ShutterDropColors.textMuted,
+                },
+                minHeight: 4,
+              ),
             ),
             const SizedBox(height: 6),
             Text(
               switch (task.status) {
                 TransferStatus.queued => '排队等待中 · ${task.item.storageLabel}',
                 TransferStatus.downloading =>
-                  '极速流式传输中 · $mbps MB/s · ${(task.progress * 100).toStringAsFixed(0)}%',
+                  '传输中 · $mbps MB/s · ${(task.progress * 100).toStringAsFixed(0)}%',
                 TransferStatus.completed =>
                   task.savedLocation ?? '已保存到 ShutterDrop',
                 TransferStatus.failed => task.errorMessage ?? '传输失败',
                 TransferStatus.cancelled => '已取消',
               },
-              style: const TextStyle(
-                fontSize: 11,
-                color: ShutterDropColors.textSecondary,
+              style: TextStyle(
+                fontSize: 12,
+                fontFeatures: const [FontFeature.tabularFigures()],
+                color: task.status == TransferStatus.failed
+                    ? ShutterDropColors.danger
+                    : ShutterDropColors.textSecondary,
               ),
             ),
           ],
@@ -247,33 +328,21 @@ class _TransferTile extends StatelessWidget {
     );
   }
 
-  Widget _statusIcon(TransferStatus status) {
-    return switch (status) {
-      TransferStatus.queued => const Icon(
-          Icons.schedule,
-          size: 18,
-          color: ShutterDropColors.textSecondary,
-        ),
-      TransferStatus.downloading => const Icon(
-          Icons.downloading,
-          size: 18,
-          color: ShutterDropColors.cyan,
-        ),
-      TransferStatus.completed => const Icon(
-          Icons.check_circle,
-          size: 18,
-          color: ShutterDropColors.success,
-        ),
-      TransferStatus.failed => const Icon(
-          Icons.error,
-          size: 18,
-          color: ShutterDropColors.danger,
-        ),
-      TransferStatus.cancelled => const Icon(
-          Icons.cancel_outlined,
-          size: 18,
-          color: ShutterDropColors.textSecondary,
-        ),
+  Widget _statusDot(TransferStatus status) {
+    final color = switch (status) {
+      TransferStatus.queued => ShutterDropColors.textMuted,
+      TransferStatus.downloading => ShutterDropColors.accent,
+      TransferStatus.completed => ShutterDropColors.success,
+      TransferStatus.failed => ShutterDropColors.danger,
+      TransferStatus.cancelled => ShutterDropColors.textMuted,
     };
+    return Container(
+      width: 6,
+      height: 6,
+      decoration: BoxDecoration(
+        color: color,
+        shape: BoxShape.circle,
+      ),
+    );
   }
 }

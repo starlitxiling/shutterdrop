@@ -1,7 +1,10 @@
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
-/// Crisp module-aligned ISO 18004 QR Code painter with 4-module quiet zone.
+import '../theme/shutterdrop_theme.dart';
+
+/// Crisp module-aligned ISO 18004 QR Code card with a pure-white 4-module
+/// quiet zone and high-contrast charcoal modules for instant camera scanning.
 class QrCodeView extends StatelessWidget {
   const QrCodeView({
     super.key,
@@ -19,8 +22,16 @@ class QrCodeView extends StatelessWidget {
       width: size,
       height: size,
       decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(14),
+        color: ShutterDropColors.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: ShutterDropColors.border, width: 1),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x0A1E1D1B),
+            blurRadius: 14,
+            offset: Offset(0, 4),
+          ),
+        ],
       ),
       clipBehavior: Clip.antiAlias,
       child: CustomPaint(
@@ -40,14 +51,14 @@ class _QrMatrixPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.drawRect(
       Offset.zero & size,
-      Paint()..color = Colors.white,
+      Paint()..color = ShutterDropColors.surface,
     );
 
     const quiet = 4;
     final totalModules = matrix.size + quiet * 2;
     final cell = size.width / totalModules;
     final darkPaint = Paint()
-      ..color = const Color(0xFF0D0F13)
+      ..color = ShutterDropColors.ink
       ..isAntiAlias = false;
 
     for (var y = 0; y < matrix.size; y++) {
