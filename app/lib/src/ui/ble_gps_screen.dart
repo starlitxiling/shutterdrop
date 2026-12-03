@@ -13,16 +13,62 @@ class BleGpsScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final statusColor = controller.isConnected
-        ? ShutterDropColors.success
-        : controller.isScanning
-            ? ShutterDropColors.accent
-            : ShutterDropColors.textMuted;
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) {
+        final statusColor = controller.isConnected
+            ? ShutterDropColors.success
+            : controller.isScanning
+                ? ShutterDropColors.accent
+                : ShutterDropColors.textMuted;
+        final hasLocation =
+            controller.hasRealLocationFix || controller.isSimulated;
+        final lastError = controller.lastError;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-      children: [
-        Card(
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+          children: [
+            if (lastError != null && lastError.trim().isNotEmpty)
+              Container(
+                key: const Key('banner_ble_error'),
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 11,
+                ),
+                decoration: BoxDecoration(
+                  color: ShutterDropColors.dangerSoft,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: ShutterDropColors.danger.withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(top: 1),
+                      child: Icon(
+                        Icons.error_outline_rounded,
+                        size: 17,
+                        color: ShutterDropColors.danger,
+                      ),
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        lastError,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          height: 1.45,
+                          color: ShutterDropColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            Card(
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Column(
@@ -185,13 +231,16 @@ class BleGpsScreen extends StatelessWidget {
                     children: [
                       _MetricRow(
                         label: '当前坐标',
-                        value: controller.formattedDms,
+                        value: hasLocation
+                            ? controller.formattedDms
+                            : '等待获取真实 GPS 定位',
                       ),
                       const SizedBox(height: 6),
                       _MetricRow(
                         label: '海拔高度',
-                        value:
-                            '${controller.altitudeMeters.toStringAsFixed(1)} m',
+                        value: hasLocation
+                            ? '${controller.altitudeMeters.toStringAsFixed(1)} m'
+                            : '等待获取真实 GPS 定位',
                       ),
                       const SizedBox(height: 6),
                       _MetricRow(
@@ -370,6 +419,8 @@ class BleGpsScreen extends StatelessWidget {
           ),
         ),
       ],
+    );
+      },
     );
   }
 }

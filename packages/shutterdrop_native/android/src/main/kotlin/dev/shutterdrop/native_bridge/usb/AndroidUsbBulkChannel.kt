@@ -15,6 +15,7 @@ import android.os.Build
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AndroidUsbBulkChannel private constructor(
     private val connection: UsbDeviceConnection,
@@ -96,11 +97,11 @@ class AndroidUsbBulkChannel private constructor(
             device: UsbDevice,
         ): Boolean {
             val latch = CountDownLatch(1)
-            var granted = false
+            val granted = AtomicBoolean(false)
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     if (intent?.action == ACTION_USB_PERMISSION) {
-                        granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                        granted.set(intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false))
                         latch.countDown()
                     }
                 }
@@ -115,7 +116,8 @@ class AndroidUsbBulkChannel private constructor(
             try {
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-                val pi = PendingIntent.getBroadcast(context, 0, Intent(ACTION_USB_PERMISSION), flags)
+                val permissionIntent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
+                val pi = PendingIntent.getBroadcast(context, 0, permissionIntent, flags)
                 usbManager.requestPermission(device, pi)
                 latch.await(20, TimeUnit.SECONDS)
             } finally {
@@ -124,7 +126,7 @@ class AndroidUsbBulkChannel private constructor(
                 } catch (_: Exception) {
                 }
             }
-            return granted
+            return granted.get()
         }
     }
 }

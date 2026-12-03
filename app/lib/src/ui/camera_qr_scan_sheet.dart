@@ -140,7 +140,7 @@ class _CameraQrScanSheetState extends State<CameraQrScanSheet> {
       if (!mounted) return;
       if (text.isEmpty) {
         setState(() {
-          _parseHint = '剪贴板里还没有扫码内容，请先用系统扫码复制相机屏幕二维码。';
+          _parseHint = '剪贴板暂无内容，请先复制相机配网文本，或直接在下方填写热点名称与密码。';
         });
         return;
       }
@@ -206,7 +206,7 @@ class _CameraQrScanSheetState extends State<CameraQrScanSheet> {
                   children: [
                     const Expanded(
                       child: Text(
-                        '扫相机屏幕二维码连网',
+                        '相机二维码 / 热点配网',
                         style: TextStyle(
                           fontSize: 17,
                           fontWeight: FontWeight.w700,
@@ -226,23 +226,64 @@ class _CameraQrScanSheetState extends State<CameraQrScanSheet> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 4),
-                const Text(
-                  '在尼康 / 索尼 / 佳能 / 富士的 Wi-Fi 界面调出二维码，用手机扫码复制后粘贴于此，或直接抄录热点与密码。',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    height: 1.55,
-                    color: ShutterDropColors.textSecondary,
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: ShutterDropColors.canvas,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: ShutterDropColors.border),
+                  ),
+                  child: const Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '方式一 · 用手机系统相机扫相机二维码',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: ShutterDropColors.textPrimary,
+                        ),
+                      ),
+                      SizedBox(height: 2),
+                      Text(
+                        '系统相机识别后可直接加入相机 Wi-Fi 热点，连上后切回本应用点「下载照片」即可传图。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.45,
+                          color: ShutterDropColors.textSecondary,
+                        ),
+                      ),
+                      SizedBox(height: 8),
+                      Text(
+                        '方式二 · 粘贴配网信息或手动填热点与密码',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: ShutterDropColors.textPrimary,
+                        ),
+                      ),
+                      SizedBox(height: 2),
+                      Text(
+                        '下方粘贴相机二维码文本，或直接填写 SSID 与密码后点「连接并记住此相机」，后续免重输。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.45,
+                          color: ShutterDropColors.textSecondary,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
 
                 // QR Payload Paste Field
                 Row(
                   children: [
                     const Expanded(
                       child: Text(
-                        '相机二维码内容',
+                        '粘贴相机配网文本（可选）',
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,

@@ -305,9 +305,50 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
           children: [
             if (gd.hasActiveSession) ...[
               _buildActiveQrCard(gd),
-              const SizedBox(height: 16),
-            ],
-            _buildSetupCard(cam, flt, gd),
+              const SizedBox(height: 14),
+              Card(
+                clipBehavior: Clip.antiAlias,
+                child: Theme(
+                  data: Theme.of(context).copyWith(
+                    dividerColor: Colors.transparent,
+                  ),
+                  child: ExpansionTile(
+                    key: const Key('tile_guest_drop_reconfigure'),
+                    initiallyExpanded: false,
+                    tilePadding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 4,
+                    ),
+                    childrenPadding: EdgeInsets.zero,
+                    iconColor: ShutterDropColors.textSecondary,
+                    collapsedIconColor: ShutterDropColors.textSecondary,
+                    title: const Text(
+                      '调整滤镜或重新生成取图码',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: ShutterDropColors.textPrimary,
+                      ),
+                    ),
+                    subtitle: Text(
+                      '${gd.mode == GuestDropMode.lanHotspot ? "离线热点直传" : "5G 公网快传"} · ${gd.ttlMinutes} 分钟 · ${gd.watermarkStyle.label}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: ShutterDropColors.textSecondary,
+                        fontFeatures: _tabularStyle,
+                      ),
+                    ),
+                    children: [
+                      const Divider(height: 1, color: ShutterDropColors.border),
+                      _buildSetupCardContent(cam, flt, gd, embedded: true),
+                    ],
+                  ),
+                ),
+              ),
+            ] else
+              _buildSetupCard(cam, flt, gd),
           ],
         );
       },
@@ -572,17 +613,28 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
     FilterLibraryController flt,
     GuestDropController gd,
   ) {
+    return Card(
+      child: _buildSetupCardContent(cam, flt, gd, embedded: false),
+    );
+  }
+
+  Widget _buildSetupCardContent(
+    CameraSessionController cam,
+    FilterLibraryController flt,
+    GuestDropController gd, {
+    required bool embedded,
+  }) {
     final filterDesc = flt.activePreset.isIdentity
         ? '原片直出'
         : '${flt.activePreset.name} ${(flt.intensity * 100).round()}%';
     final card = gd.photographerCard;
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (!embedded) ...[
             Row(
               children: [
                 const Expanded(
@@ -642,6 +694,7 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
               ),
             ),
             const SizedBox(height: 16),
+          ],
 
             // 2-way segmented selector
             Container(
@@ -952,8 +1005,7 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
                   ),
                 ],
               ),
-          ],
-        ),
+        ],
       ),
     );
   }

@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'package:camera_core/camera_core.dart';
 import 'package:camera_drivers/camera_drivers.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shutterdrop_app/main.dart';
 import 'package:shutterdrop_app/src/share/exif_watermark_renderer.dart';
@@ -13,8 +14,33 @@ import 'package:shutterdrop_app/src/state/ble_gps_controller.dart';
 import 'package:shutterdrop_app/src/state/camera_session_controller.dart';
 import 'package:shutterdrop_app/src/state/filter_library_controller.dart';
 import 'package:shutterdrop_app/src/state/guest_drop_controller.dart';
+import 'package:shutterdrop_app/src/ui/ble_gps_screen.dart';
+import 'package:shutterdrop_app/src/theme/shutterdrop_theme.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  const nativeChannel = MethodChannel('dev.shutterdrop.app/camera');
+  final recordedNativeCalls = <MethodCall>[];
+  Future<Object?> Function(MethodCall call)? nativeCallOverride;
+
+  setUp(() {
+    recordedNativeCalls.clear();
+    nativeCallOverride = null;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(nativeChannel, (call) async {
+      recordedNativeCalls.add(call);
+      if (nativeCallOverride != null) {
+        return nativeCallOverride!(call);
+      }
+      return null;
+    });
+  });
+
+  tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(nativeChannel, null);
+  });
   test('ExifWatermarkRenderer generates valid PNGs for all preset styles', () async {
     const exif = CameraExifInfo(
       make: 'HASSELBLAD',
@@ -329,6 +355,8 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
     expect(cam.isPowerOffSession, isFalse);
+    expect(cam.lastSleepNotice, isNotNull);
+    expect(find.byKey(const Key('banner_sleep_notice')), findsOneWidget);
 
     // 1. Open More Connect Options sheet and connect Hasselblad simulator
     final moreRow = find.byKey(const Key('row_more_connect_options'));
@@ -432,6 +460,9 @@ void main() {
     expect(guestDrop.lastError, isNull);
     expect(guestDrop.hasActiveSession, isTrue);
     expect(find.byKey(const Key('guest_drop_qr_view')), findsOneWidget);
+    // Secondary setup card must be collapsed under ExpansionTile while active
+    expect(find.byKey(const Key('tile_guest_drop_reconfigure')), findsOneWidget);
+    expect(find.byKey(const Key('switch_photographer_card')), findsNothing);
 
     // Toggle Hotspot Wi-Fi QR and back
     final wifiQrBtn = find.byKey(const Key('btn_toggle_wifi_qr'));
@@ -443,7 +474,7 @@ void main() {
     await tester.tap(wifiQrBtn);
     await tester.pumpAndSettle();
 
-    // Simulate pickup & enable Photographer Card
+    // Simulate pickup & expand collapsed reconfiguration tile to enable Photographer Card
     final simPickupBtn = find.byKey(const Key('btn_sim_guest_pickup'));
     await tester.ensureVisible(simPickupBtn);
     await tester.pumpAndSettle();
@@ -452,12 +483,22 @@ void main() {
     expect(find.text('已访问 1 次'), findsOneWidget);
     expect(find.text('已保存 1 次'), findsOneWidget);
 
-    // Drag along the outer edge of GuestDropScreen to bring Photographer Card into view
-    await tester.dragFrom(const Offset(16, 620), const Offset(0, -480));
+    final reconfigureTile = find.byKey(const Key('tile_guest_drop_reconfigure'));
+    await tester.scrollUntilVisible(
+      reconfigureTile,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(reconfigureTile);
     await tester.pumpAndSettle();
 
     final cardSwitch = find.byKey(const Key('switch_photographer_card'));
-    await tester.ensureVisible(cardSwitch);
+    await tester.scrollUntilVisible(
+      cardSwitch,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(cardSwitch);
     await tester.pumpAndSettle();
@@ -536,7 +577,7 @@ void main() {
     await tester.tap(qrRow);
     await tester.pumpAndSettle();
 
-    expect(find.text('扫相机屏幕二维码连网'), findsWidgets);
+    expect(find.text('相机二维码 / 热点配网'), findsWidgets);
     expect(find.byKey(const Key('input_qr_payload')), findsOneWidget);
     expect(find.byKey(const Key('btn_qr_connect_and_save')), findsOneWidget);
 
@@ -574,6 +615,129 @@ void main() {
 
     await tester.runAsync(() => cam.disconnect());
     await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'MediaPreviewDialog pins 导出成片 and 扫码送路人 cleanly inside 360x640 viewport without scrolling',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 640));
+    final cam = CameraSessionController(
+      ftpStarter: () async => FtpPushSession(),
+    );
+    final ble = BleGpsController();
+
+    await tester.pumpWidget(
+      ShutterDropApp(
+        cameraController: cam,
+        bleController: ble,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Connect simulated Hasselblad camera and switch to gallery
+    await cam.connectBrandSimulator(CameraBrand.hasselblad);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('去看照片'));
+    await tester.pumpAndSettle();
+
+    // Open preview dialog and verify pinned bottom action bar is immediately visible
+    await tester.tap(find.text('B000101.3FR'));
+    await tester.pumpAndSettle();
+
+    final pinnedBar = find.byKey(const Key('preview_pinned_action_bar'));
+    final exportBtn = find.byKey(const Key('btn_export_graded'));
+    final guestDropBtn = find.byKey(const Key('btn_preview_guest_drop'));
+    expect(pinnedBar, findsOneWidget);
+    expect(exportBtn, findsOneWidget);
+    expect(guestDropBtn, findsOneWidget);
+    expect(find.text('导出成片'), findsOneWidget);
+
+    // Must sit fully within the 640px logical viewport height (no scrolling required)
+    final exportRect = tester.getRect(exportBtn);
+    final guestRect = tester.getRect(guestDropBtn);
+    expect(exportRect.top, greaterThanOrEqualTo(0));
+    expect(exportRect.bottom, lessThanOrEqualTo(640));
+    expect(guestRect.bottom, lessThanOrEqualTo(640));
+
+    await tester.runAsync(() => cam.disconnect());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'BleGpsScreen shows waiting-for-GPS state without fake coordinates and surfaces permission error',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    nativeCallOverride = (call) async {
+      if (call.method == 'requestBlePermissions' ||
+          call.method == 'requestLocationPermission') {
+        return false;
+      }
+      return null;
+    };
+
+    final ble = BleGpsController();
+    addTearDown(ble.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildShutterDropTheme(),
+        home: Scaffold(
+          body: BleGpsScreen(controller: ble),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Initially no real GPS fix: must show honest waiting text, never fake Tokyo coordinates
+    expect(ble.hasRealLocationFix, isFalse);
+    expect(find.text('等待获取真实 GPS 定位'), findsNWidgets(2));
+    expect(find.textContaining('35°'), findsNothing);
+    expect(find.textContaining('42.3'), findsNothing);
+
+    // Tapping scan when BLE permission is denied surfaces calm error banner cleanly
+    await tester.tap(find.byKey(const Key('btn_ble_scan')));
+    await tester.pumpAndSettle();
+    expect(ble.isScanning, isFalse);
+    expect(ble.lastError, isNotNull);
+    expect(find.byKey(const Key('banner_ble_error')), findsOneWidget);
+    expect(find.textContaining('蓝牙'), findsWidgets);
+
+    // Attempting to push GPS without real fix / denied permission must refuse fake coordinates
+    await ble.pushGeoOnce();
+    await tester.pumpAndSettle();
+    expect(ble.lastPushTime, isNull);
+    expect(ble.lastError, contains('定位权限'));
+  });
+
+  test('CameraSessionController disconnect() and cancelSmartConnect() safely unbind Wi-Fi',
+      () async {
+    final cam = CameraSessionController();
+    addTearDown(cam.dispose);
+
+    // 1. disconnect() with no active session must STILL call unbindCameraWifi unconditionally
+    expect(cam.isConnected, isFalse);
+    recordedNativeCalls.clear();
+    await cam.disconnect();
+    expect(
+      recordedNativeCalls.any((c) => c.method == 'unbindCameraWifi'),
+      isTrue,
+      reason: 'disconnect() must unbind camera Wi-Fi even when _session is null',
+    );
+
+    // 2. cancelSmartConnect() must call cancelWifiBind + unbindCameraWifi and reset state
+    recordedNativeCalls.clear();
+    await cam.cancelSmartConnect();
+    expect(cam.isConnecting, isFalse);
+    expect(cam.smartConnectStepMessage, isNull);
+    expect(cam.statusError, '已取消连接');
+    expect(
+      recordedNativeCalls.any((c) => c.method == 'cancelWifiBind'),
+      isTrue,
+    );
+    expect(
+      recordedNativeCalls.any((c) => c.method == 'unbindCameraWifi'),
+      isTrue,
+    );
   });
 }
 

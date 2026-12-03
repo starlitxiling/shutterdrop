@@ -597,6 +597,24 @@ LUT_1D_SIZE 3
       expect(twoLine.brandHint, CameraBrand.nikon);
       expect(twoLine.hostHint, '192.168.1.1');
 
+      // Hand-typed WiFi: key-value format with semicolon inside password
+      final handTyped = CameraWifiQrParser.parse('WiFi: Nikon_Z5\n密码: abc;123');
+      expect(handTyped, isNotNull);
+      expect(handTyped!.ssid, 'Nikon_Z5');
+      expect(handTyped.passphrase, 'abc;123');
+      expect(handTyped.brandHint, CameraBrand.nikon);
+      expect(handTyped.hostHint, '192.168.1.1');
+
+      // Single-line key-value with semicolon inside password followed by HOST
+      final semiPass = CameraWifiQrParser.parse(
+        'SSID=Nikon_Z6II;PASS=p@ss;word!99;HOST=192.168.1.25',
+      );
+      expect(semiPass, isNotNull);
+      expect(semiPass!.ssid, 'Nikon_Z6II');
+      expect(semiPass.passphrase, 'p@ss;word!99');
+      expect(semiPass.brandHint, CameraBrand.nikon);
+      expect(semiPass.hostHint, '192.168.1.25');
+
       expect(CameraWifiQrParser.inferBrandFromSsid('nikon_z6iii_01'), CameraBrand.nikon);
       expect(CameraWifiQrParser.inferBrandFromSsid('Z_5_9921'), CameraBrand.nikon);
       expect(CameraWifiQrParser.inferBrandFromSsid('direct-ab12:ILCE-7M4'), CameraBrand.sony);

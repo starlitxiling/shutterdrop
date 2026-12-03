@@ -9,18 +9,21 @@ class _StoredLutRecord {
     required this.id,
     required this.name,
     required this.subtitle,
+    required this.category,
     required this.cubeText,
   });
 
   final String id;
   final String name;
   final String subtitle;
+  final String category;
   final String cubeText;
 
   String toJsonString() => jsonEncode(<String, String>{
         'id': id,
         'name': name,
         'subtitle': subtitle,
+        'category': category,
         'cubeText': cubeText,
       });
 
@@ -31,12 +34,15 @@ class _StoredLutRecord {
       final id = map['id']?.toString() ?? '';
       final name = map['name']?.toString() ?? '';
       final subtitle = map['subtitle']?.toString() ?? '';
+      final rawCategory = map['category']?.toString().trim() ?? '';
+      final category = rawCategory.isNotEmpty ? rawCategory : '自定义';
       final cubeText = map['cubeText']?.toString() ?? '';
       if (id.isEmpty || name.isEmpty || cubeText.isEmpty) return null;
       return _StoredLutRecord(
         id: id,
         name: name,
         subtitle: subtitle,
+        category: category,
         cubeText: cubeText,
       );
     } catch (_) {
@@ -117,16 +123,19 @@ class FilterLibraryController extends ChangeNotifier {
         if (rec == null) continue;
         try {
           final lut = CubeLut.parse(rec.cubeText, fallbackTitle: rec.name);
+          final accentHex = rec.category == '尼康云创 .NP3'
+              ? 0xFFFFD100
+              : (rec.id.startsWith('xmp_') ? 0xFF38BDF8 : 0xFFFF6B35);
           _storedRecords.add(rec);
           _customPresets.add(
             ColorFilterPreset(
               id: rec.id,
               name: rec.name,
               subtitle: rec.subtitle,
-              category: '自定义 LUT',
+              category: rec.category,
               isCustom: true,
               lut: lut,
-              accentHex: 0xFFFF6B35,
+              accentHex: accentHex,
             ),
           );
         } catch (_) {
@@ -198,6 +207,7 @@ class FilterLibraryController extends ChangeNotifier {
           id: id,
           name: cleanName,
           subtitle: subtitle,
+          category: preset.category,
           cubeText: cubeText,
         ),
       );
@@ -278,6 +288,7 @@ class FilterLibraryController extends ChangeNotifier {
           id: id,
           name: cleanName,
           subtitle: subtitle,
+          category: preset.category,
           cubeText: cubeText,
         ),
       );
@@ -330,6 +341,7 @@ class FilterLibraryController extends ChangeNotifier {
           id: id,
           name: cleanName,
           subtitle: subtitle,
+          category: preset.category,
           cubeText: cubeText,
         ),
       );
@@ -377,7 +389,9 @@ class FilterLibraryController extends ChangeNotifier {
         _prefsKey,
         _storedRecords.map((r) => r.toJsonString()).toList(growable: false),
       );
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('ShutterDrop persist custom LUTs failed: $e');
+    }
   }
 
   static String _stripCubeExt(String name) {

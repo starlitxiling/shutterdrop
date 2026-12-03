@@ -101,9 +101,18 @@ void main() {
 
     final openedPanel = await ShutterDropNative.instance.openWifiSettingsPanel();
     expect(openedPanel, isFalse);
+
+    await ShutterDropNative.instance.cancelWifiBind();
+
+    final blePerm = await ShutterDropNative.instance.requestBlePermissions();
+    expect(blePerm, isFalse);
+
+    final locationPerm =
+        await ShutterDropNative.instance.requestLocationPermission();
+    expect(locationPerm, isFalse);
   });
 
-  test('ShutterDropNative invokes exact MethodChannel contract for smart Wi-Fi APIs', () async {
+  test('ShutterDropNative invokes exact MethodChannel contract for smart Wi-Fi and permission APIs', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     const channel = MethodChannel('dev.shutterdrop.app/camera');
     final recordedCalls = <MethodCall>[];
@@ -127,6 +136,12 @@ void main() {
             'ssid': null,
           };
         case 'openWifiSettingsPanel':
+          return true;
+        case 'cancelWifiBind':
+          return null;
+        case 'requestBlePermissions':
+          return true;
+        case 'requestLocationPermission':
           return true;
         default:
           return null;
@@ -155,10 +170,22 @@ void main() {
     final panelOk = await ShutterDropNative.instance.openWifiSettingsPanel();
     expect(panelOk, isTrue);
 
+    await ShutterDropNative.instance.cancelWifiBind();
+
+    final bleGranted = await ShutterDropNative.instance.requestBlePermissions();
+    expect(bleGranted, isTrue);
+
+    final locGranted =
+        await ShutterDropNative.instance.requestLocationPermission();
+    expect(locGranted, isTrue);
+
     expect(recordedCalls.map((c) => c.method), [
       'bindToCameraWifiByPrefix',
       'bindToCurrentCameraWifi',
       'openWifiSettingsPanel',
+      'cancelWifiBind',
+      'requestBlePermissions',
+      'requestLocationPermission',
     ]);
     expect(recordedCalls[0].arguments, {
       'ssidPrefix': 'DIRECT-',
@@ -166,5 +193,8 @@ void main() {
     });
     expect(recordedCalls[1].arguments, isNull);
     expect(recordedCalls[2].arguments, isNull);
+    expect(recordedCalls[3].arguments, isNull);
+    expect(recordedCalls[4].arguments, isNull);
+    expect(recordedCalls[5].arguments, isNull);
   });
 }

@@ -41,13 +41,43 @@ for entry in "classes.dex" "lib/arm64-v8a/libapp.so" "lib/arm64-v8a/libflutter.s
   echo "  OK compressed: $LINE"
 done
 
-LIB_DIR="app/build/app/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib/arm64-v8a"
-if [[ -f "$LIB_DIR/libflutter.so" && -f "$LIB_DIR/libapp.so" ]]; then
-  echo "==> Auditing stripped ARM64 ELF sections & dynamic symbols..."
+TMP_DIR="$(mktemp -d "$ROOT_DIR/.audit_apk_tmp.XXXXXX")"
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+echo "==> Extracting ARM64 native libraries from $APK_PATH..."
+unzip -q -o "$APK_PATH" "lib/arm64-v8a/libflutter.so" "lib/arm64-v8a/libapp.so" -d "$TMP_DIR"
+
+FLUTTER_SO="$TMP_DIR/lib/arm64-v8a/libflutter.so"
+APP_SO="$TMP_DIR/lib/arm64-v8a/libapp.so"
+if [[ ! -f "$FLUTTER_SO" || ! -f "$APP_SO" ]]; then
+  echo "ERROR: Failed to extract libflutter.so / libapp.so from $APK_PATH" >&2
+  exit 1
+fi
+
+echo "==> Auditing stripped ARM64 ELF sections & dynamic symbols from extracted APK libs..."
+if command -v readelf >/dev/null 2>&1 && readelf -S "$FLUTTER_SO" >/dev/null 2>&1; then
+  if readelf -S "$FLUTTER_SO" | grep -q "\.debug_"; then
+    echo "ERROR: libflutter.so still contains .debug_* sections!" >&2
+    exit 1
+  fi
+  readelf --dyn-syms "$FLUTTER_SO" | grep -q "JNI_OnLoad" || {
+    echo "ERROR: libflutter.so missing JNI_OnLoad in .dynsym!" >&2
+    exit 1
+  }
+  readelf --dyn-syms "$APP_SO" | grep -q "_kDartVmSnapshotData" || {
+    echo "ERROR: libapp.so missing _kDartVmSnapshotData in .dynsym!" >&2
+    exit 1
+  }
+  echo "  OK ELF: zero .debug_* sections in libflutter.so; .dynsym intact (JNI_OnLoad, _kDartVmSnapshotData)"
+else
+  TMP_BASENAME="$(basename "$TMP_DIR")"
   ELF_CMD='
     set -e
-    FLUTTER_SO="/workspace/'"$LIB_DIR"'/libflutter.so"
-    APP_SO="/workspace/'"$LIB_DIR"'/libapp.so"
+    FLUTTER_SO="/workspace/'"$TMP_BASENAME"'/lib/arm64-v8a/libflutter.so"
+    APP_SO="/workspace/'"$TMP_BASENAME"'/lib/arm64-v8a/libapp.so"
     if readelf -S "$FLUTTER_SO" | grep -q "\.debug_"; then
       echo "ERROR: libflutter.so still contains .debug_* sections!" >&2
       exit 1
@@ -62,21 +92,7 @@ if [[ -f "$LIB_DIR/libflutter.so" && -f "$LIB_DIR/libapp.so" ]]; then
     }
     echo "  OK ELF: zero .debug_* sections in libflutter.so; .dynsym intact (JNI_OnLoad, _kDartVmSnapshotData)"
   '
-  if command -v readelf >/dev/null 2>&1 && readelf -S "$LIB_DIR/libflutter.so" >/dev/null 2>&1; then
-    FLUTTER_SO="$LIB_DIR/libflutter.so"
-    APP_SO="$LIB_DIR/libapp.so"
-    if readelf -S "$FLUTTER_SO" | grep -q "\.debug_"; then
-      echo "ERROR: libflutter.so still contains .debug_* sections!" >&2
-      exit 1
-    fi
-    readelf --dyn-syms "$FLUTTER_SO" | grep -q "JNI_OnLoad"
-    readelf --dyn-syms "$APP_SO" | grep -q "_kDartVmSnapshotData"
-    echo "  OK ELF: zero .debug_* sections in libflutter.so; .dynsym intact (JNI_OnLoad, _kDartVmSnapshotData)"
-  else
-    docker compose -f docker-compose.yml run --rm dev sh -lc "$ELF_CMD"
-  fi
-else
-  echo "  SKIP ELF check: $LIB_DIR intermediates not present."
+  docker compose -f docker-compose.yml run --rm dev sh -lc "$ELF_CMD"
 fi
 
 echo "==> APK audit PASSED (${APK_MIB} MiB)"

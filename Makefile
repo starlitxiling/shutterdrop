@@ -36,7 +36,7 @@ build-apk-release:
 	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build apk --release --target-platform android-arm64 --split-debug-info=build/app/outputs/symbols --obfuscate"
 
 build-apk-prod:
-	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build apk --release --target-platform android-arm64 --split-debug-info=build/app/outputs/symbols --obfuscate --dart-define=ENABLE_DEMO_SIM=false"
+	$(COMPOSE) run --rm dev bash -c 'set -euo pipefail; cd app; APK_DIR=build/app/outputs/flutter-apk; BACKUP=""; if [[ -f "$$APK_DIR/app-release.apk" ]]; then BACKUP="$$APK_DIR/.app-release.apk.bak"; cp -p "$$APK_DIR/app-release.apk" "$$BACKUP"; fi; restore() { if [[ -n "$$BACKUP" && -f "$$BACKUP" ]]; then mv "$$BACKUP" "$$APK_DIR/app-release.apk"; fi; }; trap restore EXIT; flutter pub get && flutter build apk --release --target-platform android-arm64 --split-debug-info=build/app/outputs/symbols-prod --obfuscate --dart-define=ENABLE_DEMO_SIM=false && mv "$$APK_DIR/app-release.apk" "$$APK_DIR/app-prod-release.apk"'
 
 build-web:
 	$(COMPOSE) run --rm dev bash -c "cd app && flutter pub get && flutter build web --release --no-web-resources-cdn"

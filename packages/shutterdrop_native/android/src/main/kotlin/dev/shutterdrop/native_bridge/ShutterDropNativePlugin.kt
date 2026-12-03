@@ -1,14 +1,19 @@
 package dev.shutterdrop.native_bridge
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import dev.shutterdrop.native_bridge.ble.BleGattManager
 import dev.shutterdrop.native_bridge.share.NativeShareHelper
 import dev.shutterdrop.native_bridge.storage.MediaStoreSaver
@@ -22,6 +27,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
+import org.json.JSONArray
 import java.io.File
 import java.io.FileOutputStream
 import java.net.Inet4Address
@@ -33,11 +39,41 @@ class ShutterDropNativePlugin :
     MethodChannel.MethodCallHandler,
     EventChannel.StreamHandler,
     ActivityAware,
-    PluginRegistry.ActivityResultListener {
+    PluginRegistry.ActivityResultListener,
+    PluginRegistry.RequestPermissionsResultListener {
 
     companion object {
         private const val FILE_PICK_REQ_CODE = 42091
+        private const val BLE_PERMISSION_REQ_CODE = 42092
+        private const val LOCATION_PERMISSION_REQ_CODE = 42093
         private const val MAX_TEXT_FILE_BYTES = 8 * 1024 * 1024
+        private const val PREFS_NAME = "shutterdrop_prefs"
+
+        internal fun rankInterfaceScore(interfaceName: String, isSiteLocal: Boolean): Int {
+            val lower = interfaceName.lowercase()
+            val base = when {
+                lower.startsWith("ap") ||
+                    lower.startsWith("softap") ||
+                    lower.startsWith("swlan") -> 110
+                lower.startsWith("wlan") -> 100
+                lower.startsWith("p2p") -> 90
+                lower.startsWith("dummy") -> 0
+                lower.startsWith("tun") ||
+                    lower.startsWith("tap") ||
+                    lower.startsWith("ppp") ||
+                    lower.startsWith("wg") ||
+                    lower.startsWith("ipsec") -> 10
+                lower.startsWith("rmnet") ||
+                    lower.startsWith("ccmni") ||
+                    lower.startsWith("wwan") ||
+                    lower.startsWith("pdp") ||
+                    lower.startsWith("seth_lte") ||
+                    lower.startsWith("clat") -> 20
+                else -> 50
+            }
+            if (base == 0) return 0
+            return base + if (isSiteLocal) 5 else 0
+        }
     }
 
     private lateinit var context: Context
@@ -51,6 +87,7 @@ class ShutterDropNativePlugin :
     private var activityBinding: ActivityPluginBinding? = null
     private var pendingFilePickResult: MethodChannel.Result? = null
     private var pendingFilePickBinary: Boolean = false
+    private val pendingPermissionResults = mutableMapOf<Int, MutableList<MethodChannel.Result>>()
 
     private var eventSink: EventChannel.EventSink? = null
     private var usbChannel: AndroidUsbBulkChannel? = null
@@ -77,6 +114,12 @@ class ShutterDropNativePlugin :
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
+        for (waiters in pendingPermissionResults.values) {
+            for (waiter in waiters) {
+                waiter.success(false)
+            }
+        }
+        pendingPermissionResults.clear()
         closeUsb()
         wifiBinder.unbind()
         bleManager.disconnect()
@@ -115,6 +158,36 @@ class ShutterDropNativePlugin :
                         "supportsNativeGallerySave" to true,
                         "supportsNativeShare" to true,
                     ),
+                )
+            }
+
+            "requestBlePermissions" -> {
+                val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    arrayOf(
+                        Manifest.permission.BLUETOOTH_SCAN,
+                        Manifest.permission.BLUETOOTH_CONNECT,
+                    )
+                } else {
+                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
+                requestRuntimePermissions(
+                    requestCode = BLE_PERMISSION_REQ_CODE,
+                    permissions = permissions,
+                    requireAll = true,
+                    result = result,
+                )
+            }
+
+            "requestLocationPermission" -> {
+                val permissions = arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                )
+                requestRuntimePermissions(
+                    requestCode = LOCATION_PERMISSION_REQ_CODE,
+                    permissions = permissions,
+                    requireAll = false,
+                    result = result,
                 )
             }
 
@@ -287,6 +360,11 @@ class ShutterDropNativePlugin :
                 result.success(wifiBinder.openWifiSettingsPanel(activity))
             }
 
+            "cancelWifiBind" -> {
+                wifiBinder.cancelPendingBind()
+                result.success(null)
+            }
+
             "unbindCameraWifi" -> {
                 wifiBinder.unbind()
                 result.success(null)
@@ -342,7 +420,9 @@ class ShutterDropNativePlugin :
             "bleWriteCharacteristic" -> {
                 val charUuid = call.argument<String>("characteristicUuid") ?: ""
                 val bytes = extractByteArray(call.argument<Any>("bytes"))
-                result.success(bleManager.writeCharacteristic(charUuid, bytes))
+                bleManager.writeCharacteristic(charUuid, bytes) { ok ->
+                    replyMain(result, ok)
+                }
             }
 
             "bleReadCharacteristic" -> {
@@ -360,7 +440,11 @@ class ShutterDropNativePlugin :
 
             "bleTriggerWifiWakeup" -> {
                 val charUuid = call.argument<String>("characteristicUuid")
-                result.success(bleManager.triggerWifiWakeup(charUuid))
+                val rawBytes = call.argument<Any>("bytes")
+                val bytes = if (rawBytes != null) extractByteArray(rawBytes) else null
+                bleManager.triggerWifiWakeup(charUuid, bytes) { ok ->
+                    replyMain(result, ok)
+                }
             }
 
             "pickTextFile", "pickBinaryFile" -> {
@@ -384,16 +468,13 @@ class ShutterDropNativePlugin :
 
             "getStringList" -> {
                 val key = call.argument<String>("key") ?: ""
-                val prefs = context.getSharedPreferences("shutterdrop_prefs", Context.MODE_PRIVATE)
-                val set = prefs.getStringSet(key, emptySet()) ?: emptySet()
-                result.success(set.toList())
+                result.success(loadStringList(key))
             }
 
             "setStringList" -> {
                 val key = call.argument<String>("key") ?: ""
                 val values = call.argument<List<String>>("values") ?: emptyList()
-                val prefs = context.getSharedPreferences("shutterdrop_prefs", Context.MODE_PRIVATE)
-                prefs.edit().putStringSet(key, values.toSet()).apply()
+                saveStringList(key, values)
                 result.success(null)
             }
 
@@ -405,10 +486,12 @@ class ShutterDropNativePlugin :
         activity = binding.activity
         activityBinding = binding
         binding.addActivityResultListener(this)
+        binding.addRequestPermissionsResultListener(this)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
         activityBinding?.removeActivityResultListener(this)
+        activityBinding?.removeRequestPermissionsResultListener(this)
         activityBinding = null
         activity = null
     }
@@ -419,8 +502,31 @@ class ShutterDropNativePlugin :
 
     override fun onDetachedFromActivity() {
         activityBinding?.removeActivityResultListener(this)
+        activityBinding?.removeRequestPermissionsResultListener(this)
         activityBinding = null
         activity = null
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ): Boolean {
+        if (requestCode != BLE_PERMISSION_REQ_CODE && requestCode != LOCATION_PERMISSION_REQ_CODE) {
+            return false
+        }
+        val waiters = pendingPermissionResults.remove(requestCode) ?: return true
+        val granted = when (requestCode) {
+            BLE_PERMISSION_REQ_CODE ->
+                grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            LOCATION_PERMISSION_REQ_CODE ->
+                grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+            else -> false
+        }
+        for (waiter in waiters) {
+            waiter.success(granted)
+        }
+        return true
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -461,6 +567,79 @@ class ShutterDropNativePlugin :
         return true
     }
 
+    private fun requestRuntimePermissions(
+        requestCode: Int,
+        permissions: Array<String>,
+        requireAll: Boolean,
+        result: MethodChannel.Result,
+    ) {
+        val alreadyGranted = if (requireAll) {
+            permissions.all {
+                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+            }
+        } else {
+            permissions.any {
+                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        if (alreadyGranted) {
+            result.success(true)
+            return
+        }
+        val currentActivity = activity
+        if (currentActivity == null) {
+            result.success(false)
+            return
+        }
+        val waiters = pendingPermissionResults.getOrPut(requestCode) { mutableListOf() }
+        val shouldDispatch = waiters.isEmpty()
+        waiters.add(result)
+        if (shouldDispatch) {
+            try {
+                ActivityCompat.requestPermissions(currentActivity, permissions, requestCode)
+            } catch (_: Exception) {
+                val failedWaiters = pendingPermissionResults.remove(requestCode) ?: emptyList()
+                for (waiter in failedWaiters) {
+                    waiter.success(false)
+                }
+            }
+        }
+    }
+
+    private fun loadStringList(key: String): List<String> {
+        if (key.isEmpty()) return emptyList()
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawJson = try {
+            prefs.getString(key, null)
+        } catch (_: ClassCastException) {
+            null
+        }
+        if (rawJson != null) {
+            return try {
+                val array = JSONArray(rawJson)
+                List(array.length()) { index -> array.optString(index, "") }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        val legacySet = try {
+            prefs.getStringSet(key, null)
+        } catch (_: ClassCastException) {
+            null
+        }
+        return legacySet?.toList() ?: emptyList()
+    }
+
+    private fun saveStringList(key: String, values: List<String>) {
+        if (key.isEmpty()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val array = JSONArray()
+        for (value in values) {
+            array.put(value)
+        }
+        prefs.edit().putString(key, array.toString()).apply()
+    }
+
     private fun resolveDisplayName(uri: Uri): String? {
         return try {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
@@ -492,15 +671,24 @@ class ShutterDropNativePlugin :
     private fun findLocalIpv4Address(): String? {
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            var bestIp: String? = null
+            var bestScore = 0
             for (intf in interfaces) {
                 if (!intf.isUp || intf.isLoopback) continue
+                val intfName = intf.name ?: continue
                 for (addr in intf.inetAddresses) {
-                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        return addr.hostAddress
+                    if (addr !is Inet4Address) continue
+                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress) continue
+                    val host = addr.hostAddress ?: continue
+                    if (host.startsWith("127.") || host.startsWith("169.254.")) continue
+                    val score = rankInterfaceScore(intfName, addr.isSiteLocalAddress)
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestIp = host
                     }
                 }
             }
-            null
+            bestIp
         } catch (_: Exception) {
             null
         }

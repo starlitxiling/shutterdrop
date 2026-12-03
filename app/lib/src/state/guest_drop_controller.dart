@@ -252,9 +252,10 @@ class GuestDropController extends ChangeNotifier {
         throw StateError('无法提取所选照片的预览或成片数据');
       }
 
+      final freshIp = await cam.refreshLocalIpAddress();
       return await startDropFromPhotos(
         prepared,
-        advertisedIp: cam.localIpAddress,
+        advertisedIp: freshIp,
       );
     } catch (e) {
       _lastError = '生成现场送图码失败: $e';
@@ -278,7 +279,12 @@ class GuestDropController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final ip = advertisedIp ?? await _native.getLocalIpAddress();
+      final freshNativeIp = await _native.getLocalIpAddress();
+      final ip = (freshNativeIp != null && freshNativeIp.trim().isNotEmpty)
+          ? freshNativeIp.trim()
+          : (advertisedIp != null && advertisedIp.trim().isNotEmpty
+              ? advertisedIp.trim()
+              : null);
       _activePhotos = List<GuestDropPhoto>.from(photos);
       _visitorCount = 0;
       _showWifiQr = false;
@@ -412,7 +418,9 @@ class GuestDropController extends ChangeNotifier {
         'photographerCard': _photographerCard.toJson(),
       });
       await _native.setStringList(_settingsKey, <String>[jsonText]);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('ShutterDrop persist guest drop settings failed: $e');
+    }
   }
 
   @override

@@ -173,6 +173,10 @@ class ShutterDropNative {
     return ok == true;
   }
 
+  Future<void> cancelWifiBind() async {
+    await _invokeSafe<void>('cancelWifiBind');
+  }
+
   Future<void> unbindCameraWifi() async {
     await _invokeSafe<void>('unbindCameraWifi');
   }
@@ -210,6 +214,16 @@ class ShutterDropNative {
   }
 
   // --- Generic BLE Companion & GPS ---
+
+  Future<bool> requestBlePermissions() async {
+    final ok = await _invokeSafe<bool>('requestBlePermissions');
+    return ok == true;
+  }
+
+  Future<bool> requestLocationPermission() async {
+    final ok = await _invokeSafe<bool>('requestLocationPermission');
+    return ok == true;
+  }
 
   Future<void> bleStartScan({String? serviceUuid}) async {
     await _invokeSafe<void>('bleStartScan', {
@@ -260,9 +274,13 @@ class ShutterDropNative {
     await _invokeSafe<void>('bleSetGpsSyncEnabled', {'enabled': enabled});
   }
 
-  Future<bool> bleTriggerWifiWakeup({String? characteristicUuid}) async {
+  Future<bool> bleTriggerWifiWakeup({
+    String? characteristicUuid,
+    Uint8List? bytes,
+  }) async {
     final ok = await _invokeSafe<bool>('bleTriggerWifiWakeup', {
       if (characteristicUuid != null) 'characteristicUuid': characteristicUuid,
+      if (bytes != null) 'bytes': bytes,
     });
     return ok == true;
   }

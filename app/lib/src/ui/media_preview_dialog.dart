@@ -66,81 +66,99 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
         return Dialog(
           backgroundColor: ShutterDropColors.surface,
           surfaceTintColor: Colors.transparent,
+          clipBehavior: Clip.antiAlias,
           insetPadding: const EdgeInsets.symmetric(
             horizontal: 14,
-            vertical: 20,
+            vertical: 16,
           ),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(20),
             side: const BorderSide(color: ShutterDropColors.border),
           ),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.9,
+            ),
             child: Column(
-              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Header
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            widget.item.filename,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                              fontSize: 16,
-                              color: ShutterDropColors.textPrimary,
-                              letterSpacing: -0.2,
+                // (a) Compact Header
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 12, 10, 10),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              widget.item.filename,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 15.5,
+                                color: ShutterDropColors.textPrimary,
+                                letterSpacing: -0.2,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '${widget.item.storageLabel} · $sizeLabel',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: ShutterDropColors.textSecondary,
-                              fontFeatures: [FontFeature.tabularFigures()],
+                            const SizedBox(height: 2),
+                            Text(
+                              '${widget.item.storageLabel} · $sizeLabel',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: ShutterDropColors.textSecondary,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: picked ? '取消精选' : '标记精选',
-                      onPressed: () async {
-                        await cam.togglePick(widget.item);
-                        if (mounted) setState(() {});
-                      },
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        picked
-                            ? Icons.star_rounded
-                            : Icons.star_border_rounded,
-                        size: 21,
-                        color: picked
-                            ? ShutterDropColors.gold
-                            : ShutterDropColors.textMuted,
+                      IconButton(
+                        tooltip: picked ? '取消精选' : '标记精选',
+                        onPressed: () async {
+                          await cam.togglePick(widget.item);
+                          if (mounted) setState(() {});
+                        },
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          picked
+                              ? Icons.star_rounded
+                              : Icons.star_border_rounded,
+                          size: 21,
+                          color: picked
+                              ? ShutterDropColors.gold
+                              : ShutterDropColors.textMuted,
+                        ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: '关闭预览',
-                      onPressed: () => Navigator.of(context).pop(),
-                      visualDensity: VisualDensity.compact,
-                      icon: const Icon(
-                        Icons.close_rounded,
-                        size: 20,
-                        color: ShutterDropColors.textSecondary,
+                      IconButton(
+                        tooltip: '关闭预览',
+                        onPressed: () => Navigator.of(context).pop(),
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(
+                          Icons.close_rounded,
+                          size: 20,
+                          color: ShutterDropColors.textSecondary,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 14),
+                const Divider(
+                  height: 1,
+                  thickness: 1,
+                  color: ShutterDropColors.border,
+                ),
+
+                // (b) Scrollable Preview, EXIF, Filter Studio & Watermark Selector
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
 
                 // Photo preview card + EXIF strip
                 FutureBuilder<InstantPreviewData?>(
@@ -538,7 +556,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                         Switch(
                           key: const Key('switch_cross_brand_match'),
                           value: flt.crossBrandMatch,
-                          activeTrackColor: ShutterDropColors.accent,
+                          activeTrackColor: ShutterDropColors.ink,
                           onChanged: flt.setCrossBrandMatch,
                         ),
                       ],
@@ -575,184 +593,227 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                     }).toList(growable: false),
                   ),
                 ),
-
-                if (_shareFeedback != null) ...[
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 9,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _shareFeedbackIsError
-                          ? ShutterDropColors.dangerSoft
-                          : ShutterDropColors.successSoft,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: (_shareFeedbackIsError
-                                ? ShutterDropColors.danger
-                                : ShutterDropColors.success)
-                            .withValues(alpha: 0.25),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          _shareFeedbackIsError
-                              ? Icons.error_outline_rounded
-                              : Icons.check_circle_outline_rounded,
-                          size: 16,
-                          color: _shareFeedbackIsError
-                              ? ShutterDropColors.danger
-                              : ShutterDropColors.success,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _shareFeedback!,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: _shareFeedbackIsError
-                                  ? ShutterDropColors.danger
-                                  : ShutterDropColors.success,
-                            ),
-                          ),
-                        ),
                       ],
                     ),
                   ),
-                ],
-
-                const SizedBox(height: 18),
-
-                // Strict bottom button hierarchy:
-                // 1) Secondary outlined '扫码送路人' + ONE solid charcoal primary '导出成片'
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        key: const Key('btn_preview_guest_drop'),
-                        onPressed: gd.isBusy
-                            ? null
-                            : () async {
-                                final nav = Navigator.of(context);
-                                final ok = await gd.startDropFromMedia(
-                                  items: [widget.item],
-                                  cam: cam,
-                                  filters: flt,
-                                  watermarkStyleOverride: _watermarkStyle,
-                                );
-                                if (!mounted) return;
-                                if (ok) {
-                                  nav.pop();
-                                  widget.onLaunchGuestDrop();
-                                } else {
-                                  setState(() {
-                                    _shareFeedbackIsError = true;
-                                    _shareFeedback =
-                                        gd.lastError ?? '生成扫码取图失败';
-                                  });
-                                }
-                              },
-                        icon: const Icon(Icons.qr_code_2_rounded, size: 17),
-                        label: Text(gd.isBusy ? '生成中…' : '扫码送路人'),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: FilledButton.icon(
-                        key: const Key('btn_export_graded'),
-                        onPressed: cam.isSharing
-                            ? null
-                            : () async {
-                                try {
-                                  final msg =
-                                      await cam.saveFilteredExportToGallery(
-                                    item: widget.item,
-                                    style: _watermarkStyle,
-                                    filterPreset: flt.exportPreset,
-                                    filterIntensity: flt.intensity,
-                                    crossBrandMatch: flt.crossBrandMatch,
-                                  );
-                                  if (mounted) {
-                                    setState(() {
-                                      _shareFeedbackIsError = false;
-                                      _shareFeedback = msg;
-                                    });
-                                  }
-                                } catch (e) {
-                                  if (mounted) {
-                                    setState(() {
-                                      _shareFeedbackIsError = true;
-                                      _shareFeedback = '导出成片失败: $e';
-                                    });
-                                  }
-                                }
-                              },
-                        icon: const Icon(Icons.auto_awesome_rounded, size: 17),
-                        label: Text(cam.isSharing ? '导出中…' : '导出成片'),
-                      ),
-                    ),
-                  ],
                 ),
 
-                const SizedBox(height: 8),
+                // (c) Pinned bottom action bar — always visible without scrolling
+                Container(
+                  key: const Key('preview_pinned_action_bar'),
+                  decoration: const BoxDecoration(
+                    color: ShutterDropColors.surface,
+                    border: Border(
+                      top: BorderSide(
+                        color: ShutterDropColors.border,
+                        width: 1,
+                      ),
+                    ),
+                  ),
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (_shareFeedback != null) ...[
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _shareFeedbackIsError
+                                ? ShutterDropColors.dangerSoft
+                                : ShutterDropColors.successSoft,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: (_shareFeedbackIsError
+                                      ? ShutterDropColors.danger
+                                      : ShutterDropColors.success)
+                                  .withValues(alpha: 0.25),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                _shareFeedbackIsError
+                                    ? Icons.error_outline_rounded
+                                    : Icons.check_circle_outline_rounded,
+                                size: 15,
+                                color: _shareFeedbackIsError
+                                    ? ShutterDropColors.danger
+                                    : ShutterDropColors.success,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  _shareFeedback!,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: _shareFeedbackIsError
+                                        ? ShutterDropColors.danger
+                                        : ShutterDropColors.success,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
 
-                // 2) Subtle ghost utility buttons for '分享' and '存原图'
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextButton.icon(
-                        key: const Key('btn_share_watermark'),
-                        onPressed: cam.isSharing
-                            ? null
-                            : () async {
-                                try {
-                                  final msg =
-                                      await cam.sharePreviewWithWatermark(
-                                    item: widget.item,
-                                    style: _watermarkStyle,
-                                    filterPreset: flt.exportPreset,
-                                    filterIntensity: flt.intensity,
-                                    crossBrandMatch: flt.crossBrandMatch,
-                                  );
-                                  if (mounted) {
-                                    setState(() {
-                                      _shareFeedbackIsError = false;
-                                      _shareFeedback = msg;
-                                    });
-                                  }
-                                } catch (e) {
-                                  if (mounted) {
-                                    setState(() {
-                                      _shareFeedbackIsError = true;
-                                      _shareFeedback = '生成分享图失败: $e';
-                                    });
-                                  }
-                                }
+                      // Strict bottom button hierarchy:
+                      // 1) Secondary outlined '扫码送路人' + ONE solid charcoal primary '导出成片'
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              key: const Key('btn_preview_guest_drop'),
+                              onPressed: gd.isBusy
+                                  ? null
+                                  : () async {
+                                      final nav = Navigator.of(context);
+                                      final ok = await gd.startDropFromMedia(
+                                        items: [widget.item],
+                                        cam: cam,
+                                        filters: flt,
+                                        watermarkStyleOverride: _watermarkStyle,
+                                      );
+                                      if (!mounted) return;
+                                      if (ok) {
+                                        nav.pop();
+                                        widget.onLaunchGuestDrop();
+                                      } else {
+                                        setState(() {
+                                          _shareFeedbackIsError = true;
+                                          _shareFeedback =
+                                              gd.lastError ?? '生成扫码取图失败';
+                                        });
+                                      }
+                                    },
+                              icon: const Icon(Icons.qr_code_2_rounded, size: 17),
+                              label: Text(gd.isBusy ? '生成中…' : '扫码送路人'),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: FilledButton.icon(
+                              key: const Key('btn_export_graded'),
+                              onPressed: cam.isSharing
+                                  ? null
+                                  : () async {
+                                      try {
+                                        final msg = await cam
+                                            .saveFilteredExportToGallery(
+                                          item: widget.item,
+                                          style: _watermarkStyle,
+                                          filterPreset: flt.exportPreset,
+                                          filterIntensity: flt.intensity,
+                                          crossBrandMatch: flt.crossBrandMatch,
+                                        );
+                                        if (mounted) {
+                                          setState(() {
+                                            _shareFeedbackIsError = false;
+                                            _shareFeedback = msg;
+                                          });
+                                        }
+                                      } catch (e) {
+                                        if (mounted) {
+                                          setState(() {
+                                            _shareFeedbackIsError = true;
+                                            _shareFeedback = '导出成片失败: $e';
+                                          });
+                                        }
+                                      }
+                                    },
+                              icon: const Icon(
+                                Icons.auto_awesome_rounded,
+                                size: 17,
+                              ),
+                              label: Text(cam.isSharing ? '导出中…' : '导出成片'),
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      const SizedBox(height: 4),
+
+                      // 2) Subtle ghost utility buttons for '分享' and '存原图'
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextButton.icon(
+                              key: const Key('btn_share_watermark'),
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                                minimumSize: const Size(0, 36),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: cam.isSharing
+                                  ? null
+                                  : () async {
+                                      try {
+                                        final msg = await cam
+                                            .sharePreviewWithWatermark(
+                                          item: widget.item,
+                                          style: _watermarkStyle,
+                                          filterPreset: flt.exportPreset,
+                                          filterIntensity: flt.intensity,
+                                          crossBrandMatch: flt.crossBrandMatch,
+                                        );
+                                        if (mounted) {
+                                          setState(() {
+                                            _shareFeedbackIsError = false;
+                                            _shareFeedback = msg;
+                                          });
+                                        }
+                                      } catch (e) {
+                                        if (mounted) {
+                                          setState(() {
+                                            _shareFeedbackIsError = true;
+                                            _shareFeedback = '生成分享图失败: $e';
+                                          });
+                                        }
+                                      }
+                                    },
+                              icon: const Icon(Icons.ios_share_rounded, size: 16),
+                              label: Text(cam.isSharing ? '合成中…' : '分享'),
+                            ),
+                          ),
+                          Container(
+                            width: 1,
+                            height: 16,
+                            color: ShutterDropColors.border,
+                          ),
+                          Expanded(
+                            child: TextButton.icon(
+                              key: const Key('btn_download_original'),
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                                minimumSize: const Size(0, 36),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: () {
+                                cam.enqueueItems([widget.item]);
+                                Navigator.of(context).pop();
+                                widget.onQueuedDownload();
                               },
-                        icon: const Icon(Icons.ios_share_rounded, size: 16),
-                        label: Text(cam.isSharing ? '合成中…' : '分享'),
+                              icon: const Icon(Icons.download_rounded, size: 16),
+                              label: const Text('存原图'),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                    Container(
-                      width: 1,
-                      height: 16,
-                      color: ShutterDropColors.border,
-                    ),
-                    Expanded(
-                      child: TextButton.icon(
-                        key: const Key('btn_download_original'),
-                        onPressed: () {
-                          cam.enqueueItems([widget.item]);
-                          Navigator.of(context).pop();
-                          widget.onQueuedDownload();
-                        },
-                        icon: const Icon(Icons.download_rounded, size: 16),
-                        label: const Text('存原图'),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ],
             ),

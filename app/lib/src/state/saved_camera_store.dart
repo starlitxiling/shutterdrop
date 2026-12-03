@@ -153,7 +153,14 @@ class SavedCameraStore extends ChangeNotifier {
 
   /// Remembers or merges a camera profile for its brand. Preserves previously
   /// saved Wi-Fi or BLE fields when the new connection only updated one side.
-  Future<void> rememberCamera(SavedCameraProfile profile) async {
+  ///
+  /// When [overwriteEmptyPassphrase] is `true` (e.g., from an explicit user
+  /// Wi-Fi form or QR payload), an empty [profile.wifiPassphrase] explicitly
+  /// clears any previously saved passphrase.
+  Future<void> rememberCamera(
+    SavedCameraProfile profile, {
+    bool overwriteEmptyPassphrase = false,
+  }) async {
     final existing = _byBrand[profile.brand];
     final merged = existing == null
         ? profile
@@ -165,9 +172,10 @@ class SavedCameraStore extends ChangeNotifier {
             wifiSsid: profile.wifiSsid.trim().isNotEmpty
                 ? profile.wifiSsid.trim()
                 : existing.wifiSsid,
-            wifiPassphrase: profile.wifiPassphrase.isNotEmpty
-                ? profile.wifiPassphrase
-                : existing.wifiPassphrase,
+            wifiPassphrase:
+                (overwriteEmptyPassphrase || profile.wifiPassphrase.isNotEmpty)
+                    ? profile.wifiPassphrase
+                    : existing.wifiPassphrase,
             lastGatewayHost: profile.lastGatewayHost.trim().isNotEmpty
                 ? profile.lastGatewayHost.trim()
                 : existing.lastGatewayHost,

@@ -58,7 +58,13 @@ abstract final class CameraWifiQrParser {
 
     final upper = trimmed.toUpperCase();
     if (upper.startsWith('WIFI:')) {
-      return _parseStandardWifiQr(trimmed, raw);
+      final standard = _parseStandardWifiQr(trimmed, raw);
+      if (standard != null) {
+        return standard;
+      }
+      if (_looksLikeStandardWifiQr(trimmed)) {
+        return null;
+      }
     }
     if (upper.startsWith('W01:')) {
       return _parseSonyW01Qr(trimmed, raw);
@@ -70,6 +76,11 @@ abstract final class CameraWifiQrParser {
     }
 
     return _parseTwoLineFallback(trimmed, raw);
+  }
+
+  static bool _looksLikeStandardWifiQr(String trimmed) {
+    final body = trimmed.substring(5);
+    return RegExp(r'^[STPHstph]:').hasMatch(body);
   }
 
   /// Infers a [CameraBrand] by case-insensitively matching [ssid] against
@@ -229,15 +240,37 @@ abstract final class CameraWifiQrParser {
     return out.toString();
   }
 
+  static final RegExp _kvSemicolonSplit = RegExp(
+    r';(?=\s*(?:SSID|NETWORK|WI-FI|WIFI|PASS|PASSWORD|PWD|PSK|PASSPHRASE|KEY|密码|HOST|IP|GATEWAY)\s*[=:：])',
+    caseSensitive: false,
+  );
+
+  static int _findFirstKeyValueSeparator(String segment) {
+    var best = -1;
+    for (final sep in const ['=', ':', '：']) {
+      final idx = segment.indexOf(sep);
+      if (idx > 0 && (best < 0 || idx < best)) {
+        best = idx;
+      }
+    }
+    return best;
+  }
+
   static CameraWifiCredentials? _parseKeyValueFallback(
     String trimmed,
     String rawPayload,
   ) {
-    final segments = trimmed
-        .split(RegExp(r'[;\r\n]+'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
+    final lines = trimmed
+        .split(RegExp(r'\r?\n'))
+        .where((line) => line.trim().isNotEmpty);
+    final segments = <String>[];
+    for (final line in lines) {
+      for (final part in line.split(_kvSemicolonSplit)) {
+        if (part.trim().isNotEmpty) {
+          segments.add(part);
+        }
+      }
+    }
     if (segments.isEmpty) {
       return null;
     }
@@ -248,27 +281,31 @@ abstract final class CameraWifiQrParser {
     var matchedKeyCount = 0;
 
     for (final seg in segments) {
-      final eqIdx = seg.indexOf('=');
-      final colonIdx = seg.indexOf(':');
-      final sepIdx = (eqIdx > 0 && (colonIdx < 0 || eqIdx < colonIdx))
-          ? eqIdx
-          : colonIdx;
+      final sepIdx = _findFirstKeyValueSeparator(seg);
       if (sepIdx <= 0) {
         continue;
       }
       final key = seg.substring(0, sepIdx).trim().toUpperCase();
-      final value = seg.substring(sepIdx + 1).trim();
+      final rawValue = seg.substring(sepIdx + 1);
 
       switch (key) {
         case 'SSID' || 'NETWORK' || 'WI-FI' || 'WIFI':
+          final value = rawValue.trim();
           if (value.isNotEmpty) {
             ssid = value;
             matchedKeyCount++;
           }
         case 'PASS' || 'PASSWORD' || 'PWD' || 'PSK' || 'PASSPHRASE' || 'KEY' || '密码':
-          passphrase = value;
+          if (rawValue.trim().isEmpty) {
+            passphrase = '';
+          } else {
+            passphrase = rawValue.startsWith(' ')
+                ? rawValue.substring(1)
+                : rawValue;
+          }
           matchedKeyCount++;
         case 'HOST' || 'IP' || 'GATEWAY':
+          final value = rawValue.trim();
           if (value.isNotEmpty) {
             explicitHost = value;
           }

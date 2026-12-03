@@ -16,12 +16,14 @@ class BleGpsController extends ChangeNotifier {
   bool _connected = false;
   bool _simulatedBle = false;
   bool _gpsSyncEnabled = false;
+  bool _hasRealLocationFix = false;
   String? _connectedDeviceId;
   String? _connectedDeviceName;
+  String? _lastError;
 
-  double _latitude = 35.6895;
-  double _longitude = 139.6917;
-  double _altitudeMeters = 42.3;
+  double? _latitude;
+  double? _longitude;
+  double? _altitudeMeters;
   DateTime? _lastPushTime;
 
   final List<NativeBleDevice> _discovered = [];
@@ -30,28 +32,45 @@ class BleGpsController extends ChangeNotifier {
   bool get isScanning => _scanning;
   bool get isConnected => _connected;
   bool get isSimulatedBle => _simulatedBle;
+  bool get isSimulated => _simulatedBle;
   bool get isGpsSyncEnabled => _gpsSyncEnabled;
+  bool get hasRealLocationFix => _hasRealLocationFix;
   String? get connectedDeviceId => _connectedDeviceId;
   String? get connectedDeviceName => _connectedDeviceName;
-  double get latitude => _latitude;
-  double get longitude => _longitude;
-  double get altitudeMeters => _altitudeMeters;
+  String? get lastError => _lastError;
+  double get latitude => _latitude ?? 0.0;
+  double get longitude => _longitude ?? 0.0;
+  double get altitudeMeters => _altitudeMeters ?? 0.0;
   DateTime? get lastPushTime => _lastPushTime;
   List<NativeBleDevice> get discovered => List.unmodifiable(_discovered);
   List<GattLogEntry> get logs => List.unmodifiable(_logs);
 
-  String get formattedDms =>
-      NikonBleCodec.formatDmsPair(_latitude, _longitude);
+  bool get _hasUsableCoordinates =>
+      (_hasRealLocationFix || _simulatedBle) &&
+      _latitude != null &&
+      _longitude != null;
+
+  String get formattedDms => _hasUsableCoordinates
+      ? NikonBleCodec.formatDmsPair(_latitude!, _longitude!)
+      : '等待获取真实 GPS 定位';
 
   Uint8List get latestTimePayload =>
       NikonBleCodec.encodeTimePayload(DateTime.now());
 
-  Uint8List get latestGeoPayload => NikonBleCodec.encodeGeoPayload(
-        latitude: _latitude,
-        longitude: _longitude,
-        altitudeMeters: _altitudeMeters,
-        utcTime: DateTime.now().toUtc(),
-      );
+  Uint8List get latestGeoPayload => _hasUsableCoordinates
+      ? NikonBleCodec.encodeGeoPayload(
+          latitude: _latitude!,
+          longitude: _longitude!,
+          altitudeMeters: _altitudeMeters ?? 0.0,
+          utcTime: DateTime.now().toUtc(),
+        )
+      : Uint8List(0);
+
+  void clearError() {
+    if (_lastError == null) return;
+    _lastError = null;
+    notifyListeners();
+  }
 
   void init() {
     _sub ??= _native.nativeEvents.listen(_onNativeEvent);
@@ -76,16 +95,20 @@ class BleGpsController extends ChangeNotifier {
         note: (event.payload['note'] ?? '').toString(),
       );
     } else if (event.type == 'location_update') {
-      _latitude = (event.payload['latitude'] as num?)?.toDouble() ?? _latitude;
-      _longitude =
-          (event.payload['longitude'] as num?)?.toDouble() ?? _longitude;
-      _altitudeMeters =
-          (event.payload['altitudeMeters'] as num?)?.toDouble() ??
-              _altitudeMeters;
-      if (_gpsSyncEnabled && _connected) {
-        unawaited(pushGeoOnce());
-      } else {
-        notifyListeners();
+      final lat = (event.payload['latitude'] as num?)?.toDouble();
+      final lon = (event.payload['longitude'] as num?)?.toDouble();
+      final alt = (event.payload['altitudeMeters'] as num?)?.toDouble();
+      if (lat != null && lon != null && lat.isFinite && lon.isFinite) {
+        _latitude = lat;
+        _longitude = lon;
+        _altitudeMeters = (alt != null && alt.isFinite) ? alt : (_altitudeMeters ?? 0.0);
+        _hasRealLocationFix = true;
+        _lastError = null;
+        if (_gpsSyncEnabled && _connected) {
+          unawaited(pushGeoOnce());
+        } else {
+          notifyListeners();
+        }
       }
     } else if (event.type == 'ble_state' &&
         event.payload['state'] == 'disconnected') {
@@ -97,6 +120,16 @@ class BleGpsController extends ChangeNotifier {
   }
 
   Future<void> startScan({String? serviceUuid}) async {
+    _lastError = null;
+    if (!kIsWeb && !_simulatedBle) {
+      final granted = await _native.requestBlePermissions();
+      if (!granted) {
+        _scanning = false;
+        _lastError = '需要开启蓝牙 / 附近设备权限才能扫描相机';
+        notifyListeners();
+        return;
+      }
+    }
     _discovered.clear();
     _scanning = true;
     _appendLog(
@@ -116,8 +149,13 @@ class BleGpsController extends ChangeNotifier {
   }
 
   Future<void> connectSimulatedBle() async {
+    _lastError = null;
     _scanning = false;
     _simulatedBle = true;
+    _hasRealLocationFix = true;
+    _latitude = 35.6895;
+    _longitude = 139.6917;
+    _altitudeMeters = 42.3;
     _connected = true;
     _connectedDeviceId = 'sim-ble-nikon-z5';
     _connectedDeviceName = 'Nikon Z 5 (BLE 模拟配对)';
@@ -132,9 +170,16 @@ class BleGpsController extends ChangeNotifier {
   }
 
   Future<bool> connectDevice(NativeBleDevice device) async {
+    _lastError = null;
     await stopScan();
     final ok = await _native.bleConnect(device.deviceId);
     if (ok) {
+      if (_simulatedBle) {
+        _hasRealLocationFix = false;
+        _latitude = null;
+        _longitude = null;
+        _altitudeMeters = null;
+      }
       _simulatedBle = false;
       _connected = true;
       _connectedDeviceId = device.deviceId;
@@ -161,8 +206,15 @@ class BleGpsController extends ChangeNotifier {
     if (_connected && _connectedDeviceId == trimmed) {
       return true;
     }
+    _lastError = null;
     final ok = await _native.bleConnect(trimmed, serviceUuid: serviceUuid);
     if (ok) {
+      if (_simulatedBle) {
+        _hasRealLocationFix = false;
+        _latitude = null;
+        _longitude = null;
+        _altitudeMeters = null;
+      }
       _simulatedBle = false;
       _connected = true;
       _connectedDeviceId = trimmed;
@@ -177,9 +229,15 @@ class BleGpsController extends ChangeNotifier {
 
   Future<void> disconnect() async {
     _gpsSyncEnabled = false;
+    _lastError = null;
     if (!_simulatedBle) {
       await _native.bleSetGpsSyncEnabled(false);
       await _native.bleDisconnect();
+    } else {
+      _hasRealLocationFix = false;
+      _latitude = null;
+      _longitude = null;
+      _altitudeMeters = null;
     }
     _connected = false;
     _simulatedBle = false;
@@ -209,18 +267,66 @@ class BleGpsController extends ChangeNotifier {
   }
 
   Future<void> setGpsSyncEnabled(bool enabled) async {
-    _gpsSyncEnabled = enabled;
-    if (!_simulatedBle) {
-      await _native.bleSetGpsSyncEnabled(enabled);
+    _lastError = null;
+    if (!enabled) {
+      _gpsSyncEnabled = false;
+      if (!_simulatedBle) {
+        await _native.bleSetGpsSyncEnabled(false);
+      }
+      notifyListeners();
+      return;
     }
-    if (enabled && _connected) {
+
+    if (!_hasRealLocationFix && !_simulatedBle) {
+      final granted = await _native.requestLocationPermission();
+      if (!granted) {
+        _gpsSyncEnabled = false;
+        _lastError = '需要定位权限并等待手机获取真实 GPS 坐标';
+        notifyListeners();
+        return;
+      }
+      await _native.bleSetGpsSyncEnabled(true);
+      _gpsSyncEnabled = true;
+      if (!_hasRealLocationFix) {
+        _lastError = '需要定位权限并等待手机获取真实 GPS 坐标';
+        notifyListeners();
+        return;
+      }
+    } else {
+      _gpsSyncEnabled = true;
+      if (!_simulatedBle) {
+        await _native.bleSetGpsSyncEnabled(true);
+      }
+    }
+
+    if (_connected) {
       await pushGeoOnce();
     }
     notifyListeners();
   }
 
   Future<void> pushGeoOnce() async {
+    _lastError = null;
+    if (!_hasRealLocationFix && !_simulatedBle) {
+      final granted = await _native.requestLocationPermission();
+      if (granted && _connected) {
+        // Trigger native location provider so a real fix can arrive shortly.
+        await _native.bleSetGpsSyncEnabled(true);
+      }
+      if (!_hasRealLocationFix) {
+        _lastError = '需要定位权限并等待手机获取真实 GPS 坐标';
+        notifyListeners();
+        return;
+      }
+    }
+
     final payload = latestGeoPayload;
+    if (payload.isEmpty) {
+      _lastError = '需要定位权限并等待手机获取真实 GPS 坐标';
+      notifyListeners();
+      return;
+    }
+
     if (_simulatedBle) {
       _appendLog(
         direction: 'TX',

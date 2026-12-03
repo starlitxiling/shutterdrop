@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 import 'package:shutterdrop_native/shutterdrop_native.dart';
@@ -58,16 +60,37 @@ class _ConnectScreenState extends State<ConnectScreen> {
       text: _wifiProtocol.defaultPort.toString(),
     );
     _syncFieldsFromSaved(_selectedBrand);
+    widget.controller.savedCameras.addListener(_onSavedCamerasChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant ConnectScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller.savedCameras != widget.controller.savedCameras) {
+      oldWidget.controller.savedCameras.removeListener(_onSavedCamerasChanged);
+      widget.controller.savedCameras.addListener(_onSavedCamerasChanged);
+      if (!_userCustomizedManualNetwork) {
+        _syncFieldsFromSaved(_selectedBrand);
+      }
+    }
   }
 
   @override
   void dispose() {
+    widget.controller.savedCameras.removeListener(_onSavedCamerasChanged);
     _hostController.dispose();
     _portController.dispose();
     _ssidController.dispose();
     _passController.dispose();
     _fallbackBle?.dispose();
     super.dispose();
+  }
+
+  void _onSavedCamerasChanged() {
+    if (!mounted || _userCustomizedManualNetwork) return;
+    setState(() {
+      _syncFieldsFromSaved(_selectedBrand);
+    });
   }
 
   String _shortBrandName(CameraBrand brand) {
@@ -274,26 +297,33 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(
-                              color: profile.isVerifiedHardwareProtocol
-                                  ? ShutterDropColors.success
-                                  : ShutterDropColors.gold,
-                              shape: BoxShape.circle,
+                          Padding(
+                            padding: const EdgeInsets.only(top: 5),
+                            child: Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: profile.isVerifiedHardwareProtocol
+                                    ? ShutterDropColors.success
+                                    : ShutterDropColors.gold,
+                                shape: BoxShape.circle,
+                              ),
                             ),
                           ),
                           const SizedBox(width: 7),
-                          Text(
-                            profile.isVerifiedHardwareProtocol
-                                ? 'BLE 协议状态：已核验公开硬件指令'
-                                : 'BLE 协议状态：社区观察 / 真机实测适配中',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: ShutterDropColors.textPrimary,
+                          Expanded(
+                            child: Text(
+                              profile.isVerifiedHardwareProtocol
+                                  ? 'BLE 协议参考：已收录公开 GATT UUID（部分机身鉴权握手需真机实测校准）'
+                                  : 'BLE 协议参考：待真机抓包校准（可先用系统 Wi-Fi / 热点配网兜底）',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                height: 1.45,
+                                color: ShutterDropColors.textPrimary,
+                              ),
                             ),
                           ),
                         ],
@@ -403,14 +433,19 @@ class _ConnectScreenState extends State<ConnectScreen> {
       ),
     ];
 
+    unawaited(widget.controller.refreshLocalIpAddress());
+
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: ShutterDropColors.canvas,
       builder: (sheetContext) {
-        return StatefulBuilder(
-          builder: (context, setSheetState) {
+        return AnimatedBuilder(
+          animation: widget.controller,
+          builder: (context, _) {
+            return StatefulBuilder(
+              builder: (context, setSheetState) {
             final cam = widget.controller;
             final ip = cam.localIpAddress ?? '本机局域网 IP';
             final saved = cam.savedCameras.forBrand(_selectedBrand);
@@ -560,6 +595,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
                               const SizedBox(height: 6),
                               TextField(
                                 controller: _ssidController,
+                                onChanged: (_) =>
+                                    _userCustomizedManualNetwork = true,
                                 decoration: const InputDecoration(
                                   labelText: '相机 Wi-Fi 名称 (SSID)',
                                 ),
@@ -568,6 +605,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
                               TextField(
                                 controller: _passController,
                                 obscureText: true,
+                                onChanged: (_) =>
+                                    _userCustomizedManualNetwork = true,
                                 decoration: const InputDecoration(
                                   labelText: 'Wi-Fi 密码',
                                 ),
@@ -780,6 +819,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
                 ),
               ),
             );
+              },
+            );
           },
         );
       },
@@ -829,9 +870,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
             children: [
               _HelperActionRow(
                 key: const Key('row_camera_qr_connect'),
-                icon: Icons.qr_code_scanner_rounded,
-                title: '扫相机屏幕二维码连网',
-                subtitle: '首次配对推荐，自动识别并记住相机热点',
+                icon: Icons.qr_code_2_rounded,
+                title: '相机二维码 / 热点配网',
+                subtitle: '用系统相机扫码连热点，或粘贴/输入相机 Wi-Fi 信息',
                 onTap: _openCameraQrSheet,
               ),
               const Divider(height: 1, indent: 56),
@@ -1151,6 +1192,53 @@ class _ConnectScreenState extends State<ConnectScreen> {
             ),
             const SizedBox(height: 16),
 
+            // Calm Remote Sleep confirmation notice after disconnecting
+            if (!cam.isConnected &&
+                !cam.isConnecting &&
+                cam.lastSleepNotice != null &&
+                cam.lastSleepNotice!.trim().isNotEmpty) ...[
+              Container(
+                key: const Key('banner_sleep_notice'),
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: ShutterDropColors.successSoft,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: ShutterDropColors.success.withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: const BoxDecoration(
+                        color: ShutterDropColors.success,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        cam.lastSleepNotice!,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          height: 1.4,
+                          color: ShutterDropColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+
             // Calm Readiness / Live Progress Line
             Container(
               width: double.infinity,
@@ -1218,6 +1306,19 @@ class _ConnectScreenState extends State<ConnectScreen> {
                 ),
               ),
             ),
+
+            if (cam.isConnecting) ...[
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  key: const Key('btn_cancel_connect'),
+                  onPressed: cam.cancelSmartConnect,
+                  icon: const Icon(Icons.close_rounded, size: 17),
+                  label: const Text('取消连接'),
+                ),
+              ),
+            ],
 
             // Quiet secondary outlined demo CTA when demo simulator is enabled
             if (AppBuildConfig.enableDemoSim) ...[

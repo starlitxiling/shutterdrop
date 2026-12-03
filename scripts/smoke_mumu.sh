@@ -149,18 +149,20 @@ if not find_node(r"Nikon NIKON Z 5", min_y=0, max_y=200):
 screencap("02_gallery.png")
 print("  2/7 Simulated power-off wakeup -> Gallery OK")
 
-# Step 3: Gallery -> Master Preset -> Export to MediaStore
+# Step 3: Gallery -> Master Preset -> Export to MediaStore (pinned bottom bar, zero scroll)
 scroll_and_tap(r"DSC_0406_BKP\.JPG", direction="down", max_swipes=2, wait_after_s=1.5, max_y=1150)
 scroll_and_tap(r"大师·拍景", direction="down", max_swipes=2, wait_after_s=0.6)
 scroll_and_tap(r"王家卫\s*·\s*港风霓虹", direction="down", max_swipes=2, wait_after_s=1.2)
 screencap("03_master_lut.png")
-scroll_and_tap(r"导出成片", direction="down", max_swipes=3, wait_after_s=2.0, swipe_area=(360, 1080, 360, 620))
+if not find_node(r"扫码送路人", min_y=600, max_y=1280):
+    raise RuntimeError("Expected pinned '扫码送路人' CTA visible without scrolling on 03_master_lut.png")
+scroll_and_tap(r"导出成片", direction="down", max_swipes=0, wait_after_s=2.0, min_y=600, max_y=1280)
 
 stat_res = adb("shell", "stat -c %s /sdcard/DCIM/ShutterDrop/DSC_0406_BKP_graded.png", check=True)
 exported_bytes = int(stat_res.stdout.decode().strip())
 if exported_bytes <= 1000:
     raise RuntimeError(f"Exported image unexpectedly small: {exported_bytes} B")
-print(f"  3/7 Master LUT + MediaStore export OK (/sdcard/DCIM/ShutterDrop/DSC_0406_BKP_graded.png, {exported_bytes} B)")
+print(f"  3/7 Master LUT + pinned CTA MediaStore export OK (/sdcard/DCIM/ShutterDrop/DSC_0406_BKP_graded.png, {exported_bytes} B)")
 
 # Step 4: Dismiss preview dialog -> Guest Drop -> Real embedded HTTP server
 adb("shell", "input", "keyevent", "4")
@@ -179,6 +181,8 @@ for _ in range(10):
 screencap("04_guest_drop_qr.png")
 if not drop_path:
     raise RuntimeError("Could not find live /drop/<token> URL in Guest Drop QR screen")
+if not find_node(r"调整滤镜或重新生成取图码", min_y=120, max_y=1280):
+    raise RuntimeError("Expected collapsed '调整滤镜或重新生成取图码' tile below active Guest Drop QR card")
 
 adb("forward", "tcp:18788", "tcp:8788")
 with urllib.request.urlopen(f"http://127.0.0.1:18788{drop_path}", timeout=5) as resp:
@@ -207,24 +211,28 @@ adb("shell", "input", "keyevent", "4")
 time.sleep(0.7)
 
 scroll_and_tap(r"蓝牙伴侣", direction="up", max_swipes=0, wait_after_s=0.9, min_y=0, max_y=220)
+if not find_node(r"定位与时间同步", min_y=80, max_y=1280):
+    raise RuntimeError("Expected '定位与时间同步' card inside Companion sheet")
 screencap("06_companion.png")
 adb("shell", "input", "keyevent", "4")
 time.sleep(0.7)
 print("  5/7 Transfers & Companion sheets OK")
 
-# Step 6: Connect tab -> Remote Sleep + Camera QR Sheet sanity check
+# Step 6: Connect tab -> Remote Sleep notice + Camera QR / Hotspot Pairing sheet check
 scroll_and_tap(r"连接", direction="up", max_swipes=0, wait_after_s=0.8, min_y=1140, max_y=1280)
 scroll_and_tap(r"^远程休眠$", direction="up", max_swipes=5, wait_after_s=1.2, min_y=60, max_y=1150, clickable_only=True)
 if not find_node(r"未连接相机", min_y=0, max_y=200):
     raise RuntimeError("Expected '未连接相机' badge after Remote Sleep")
+if not find_node(r"已发送远程休眠指令", min_y=120, max_y=1150):
+    raise RuntimeError("Expected calm Remote Sleep confirmation notice on Hero card after Remote Sleep")
 screencap("07_after_sleep.png")
-scroll_and_tap(r"扫相机屏幕二维码连网", direction="down", max_swipes=3, wait_after_s=0.9, min_y=120, max_y=1150)
+scroll_and_tap(r"相机二维码\s*/\s*热点配网", direction="down", max_swipes=3, wait_after_s=0.9, min_y=120, max_y=1150)
 if not find_node(r"连接并记住此相机", min_y=120, max_y=1240):
     raise RuntimeError("Expected '连接并记住此相机' CTA inside CameraQrScanSheet")
 screencap("08_qr_sheet.png")
 adb("shell", "input", "keyevent", "4")
 time.sleep(0.6)
-print("  6/7 Remote Sleep clean disconnect & Camera QR sheet OK")
+print("  6/7 Remote Sleep notice & Camera QR / Hotspot Pairing sheet OK")
 PYEOF
 
 BAD_LOGS="$(adb -s "$ADB_SERIAL" logcat -d | grep -i -E "FATAL EXCEPTION|E AndroidRuntime|E/AndroidRuntime|UnsatisfiedLinkError|NoClassDefFoundError|MissingPluginException|E/flutter|E flutter|EXCEPTION CAUGHT BY" || true)"

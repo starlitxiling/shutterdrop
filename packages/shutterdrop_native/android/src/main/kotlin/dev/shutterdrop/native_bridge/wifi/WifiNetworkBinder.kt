@@ -1,8 +1,10 @@
 package dev.shutterdrop.native_bridge.wifi
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -15,12 +17,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PatternMatcher
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class WifiNetworkBinder(private val context: Context) {
     companion object {
-        private const val REQUEST_TIMEOUT_MS = 45_000
+        private const val REQUEST_TIMEOUT_MS = 25_000L
         private const val LINK_PROPERTIES_WAIT_MS = 600L
     }
 
@@ -99,7 +103,7 @@ class WifiNetworkBinder(private val context: Context) {
         }
 
         try {
-            connectivityManager.requestNetwork(request, callback, REQUEST_TIMEOUT_MS)
+            connectivityManager.requestNetwork(request, callback, REQUEST_TIMEOUT_MS.toInt())
         } catch (_: Exception) {
             clearActiveCallback(callback)
             finish(false)
@@ -135,6 +139,8 @@ class WifiNetworkBinder(private val context: Context) {
 
         val completed = AtomicBoolean(false)
         val token = Any()
+        val includeLocationInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hasLocationPermission()
+
         fun finish(payload: Map<String, Any?>) {
             if (completed.compareAndSet(false, true)) {
                 cancelPendingLinkWait()
@@ -148,24 +154,32 @@ class WifiNetworkBinder(private val context: Context) {
             }
         }
 
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            @Volatile
-            private var availableNetwork: Network? = null
+        val availableNetwork = AtomicReference<Network?>(null)
+        val latestCapabilities = AtomicReference<NetworkCapabilities?>(null)
 
-            override fun onAvailable(network: Network) {
-                availableNetwork = network
+        fun tryFinishIfReady(network: Network, linkProps: LinkProperties?, caps: NetworkCapabilities?) {
+            if (completed.get()) return
+            val ipInfo = extractLinkIpInfo(linkProps)
+            if (ipInfo.gatewayIp == null && ipInfo.localIp == null) return
+            val ssid = extractSsid(network, caps)
+            if (includeLocationInfo && ssid == null) return
+            finish(
+                boundMap(
+                    gatewayIp = ipInfo.gatewayIp,
+                    localIp = ipInfo.localIp,
+                    ssid = ssid,
+                ),
+            )
+        }
+
+        val callback = createPrefixNetworkCallback(
+            includeLocationInfo = includeLocationInfo,
+            onAvailableNetwork = { _, network ->
+                availableNetwork.set(network)
                 connectivityManager.bindProcessToNetwork(network)
-                val ipInfo = extractLinkIpInfo(connectivityManager.getLinkProperties(network))
-                if (ipInfo.gatewayIp != null || ipInfo.localIp != null) {
-                    finish(
-                        boundMap(
-                            gatewayIp = ipInfo.gatewayIp,
-                            localIp = ipInfo.localIp,
-                            ssid = extractSsid(network),
-                        ),
-                    )
-                    return
-                }
+                val linkProps = connectivityManager.getLinkProperties(network)
+                tryFinishIfReady(network, linkProps, latestCapabilities.get())
+                if (completed.get()) return@createPrefixNetworkCallback
 
                 val waitRunnable = Runnable {
                     val latestInfo = extractLinkIpInfo(connectivityManager.getLinkProperties(network))
@@ -173,43 +187,46 @@ class WifiNetworkBinder(private val context: Context) {
                         boundMap(
                             gatewayIp = latestInfo.gatewayIp,
                             localIp = latestInfo.localIp,
-                            ssid = extractSsid(network),
+                            ssid = extractSsid(network, latestCapabilities.get()),
                         ),
                     )
                 }
                 synchronized(stateLock) {
-                    if (completed.get()) return
+                    if (completed.get()) return@createPrefixNetworkCallback
                     pendingLinkWaitRunnable?.let { mainHandler.removeCallbacks(it) }
                     pendingLinkWaitRunnable = waitRunnable
                     mainHandler.postDelayed(waitRunnable, LINK_PROPERTIES_WAIT_MS)
                 }
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                if (availableNetwork != network || completed.get()) return
-                val ipInfo = extractLinkIpInfo(linkProperties)
-                if (ipInfo.gatewayIp != null || ipInfo.localIp != null) {
-                    finish(
-                        boundMap(
-                            gatewayIp = ipInfo.gatewayIp,
-                            localIp = ipInfo.localIp,
-                            ssid = extractSsid(network),
-                        ),
+            },
+            onLinkProps = { network, linkProperties ->
+                if (availableNetwork.get() == network && !completed.get()) {
+                    tryFinishIfReady(network, linkProperties, latestCapabilities.get())
+                }
+            },
+            onCapsChanged = { network, networkCapabilities ->
+                val currentNet = availableNetwork.get()
+                if (currentNet == null || currentNet == network) {
+                    latestCapabilities.set(networkCapabilities)
+                }
+                if (availableNetwork.get() == network && !completed.get()) {
+                    tryFinishIfReady(
+                        network,
+                        connectivityManager.getLinkProperties(network),
+                        networkCapabilities,
                     )
                 }
-            }
-
-            override fun onUnavailable() {
-                clearActiveCallback(this)
+            },
+            onUnavailableNetwork = { cb ->
+                clearActiveCallback(cb)
                 finish(failedBindMap())
-            }
-
-            override fun onLost(network: Network) {
-                if (availableNetwork == null || availableNetwork == network) {
+            },
+            onLostNetwork = { network ->
+                val currentNet = availableNetwork.get()
+                if (currentNet == null || currentNet == network) {
                     finish(failedBindMap())
                 }
-            }
-        }
+            },
+        )
 
         synchronized(stateLock) {
             activeCallback = callback
@@ -218,7 +235,7 @@ class WifiNetworkBinder(private val context: Context) {
         }
 
         try {
-            connectivityManager.requestNetwork(request, callback, REQUEST_TIMEOUT_MS)
+            connectivityManager.requestNetwork(request, callback, REQUEST_TIMEOUT_MS.toInt())
         } catch (_: Exception) {
             clearActiveCallback(callback)
             finish(failedBindMap())
@@ -243,14 +260,15 @@ class WifiNetworkBinder(private val context: Context) {
                 val caps = connectivityManager.getNetworkCapabilities(network) ?: continue
                 if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
 
-                val ipInfo = extractLinkIpInfo(connectivityManager.getLinkProperties(network))
                 val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (hasInternet && isValidated) continue
 
+                val ipInfo = extractLinkIpInfo(connectivityManager.getLinkProperties(network))
                 val score = when {
                     !hasInternet && !isValidated -> 3
-                    !isValidated || !hasInternet -> 2
-                    ipInfo.isPrivateGateway -> 1
+                    !hasInternet -> 2
+                    !isValidated -> 1
                     else -> 0
                 }
                 if (score <= 0) continue
@@ -305,6 +323,10 @@ class WifiNetworkBinder(private val context: Context) {
         }
     }
 
+    fun cancelPendingBind() {
+        unbind()
+    }
+
     fun unbind() {
         cancelPendingLinkWait()
         val abort: (() -> Unit)?
@@ -316,7 +338,6 @@ class WifiNetworkBinder(private val context: Context) {
             callbackToUnregister = activeCallback
             activeCallback = null
         }
-        abort?.invoke()
 
         try {
             connectivityManager.bindProcessToNetwork(null)
@@ -328,6 +349,63 @@ class WifiNetworkBinder(private val context: Context) {
             } catch (_: Exception) {
             }
         }
+        abort?.invoke()
+    }
+
+    private fun createPrefixNetworkCallback(
+        includeLocationInfo: Boolean,
+        onAvailableNetwork: (ConnectivityManager.NetworkCallback, Network) -> Unit,
+        onLinkProps: (Network, LinkProperties) -> Unit,
+        onCapsChanged: (Network, NetworkCapabilities) -> Unit,
+        onUnavailableNetwork: (ConnectivityManager.NetworkCallback) -> Unit,
+        onLostNetwork: (Network) -> Unit,
+    ): ConnectivityManager.NetworkCallback {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && includeLocationInfo) {
+            object : ConnectivityManager.NetworkCallback(
+                ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO,
+            ) {
+                override fun onAvailable(network: Network) = onAvailableNetwork(this, network)
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+                    onLinkProps(network, linkProperties)
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities,
+                ) = onCapsChanged(network, networkCapabilities)
+
+                override fun onUnavailable() = onUnavailableNetwork(this)
+
+                override fun onLost(network: Network) = onLostNetwork(network)
+            }
+        } else {
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = onAvailableNetwork(this, network)
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+                    onLinkProps(network, linkProperties)
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities,
+                ) = onCapsChanged(network, networkCapabilities)
+
+                override fun onUnavailable() = onUnavailableNetwork(this)
+
+                override fun onLost(network: Network) = onLostNetwork(network)
+            }
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun clearActiveCallback(callback: ConnectivityManager.NetworkCallback) {
@@ -377,10 +455,10 @@ class WifiNetworkBinder(private val context: Context) {
         )
     }
 
-    private fun extractSsid(network: Network): String? {
+    private fun extractSsid(network: Network, capsOverride: NetworkCapabilities? = null): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         return try {
-            val caps = connectivityManager.getNetworkCapabilities(network) ?: return null
+            val caps = capsOverride ?: connectivityManager.getNetworkCapabilities(network) ?: return null
             val wifiInfo = caps.transportInfo as? WifiInfo ?: return null
             val raw = wifiInfo.ssid ?: return null
             val cleaned = raw.removeSurrounding("\"").trim()
