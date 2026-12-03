@@ -432,4 +432,200 @@ LUT_1D_SIZE 3
       }
     });
   });
+
+  group('PowerOffWakeupCatalog & CameraWifiQrParser', () {
+    test('all 5 brands populate BLE wakeup payloads, SSID prefixes, gateways & evidence notes', () {
+      expect(PowerOffWakeupCatalog.all.length, 5);
+      for (final profile in PowerOffWakeupCatalog.all) {
+        expect(profile.wifiSsidPrefixes, isNotEmpty,
+            reason: '${profile.brand} must have wifiSsidPrefixes');
+        expect(profile.wakeupPayloadBytes, isNotEmpty,
+            reason: '${profile.brand} must have wakeupPayloadBytes');
+        expect(profile.sleepPayloadBytes, isNotEmpty,
+            reason: '${profile.brand} must have sleepPayloadBytes');
+        expect(profile.defaultGatewayHost, matches(RegExp(r'^\d+\.\d+\.\d+\.\d+$')),
+            reason: '${profile.brand} must have IPv4 defaultGatewayHost');
+        expect(profile.protocolEvidenceNote, isNotEmpty,
+            reason: '${profile.brand} must document protocol evidence');
+        expect(profile.wakeupCharacteristicUuid.length, greaterThanOrEqualTo(8));
+      }
+
+      expect(PowerOffWakeupCatalog.nikon.bleServiceUuid,
+          '0000DE00-3DD4-4255-8D62-6DC7B9BD5561');
+      expect(PowerOffWakeupCatalog.nikon.wakeupCharacteristicUuid,
+          '00002005-3DD4-4255-8D62-6DC7B9BD5561');
+      expect(PowerOffWakeupCatalog.nikon.defaultGatewayHost, '192.168.1.1');
+      expect(PowerOffWakeupCatalog.nikon.isVerifiedHardwareProtocol, isTrue);
+      expect(PowerOffWakeupCatalog.nikon.wifiCredentialCharacteristicUuid,
+          '00002004-3DD4-4255-8D62-6DC7B9BD5561');
+
+      expect(PowerOffWakeupCatalog.sony.bleServiceUuid,
+          '8000CC00-CC00-FFFF-FFFF-FFFFFFFFFFFF');
+      expect(PowerOffWakeupCatalog.sony.wakeupCharacteristicUuid,
+          '8000CC02-CC00-FFFF-FFFF-FFFFFFFFFFFF');
+      expect(PowerOffWakeupCatalog.sony.wifiCredentialCharacteristicUuid,
+          '8000CC06-CC00-FFFF-FFFF-FFFFFFFFFFFF');
+      expect(PowerOffWakeupCatalog.sony.defaultGatewayHost, '192.168.122.1');
+      expect(PowerOffWakeupCatalog.sony.isVerifiedHardwareProtocol, isFalse);
+
+      expect(PowerOffWakeupCatalog.canon.bleServiceUuid,
+          '00020000-0000-1000-0000-D8492FFFA821');
+      expect(PowerOffWakeupCatalog.canon.wakeupCharacteristicUuid,
+          '00020002-0000-1000-0000-D8492FFFA821');
+      expect(PowerOffWakeupCatalog.canon.wifiCredentialCharacteristicUuid,
+          '00020004-0000-1000-0000-D8492FFFA821');
+      expect(PowerOffWakeupCatalog.canon.defaultGatewayHost, '192.168.1.2');
+      expect(PowerOffWakeupCatalog.canon.isVerifiedHardwareProtocol, isTrue);
+
+      expect(PowerOffWakeupCatalog.fujifilm.defaultGatewayHost, '192.168.0.1');
+      expect(PowerOffWakeupCatalog.fujifilm.isVerifiedHardwareProtocol, isFalse);
+
+      expect(PowerOffWakeupCatalog.hasselblad.defaultGatewayHost, '192.168.2.1');
+      expect(PowerOffWakeupCatalog.hasselblad.isVerifiedHardwareProtocol, isFalse);
+
+      // Backwards-compatible constructor defaults
+      const minimal = BrandPowerOffProfile(
+        brand: CameraBrand.generic,
+        supportsPowerOffTransfer: false,
+        featureName: 'Test',
+        cameraMenuPath: 'Menu',
+        bleServiceUuid: '00001800-0000-1000-8000-00805F9B34FB',
+        wakeupCharacteristicUuid: '00002A00-0000-1000-8000-00805F9B34FB',
+        highSpeedProtocolLabel: 'PTP/IP',
+        speedNote: 'Note',
+        batteryNote: 'Battery',
+      );
+      expect(minimal.defaultGatewayHost, '192.168.1.1');
+      expect(minimal.wifiSsidPrefixes, isEmpty);
+      expect(minimal.wakeupPayloadBytes, isEmpty);
+      expect(minimal.sleepPayloadBytes, isEmpty);
+      expect(minimal.wifiCredentialCharacteristicUuid, isNull);
+      expect(minimal.isVerifiedHardwareProtocol, isFalse);
+      expect(minimal.protocolEvidenceNote, isEmpty);
+    });
+
+    test('parses standard WIFI QR in any field order and handles escaped characters', () {
+      final standard = CameraWifiQrParser.parse(
+        'WIFI:S:Nikon_Z8_4201;T:WPA;P:NIKON1234;;',
+      );
+      expect(standard, isNotNull);
+      expect(standard!.ssid, 'Nikon_Z8_4201');
+      expect(standard.passphrase, 'NIKON1234');
+      expect(standard.brandHint, CameraBrand.nikon);
+      expect(standard.hostHint, '192.168.1.1');
+
+      final reordered = CameraWifiQrParser.parse(
+        'WIFI:T:WPA2;P:canonPass99;S:EOSR5-5GHz;H:false;;',
+      );
+      expect(reordered, isNotNull);
+      expect(reordered!.ssid, 'EOSR5-5GHz');
+      expect(reordered.passphrase, 'canonPass99');
+      expect(reordered.brandHint, CameraBrand.canon);
+      expect(reordered.hostHint, '192.168.1.2');
+
+      final escaped = CameraWifiQrParser.parse(
+        r'WIFI:T:WPA;S:Xiling\:Hotspot\;1;P:pass\\word\;2\:3;;',
+      );
+      expect(escaped, isNotNull);
+      expect(escaped!.ssid, 'Xiling:Hotspot;1');
+      expect(escaped.passphrase, r'pass\word;2:3');
+      expect(escaped.brandHint, isNull);
+
+      // Trailing escaped backslash right before delimiter
+      final trailingSlash = CameraWifiQrParser.parse(
+        r'WIFI:S:Nikon_Z5\\;P:abc\\;;',
+      );
+      expect(trailingSlash, isNotNull);
+      expect(trailingSlash!.ssid, r'Nikon_Z5\');
+      expect(trailingSlash.passphrase, r'abc\');
+      expect(trailingSlash.brandHint, CameraBrand.nikon);
+
+      // Roundtrip with QrCodeMatrix.buildWifiPayload
+      final generated = QrCodeMatrix.buildWifiPayload(
+        ssid: 'FUJIFILM-X-T5:Studio;A',
+        password: r'fuji\pass;1:2',
+      );
+      final roundtrip = CameraWifiQrParser.parse(generated);
+      expect(roundtrip, isNotNull);
+      expect(roundtrip!.ssid, 'FUJIFILM-X-T5:Studio;A');
+      expect(roundtrip.passphrase, r'fuji\pass;1:2');
+      expect(roundtrip.brandHint, CameraBrand.fujifilm);
+      expect(roundtrip.hostHint, '192.168.0.1');
+    });
+
+    test('parses Sony W01 QR codes and WIFI DIRECT- QR codes', () {
+      final w01Suffix = CameraWifiQrParser.parse(
+        'W01:S:mRE1;P:ft67rvUx;C:ILCE-6400;M:707414B1EFA7;',
+      );
+      expect(w01Suffix, isNotNull);
+      expect(w01Suffix!.ssid, 'DIRECT-mRE1:ILCE-6400');
+      expect(w01Suffix.passphrase, 'ft67rvUx');
+      expect(w01Suffix.brandHint, CameraBrand.sony);
+      expect(w01Suffix.hostHint, '192.168.122.1');
+
+      final w01Full = CameraWifiQrParser.parse(
+        'W01:S:DIRECT-a1B2:ILCE-7RM5;P:87654321;C:ILCE-7RM5;;',
+      );
+      expect(w01Full, isNotNull);
+      expect(w01Full!.ssid, 'DIRECT-a1B2:ILCE-7RM5');
+      expect(w01Full.passphrase, '87654321');
+      expect(w01Full.brandHint, CameraBrand.sony);
+      expect(w01Full.hostHint, '192.168.122.1');
+
+      final wifiDirect = CameraWifiQrParser.parse(
+        'WIFI:S:DIRECT-xy99:ZV-E1;T:WPA;P:sonyPass12;;',
+      );
+      expect(wifiDirect, isNotNull);
+      expect(wifiDirect!.ssid, 'DIRECT-xy99:ZV-E1');
+      expect(wifiDirect.passphrase, 'sonyPass12');
+      expect(wifiDirect.brandHint, CameraBrand.sony);
+      expect(wifiDirect.hostHint, '192.168.122.1');
+    });
+
+    test('supports key-value and 2-line fallbacks plus case-insensitive brand inference', () {
+      final kv = CameraWifiQrParser.parse('SSID=X2D-100C-A1;PASS=phocus2026');
+      expect(kv, isNotNull);
+      expect(kv!.ssid, 'X2D-100C-A1');
+      expect(kv.passphrase, 'phocus2026');
+      expect(kv.brandHint, CameraBrand.hasselblad);
+      expect(kv.hostHint, '192.168.2.1');
+
+      final twoLine = CameraWifiQrParser.parse('z_8_studio\nmySecretPass');
+      expect(twoLine, isNotNull);
+      expect(twoLine!.ssid, 'z_8_studio');
+      expect(twoLine.passphrase, 'mySecretPass');
+      expect(twoLine.brandHint, CameraBrand.nikon);
+      expect(twoLine.hostHint, '192.168.1.1');
+
+      expect(CameraWifiQrParser.inferBrandFromSsid('nikon_z6iii_01'), CameraBrand.nikon);
+      expect(CameraWifiQrParser.inferBrandFromSsid('Z_5_9921'), CameraBrand.nikon);
+      expect(CameraWifiQrParser.inferBrandFromSsid('direct-ab12:ILCE-7M4'), CameraBrand.sony);
+      expect(CameraWifiQrParser.inferBrandFromSsid('eos-r6m2-wifi'), CameraBrand.canon);
+      expect(CameraWifiQrParser.inferBrandFromSsid('canon_5d4'), CameraBrand.canon);
+      expect(CameraWifiQrParser.inferBrandFromSsid('fujifilm-gfx100s'), CameraBrand.fujifilm);
+      expect(CameraWifiQrParser.inferBrandFromSsid('hasselblad_x2dii'), CameraBrand.hasselblad);
+      expect(CameraWifiQrParser.inferBrandFromSsid('cfv100c_ap'), CameraBrand.hasselblad);
+      expect(CameraWifiQrParser.inferBrandFromSsid('CafeGuestWiFi'), isNull);
+      expect(CameraWifiQrParser.inferBrandFromSsid('   '), isNull);
+    });
+
+    test('returns null on invalid or malformed inputs', () {
+      for (final invalid in [
+        '',
+        '   ',
+        'just-a-single-line',
+        'https://shutterdrop.example.com/connect',
+        'WIFI:T:WPA;P:onlypass;;',
+        'WIFI:S:;T:WPA;P:emptyssid;;',
+        'W01:P:missingSsid;C:ILCE-7M4;',
+        'line one\nline two\nline three',
+      ]) {
+        expect(
+          CameraWifiQrParser.parse(invalid),
+          isNull,
+          reason: 'Expected null for invalid input: "$invalid"',
+        );
+      }
+    });
+  });
 }

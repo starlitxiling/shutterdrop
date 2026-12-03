@@ -271,6 +271,22 @@ class ShutterDropNativePlugin :
                 }
             }
 
+            "bindToCameraWifiByPrefix" -> {
+                val ssidPrefix = call.argument<String>("ssidPrefix") ?: ""
+                val passphrase = call.argument<String>("passphrase") ?: ""
+                wifiBinder.bindToCameraWifiByPrefix(ssidPrefix, passphrase) { payload ->
+                    replyMain(result, payload)
+                }
+            }
+
+            "bindToCurrentCameraWifi" -> {
+                result.success(wifiBinder.bindToCurrentCameraWifi())
+            }
+
+            "openWifiSettingsPanel" -> {
+                result.success(wifiBinder.openWifiSettingsPanel(activity))
+            }
+
             "unbindCameraWifi" -> {
                 wifiBinder.unbind()
                 result.success(null)
@@ -325,7 +341,7 @@ class ShutterDropNativePlugin :
 
             "bleWriteCharacteristic" -> {
                 val charUuid = call.argument<String>("characteristicUuid") ?: ""
-                val bytes = call.argument<ByteArray>("bytes") ?: ByteArray(0)
+                val bytes = extractByteArray(call.argument<Any>("bytes"))
                 result.success(bleManager.writeCharacteristic(charUuid, bytes))
             }
 
@@ -488,6 +504,14 @@ class ShutterDropNativePlugin :
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun extractByteArray(raw: Any?): ByteArray = when (raw) {
+        is ByteArray -> raw
+        is List<*> -> ByteArray(raw.size) { index ->
+            (raw[index] as? Number)?.toByte() ?: 0
+        }
+        else -> ByteArray(0)
     }
 
     private fun inferVendorName(vendorId: Int): String = when (vendorId) {

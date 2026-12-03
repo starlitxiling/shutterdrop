@@ -1,0 +1,220 @@
+import 'dart:convert';
+
+import 'package:camera_core/camera_core.dart';
+import 'package:flutter/foundation.dart';
+import 'package:shutterdrop_native/shutterdrop_native.dart';
+
+/// Persisted connection credentials and last-known transport metadata for a
+/// user's camera so future "下载照片" taps can auto-reconnect without re-typing
+/// SSIDs, passwords, or IP addresses.
+class SavedCameraProfile {
+  const SavedCameraProfile({
+    required this.brand,
+    required this.displayName,
+    required this.wifiSsid,
+    this.wifiPassphrase = '',
+    required this.lastGatewayHost,
+    this.bleDeviceId,
+    this.bleDeviceName,
+    required this.lastConnectedAt,
+  });
+
+  final CameraBrand brand;
+  final String displayName;
+  final String wifiSsid;
+  final String wifiPassphrase;
+  final String lastGatewayHost;
+  final String? bleDeviceId;
+  final String? bleDeviceName;
+  final DateTime lastConnectedAt;
+
+  bool get hasWifiCredentials => wifiSsid.trim().isNotEmpty;
+  bool get hasBleDevice =>
+      bleDeviceId != null && bleDeviceId!.trim().isNotEmpty;
+
+  SavedCameraProfile copyWith({
+    CameraBrand? brand,
+    String? displayName,
+    String? wifiSsid,
+    String? wifiPassphrase,
+    String? lastGatewayHost,
+    String? bleDeviceId,
+    String? bleDeviceName,
+    DateTime? lastConnectedAt,
+  }) {
+    return SavedCameraProfile(
+      brand: brand ?? this.brand,
+      displayName: displayName ?? this.displayName,
+      wifiSsid: wifiSsid ?? this.wifiSsid,
+      wifiPassphrase: wifiPassphrase ?? this.wifiPassphrase,
+      lastGatewayHost: lastGatewayHost ?? this.lastGatewayHost,
+      bleDeviceId: bleDeviceId ?? this.bleDeviceId,
+      bleDeviceName: bleDeviceName ?? this.bleDeviceName,
+      lastConnectedAt: lastConnectedAt ?? this.lastConnectedAt,
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'brand': brand.name,
+        'displayName': displayName,
+        'wifiSsid': wifiSsid,
+        'wifiPassphrase': wifiPassphrase,
+        'lastGatewayHost': lastGatewayHost,
+        'bleDeviceId': bleDeviceId,
+        'bleDeviceName': bleDeviceName,
+        'lastConnectedAt': lastConnectedAt.toUtc().toIso8601String(),
+      };
+
+  factory SavedCameraProfile.fromJson(Map<String, Object?> json) {
+    final brandName = (json['brand'] ?? '').toString();
+    final brand = CameraBrand.values.firstWhere(
+      (b) => b.name == brandName,
+      orElse: () => CameraBrand.nikon,
+    );
+    final rawTime = (json['lastConnectedAt'] ?? '').toString();
+    final parsedTime = DateTime.tryParse(rawTime)?.toLocal() ?? DateTime.now();
+    final bleId = (json['bleDeviceId'] as String?)?.trim();
+    final bleName = (json['bleDeviceName'] as String?)?.trim();
+    return SavedCameraProfile(
+      brand: brand,
+      displayName: (json['displayName'] ?? brand.displayName).toString(),
+      wifiSsid: (json['wifiSsid'] ?? '').toString(),
+      wifiPassphrase: (json['wifiPassphrase'] ?? '').toString(),
+      lastGatewayHost: (json['lastGatewayHost'] ?? '').toString(),
+      bleDeviceId: (bleId != null && bleId.isNotEmpty) ? bleId : null,
+      bleDeviceName: (bleName != null && bleName.isNotEmpty) ? bleName : null,
+      lastConnectedAt: parsedTime,
+    );
+  }
+}
+
+/// Stores remembered camera profiles in memory and persists them as JSON
+/// entries through [ShutterDropNative] preferences so Web, Android, and unit
+/// tests all work cleanly without direct `dart:io` imports.
+class SavedCameraStore extends ChangeNotifier {
+  SavedCameraStore({ShutterDropNative? native})
+      : _native = native ?? ShutterDropNative.instance;
+
+  static const String _storageKey = 'shutterdrop_saved_cameras_v1';
+
+  final ShutterDropNative _native;
+  final Map<CameraBrand, SavedCameraProfile> _byBrand = {};
+  bool _loaded = false;
+  bool _disposed = false;
+  String? _lastPersistenceError;
+
+  bool get isLoaded => _loaded;
+  String? get lastPersistenceError => _lastPersistenceError;
+
+  List<SavedCameraProfile> get all {
+    final items = _byBrand.values.toList(growable: false);
+    items.sort((a, b) => b.lastConnectedAt.compareTo(a.lastConnectedAt));
+    return items;
+  }
+
+  SavedCameraProfile? get mostRecent => all.isEmpty ? null : all.first;
+
+  SavedCameraProfile? forBrand(CameraBrand brand) => _byBrand[brand];
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> load() async {
+    if (_loaded) return;
+    _loaded = true;
+    try {
+      final rawEntries = await _native.getStringList(_storageKey);
+      for (final entry in rawEntries) {
+        try {
+          final decoded = jsonDecode(entry);
+          if (decoded is Map) {
+            final map = decoded.map(
+              (key, value) => MapEntry(key.toString(), value as Object?),
+            );
+            final profile = SavedCameraProfile.fromJson(map);
+            final existing = _byBrand[profile.brand];
+            if (existing == null ||
+                profile.lastConnectedAt.isAfter(existing.lastConnectedAt)) {
+              _byBrand[profile.brand] = profile;
+            }
+          }
+        } catch (e) {
+          _lastPersistenceError = 'Skipped malformed saved camera entry: $e';
+        }
+      }
+      _safeNotify();
+    } catch (e) {
+      _lastPersistenceError = 'Load saved cameras fallback to memory: $e';
+    }
+  }
+
+  /// Remembers or merges a camera profile for its brand. Preserves previously
+  /// saved Wi-Fi or BLE fields when the new connection only updated one side.
+  Future<void> rememberCamera(SavedCameraProfile profile) async {
+    final existing = _byBrand[profile.brand];
+    final merged = existing == null
+        ? profile
+        : SavedCameraProfile(
+            brand: profile.brand,
+            displayName: profile.displayName.trim().isNotEmpty
+                ? profile.displayName.trim()
+                : existing.displayName,
+            wifiSsid: profile.wifiSsid.trim().isNotEmpty
+                ? profile.wifiSsid.trim()
+                : existing.wifiSsid,
+            wifiPassphrase: profile.wifiPassphrase.isNotEmpty
+                ? profile.wifiPassphrase
+                : existing.wifiPassphrase,
+            lastGatewayHost: profile.lastGatewayHost.trim().isNotEmpty
+                ? profile.lastGatewayHost.trim()
+                : existing.lastGatewayHost,
+            bleDeviceId: (profile.bleDeviceId != null &&
+                    profile.bleDeviceId!.trim().isNotEmpty)
+                ? profile.bleDeviceId!.trim()
+                : existing.bleDeviceId,
+            bleDeviceName: (profile.bleDeviceName != null &&
+                    profile.bleDeviceName!.trim().isNotEmpty)
+                ? profile.bleDeviceName!.trim()
+                : existing.bleDeviceName,
+            lastConnectedAt: profile.lastConnectedAt,
+          );
+
+    _byBrand[merged.brand] = merged;
+    _safeNotify();
+    await _persist();
+  }
+
+  Future<void> removeBrand(CameraBrand brand) async {
+    if (_byBrand.remove(brand) == null) return;
+    _safeNotify();
+    await _persist();
+  }
+
+  Future<void> clear() async {
+    if (_byBrand.isEmpty) return;
+    _byBrand.clear();
+    _safeNotify();
+    await _persist();
+  }
+
+  Future<void> _persist() async {
+    try {
+      final encoded = _byBrand.values
+          .map((profile) => jsonEncode(profile.toJson()))
+          .toList(growable: false);
+      await _native.setStringList(_storageKey, encoded);
+      _lastPersistenceError = null;
+    } catch (e) {
+      _lastPersistenceError = 'Persist saved cameras failed: $e';
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}

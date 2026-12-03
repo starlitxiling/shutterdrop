@@ -105,24 +105,28 @@ void main() {
 
     expect(find.text('ShutterDrop'), findsOneWidget);
 
-    // 1. Open Virtual Camera Lab bottom sheet and connect Hasselblad X2D 100C simulator
-    final simRow = find.byKey(const Key('row_more_simulator'));
+    // 1. Open More Connect Options sheet and connect Hasselblad X2D 100C simulator
+    final moreRow = find.byKey(const Key('row_more_connect_options'));
     await tester.scrollUntilVisible(
-      simRow,
+      moreRow,
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await Scrollable.ensureVisible(
-      tester.element(simRow),
+      tester.element(moreRow),
       alignment: 0.4,
     );
     await tester.pumpAndSettle();
-    expect(find.text('离线体验（五品牌虚拟相机）'), findsOneWidget);
-    await tester.tap(simRow);
+    expect(find.text('高级设置与更多方式'), findsOneWidget);
+    await tester.tap(moreRow);
     await tester.pumpAndSettle();
 
+    expect(find.text('五品牌离线虚拟相机'), findsOneWidget);
     final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
-    await tester.ensureVisible(hasselbladBtn);
+    await Scrollable.ensureVisible(
+      tester.element(hasselbladBtn),
+      alignment: 0.5,
+    );
     await tester.pumpAndSettle();
     await tester.tap(hasselbladBtn);
     await tester.pumpAndSettle();
@@ -155,25 +159,28 @@ void main() {
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
 
-    // 3. Switch back to Connect -> open FTP sheet -> trigger Sony FTP Push
+    // 3. Switch back to Connect -> open More Connect Options sheet -> trigger Sony FTP Push
     await tester.tap(find.text('连接'));
     await tester.pumpAndSettle();
-    final ftpRow = find.byKey(const Key('row_more_ftp'));
+    final ftpMoreRow = find.byKey(const Key('row_more_connect_options'));
     await tester.scrollUntilVisible(
-      ftpRow,
+      ftpMoreRow,
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await Scrollable.ensureVisible(
-      tester.element(ftpRow),
+      tester.element(ftpMoreRow),
       alignment: 0.4,
     );
     await tester.pumpAndSettle();
-    await tester.tap(ftpRow);
+    await tester.tap(ftpMoreRow);
     await tester.pumpAndSettle();
 
     final ftpPushBtn = find.byKey(const Key('btn_sim_sony_ftp_push'));
-    await tester.ensureVisible(ftpPushBtn);
+    await Scrollable.ensureVisible(
+      tester.element(ftpPushBtn),
+      alignment: 0.5,
+    );
     await tester.pumpAndSettle();
     await tester.tap(ftpPushBtn);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
@@ -301,17 +308,10 @@ void main() {
 
     // 0. Test 5-brand Power-Off BLE Wake-to-Wi-Fi Transfer -> Gallery -> Remote Sleep
     final powerOffBtn = find.byKey(const Key('btn_sim_power_off_wake'));
-    await tester.scrollUntilVisible(
-      powerOffBtn,
-      200,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await Scrollable.ensureVisible(
-      tester.element(powerOffBtn),
-      alignment: 0.4,
-    );
+    await tester.ensureVisible(powerOffBtn);
     await tester.pumpAndSettle();
     await tester.tap(powerOffBtn);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
     expect(cam.isConnected, isTrue);
     expect(cam.isPowerOffSession, isTrue);
@@ -330,23 +330,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(cam.isPowerOffSession, isFalse);
 
-    // 1. Open Virtual Camera Lab bottom sheet and connect Hasselblad simulator
-    final simRow = find.byKey(const Key('row_more_simulator'));
+    // 1. Open More Connect Options sheet and connect Hasselblad simulator
+    final moreRow = find.byKey(const Key('row_more_connect_options'));
     await tester.scrollUntilVisible(
-      simRow,
+      moreRow,
       200,
       scrollable: find.byType(Scrollable).first,
     );
     await Scrollable.ensureVisible(
-      tester.element(simRow),
+      tester.element(moreRow),
       alignment: 0.4,
     );
     await tester.pumpAndSettle();
-    await tester.tap(simRow);
+    await tester.tap(moreRow);
     await tester.pumpAndSettle();
 
     final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
-    await tester.ensureVisible(hasselbladBtn);
+    await Scrollable.ensureVisible(
+      tester.element(hasselbladBtn),
+      alignment: 0.5,
+    );
     await tester.pumpAndSettle();
     await tester.tap(hasselbladBtn);
     await tester.pumpAndSettle();
@@ -470,6 +473,104 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('guest_drop_qr_view')), findsNothing);
+
+    await tester.runAsync(() => cam.disconnect());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'SnapBridge-style Hero Connect CTA, Power-Off Guide & CameraQrScanSheet render and parse cleanly',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    final cam = CameraSessionController(
+      ftpStarter: () async => FtpPushSession(),
+    );
+    final ble = BleGpsController();
+
+    await tester.pumpWidget(
+      ShutterDropApp(
+        cameraController: cam,
+        bleController: ble,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Hero Card + primary 1-tap "下载照片" CTA & 5 brand capsules
+    expect(find.byKey(const Key('card_my_camera_hero')), findsOneWidget);
+    expect(find.text('我的相机'), findsOneWidget);
+    expect(find.byKey(const Key('btn_smart_download_photos')), findsOneWidget);
+    expect(find.text('下载照片'), findsOneWidget);
+    expect(find.byKey(const Key('btn_sim_power_off_wake')), findsOneWidget);
+
+    expect(find.byKey(const Key('brand_chip_nikon')), findsOneWidget);
+    expect(find.byKey(const Key('brand_chip_hasselblad')), findsOneWidget);
+    expect(find.byKey(const Key('brand_chip_sony')), findsOneWidget);
+    expect(find.byKey(const Key('brand_chip_canon')), findsOneWidget);
+    expect(find.byKey(const Key('brand_chip_fujifilm')), findsOneWidget);
+
+    // Switch to Sony brand capsule and verify Power-Off Guide sheet updates
+    await tester.tap(find.byKey(const Key('brand_chip_sony')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('附近索尼相机热点'), findsOneWidget);
+
+    final guideRow = find.byKey(const Key('row_power_off_guide'));
+    await tester.ensureVisible(guideRow);
+    await tester.pumpAndSettle();
+    await tester.tap(guideRow);
+    await tester.pumpAndSettle();
+    expect(find.text('索尼关机唤醒设置引导'), findsOneWidget);
+    expect(find.byKey(const Key('btn_ble_wake_connect')), findsOneWidget);
+    final closeGuideBtn = find.text('关闭');
+    await Scrollable.ensureVisible(
+      tester.element(closeGuideBtn),
+      alignment: 0.5,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(closeGuideBtn);
+    await tester.pumpAndSettle();
+
+    // 2. Open CameraQrScanSheet and test live parsing for Nikon WIFI: & Sony W01: payloads
+    final qrRow = find.byKey(const Key('row_camera_qr_connect'));
+    await tester.ensureVisible(qrRow);
+    await tester.pumpAndSettle();
+    await tester.tap(qrRow);
+    await tester.pumpAndSettle();
+
+    expect(find.text('扫相机屏幕二维码连网'), findsWidgets);
+    expect(find.byKey(const Key('input_qr_payload')), findsOneWidget);
+    expect(find.byKey(const Key('btn_qr_connect_and_save')), findsOneWidget);
+
+    // Initially disabled while SSID is empty
+    final connectBtnDisabled = tester.widget<FilledButton>(
+      find.byKey(const Key('btn_qr_connect_and_save')),
+    );
+    expect(connectBtnDisabled.onPressed, isNull);
+
+    // Enter Nikon WIFI QR payload -> live parsed preview & enabled CTA
+    await tester.enterText(
+      find.byKey(const Key('input_qr_payload')),
+      'WIFI:S:Nikon_Z5_8842;T:WPA;P:secret123;;',
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('qr_parsed_preview')), findsOneWidget);
+    expect(find.text('尼康相机热点 · Nikon_Z5_8842'), findsOneWidget);
+    final connectBtnEnabled = tester.widget<FilledButton>(
+      find.byKey(const Key('btn_qr_connect_and_save')),
+    );
+    expect(connectBtnEnabled.onPressed, isNotNull);
+
+    // Enter Sony W01 QR payload -> live parsed Sony DIRECT- preview
+    await tester.enterText(
+      find.byKey(const Key('input_qr_payload')),
+      'W01:S:XY12:ILCE-7RM5;P:sony9999;C:ILCE-7RM5;M:001122334455;',
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('索尼相机热点 · DIRECT-'), findsOneWidget);
+
+    // Close QR sheet cleanly
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
 
     await tester.runAsync(() => cam.disconnect());
     await tester.pumpAndSettle();

@@ -9,6 +9,7 @@ import '../share/exif_watermark_renderer.dart';
 import 'ble_gps_controller.dart';
 import 'native_usb_session.dart';
 import 'platform_bridge.dart';
+import 'saved_camera_store.dart';
 import 'transfer_ledger.dart';
 
 enum MediaFilter {
@@ -78,16 +79,23 @@ class TransferTaskItem {
 class CameraSessionController extends ChangeNotifier {
   CameraSessionController({
     TransferLedger? ledger,
+    SavedCameraStore? savedCameras,
     ShutterDropNative? native,
     Future<CameraSession> Function(CameraBrand brand)? simulatorStarter,
     Future<FtpPushSession> Function()? ftpStarter,
-  })  : _ledger = ledger ?? TransferLedger(),
+  })  : _ledger = ledger ?? TransferLedger(native: native),
         _native = native ?? ShutterDropNative.instance,
+        _savedCameras = savedCameras ?? SavedCameraStore(native: native),
+        _ownsSavedCameras = savedCameras == null,
         _simulatorStarter = simulatorStarter ?? createSimulatorSession,
-        _ftpStarter = ftpStarter ?? startPlatformFtpReceiver;
+        _ftpStarter = ftpStarter ?? startPlatformFtpReceiver {
+    _savedCameras.addListener(_safeNotify);
+  }
 
   final TransferLedger _ledger;
   final ShutterDropNative _native;
+  final SavedCameraStore _savedCameras;
+  final bool _ownsSavedCameras;
   final Future<CameraSession> Function(CameraBrand brand) _simulatorStarter;
   final Future<FtpPushSession> Function() _ftpStarter;
 
@@ -101,6 +109,7 @@ class CameraSessionController extends ChangeNotifier {
   bool _isPowerOffSession = false;
   WakeupPhase _wakeupPhase = WakeupPhase.idle;
   String? _wakeupStatusMessage;
+  String? _smartConnectStepMessage;
   String? _statusError;
   String? _lastShareFeedback;
   String? _localIpAddress;
@@ -128,6 +137,7 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
+  SavedCameraStore get savedCameras => _savedCameras;
   bool get isConnected => _session?.isConnected == true;
   bool get isConnecting => _isConnecting;
   bool get isLoadingMedia => _isLoadingMedia;
@@ -135,6 +145,7 @@ class CameraSessionController extends ChangeNotifier {
   bool get isPowerOffSession => _isPowerOffSession;
   WakeupPhase get wakeupPhase => _wakeupPhase;
   String? get wakeupStatusMessage => _wakeupStatusMessage;
+  String? get smartConnectStepMessage => _smartConnectStepMessage;
   String? get statusError => _statusError;
   String? get lastShareFeedback => _lastShareFeedback;
   String? get localIpAddress => _localIpAddress;
@@ -171,6 +182,93 @@ class CameraSessionController extends ChangeNotifier {
   bool isTransferred(CameraMediaItem item) => _ledger.contains(item.dedupKey);
   bool isPicked(CameraMediaItem item) => _ledger.isPicked(item.dedupKey);
 
+  void clearStatusError() {
+    if (_statusError == null) return;
+    _statusError = null;
+    _safeNotify();
+  }
+
+  void _setSmartConnectStep(String? message) {
+    _smartConnectStepMessage = message;
+    _safeNotify();
+  }
+
+  static WifiProtocol _protocolForBrand(CameraBrand brand) {
+    return switch (brand) {
+      CameraBrand.nikon => WifiProtocol.nikonPtpIp,
+      CameraBrand.canon => WifiProtocol.canonCcapi,
+      CameraBrand.sony => WifiProtocol.sonyHttp,
+      CameraBrand.fujifilm => WifiProtocol.fujifilmPtpIp,
+      CameraBrand.hasselblad || CameraBrand.generic => WifiProtocol.nikonPtpIp,
+    };
+  }
+
+  static String _shortBrandLabel(CameraBrand brand) {
+    return switch (brand) {
+      CameraBrand.nikon => '尼康',
+      CameraBrand.hasselblad => '哈苏',
+      CameraBrand.sony => '索尼',
+      CameraBrand.canon => '佳能',
+      CameraBrand.fujifilm => '富士',
+      CameraBrand.generic => '相机',
+    };
+  }
+
+  Future<void> _ensureSavedCamerasLoaded() async {
+    if (!_savedCameras.isLoaded) {
+      await _savedCameras.load();
+    }
+  }
+
+  Future<void> _rememberConnectedCamera({
+    required CameraBrand brand,
+    String wifiSsid = '',
+    String wifiPassphrase = '',
+    String gatewayHost = '',
+    BleGpsController? ble,
+  }) async {
+    if (brand == CameraBrand.generic) return;
+    final profile = PowerOffWakeupCatalog.forBrand(brand);
+    final resolvedHost = gatewayHost.trim().isNotEmpty
+        ? gatewayHost.trim()
+        : profile.defaultGatewayHost;
+    await _savedCameras.rememberCamera(
+      SavedCameraProfile(
+        brand: brand,
+        displayName: _session?.cameraModel ?? brand.displayName,
+        wifiSsid: wifiSsid.trim(),
+        wifiPassphrase: wifiPassphrase,
+        lastGatewayHost: resolvedHost,
+        bleDeviceId: ble?.connectedDeviceId,
+        bleDeviceName: ble?.connectedDeviceName,
+        lastConnectedAt: DateTime.now(),
+      ),
+    );
+  }
+
+  Future<CameraSession?> _tryConnectWifiProtocol({
+    required WifiProtocol protocol,
+    required String host,
+    required int port,
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    final trimmedHost = host.trim();
+    if (trimmedHost.isEmpty) return null;
+    try {
+      return await connectWifiCameraSession(
+        protocol: protocol,
+        host: trimmedHost,
+        port: port,
+      ).timeout(timeout);
+    } on TimeoutException {
+      return null;
+    } on UnsupportedError {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   List<CameraMediaItem> get filteredMedia {
     return _allMedia.where((item) {
       if (_selectedStorageId != null && item.storageId != _selectedStorageId) {
@@ -189,6 +287,7 @@ class CameraSessionController extends ChangeNotifier {
 
   Future<void> init() async {
     await _ledger.load();
+    await _ensureSavedCamerasLoaded();
     _nativeSub ??= _native.nativeEvents.listen(_onNativeEvent);
     await refreshUsbCameras();
     _localIpAddress = await _native.getLocalIpAddress();
@@ -216,7 +315,7 @@ class CameraSessionController extends ChangeNotifier {
 
   Future<void> refreshUsbCameras() async {
     _usbCameras = await _native.listUsbCameras();
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<bool> _attachSession(CameraSession session) async {
@@ -249,6 +348,338 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
+  /// Runs the 5-level SnapBridge-style auto-connect waterfall:
+  /// 1) USB-C direct camera check
+  /// 2) Already joined camera Wi-Fi (auto gateway discovery)
+  /// 3) BLE wakeup + remembered camera hotspot credentials
+  /// 4) Brand-prefix Android Wi-Fi picker (no SSID memorization needed)
+  /// 5) Direct default gateway fallback + calm actionable guidance
+  Future<bool> smartDownloadConnect({
+    required CameraBrand brand,
+    required BleGpsController ble,
+    String? overrideHost,
+    int? overridePort,
+    String? overrideSsid,
+    String? overridePassphrase,
+  }) async {
+    await _ensureSavedCamerasLoaded();
+    await disconnect();
+
+    _isConnecting = true;
+    _statusError = null;
+    final profile = PowerOffWakeupCatalog.forBrand(brand);
+    final protocol = _protocolForBrand(brand);
+    final saved = _savedCameras.forBrand(brand);
+    final brandLabel = _shortBrandLabel(brand);
+    final targetPort = overridePort ?? protocol.defaultPort;
+    final cleanOverrideHost = overrideHost?.trim() ?? '';
+    final cleanOverrideSsid = overrideSsid?.trim() ?? '';
+    final cleanOverridePass = overridePassphrase ?? '';
+    final preferredPass = cleanOverridePass.isNotEmpty
+        ? cleanOverridePass
+        : (saved?.wifiPassphrase ?? '');
+    var usbAttemptFailed = false;
+
+    _safeNotify();
+
+    try {
+      // Level 1: USB-C Wired (fastest, zero Wi-Fi friction)
+      _setSmartConnectStep('正在检测数据线相机…');
+      await refreshUsbCameras();
+      if (_usbCameras.isNotEmpty) {
+        final device = _usbCameras.first;
+        _setSmartConnectStep('已检测到 ${device.productName}，正在建立高速数据线连接…');
+        try {
+          final usbSession = NativeUsbCameraSession(
+            device: device,
+            native: _native,
+          );
+          await usbSession.connect();
+          final ok = await _attachSession(usbSession);
+          if (ok) {
+            await _rememberConnectedCamera(
+              brand: usbSession.brand != CameraBrand.generic
+                  ? usbSession.brand
+                  : brand,
+              ble: ble,
+            );
+            return true;
+          }
+        } catch (_) {
+          usbAttemptFailed = true;
+        }
+      }
+
+      // Level 2: Already on camera Wi-Fi
+      _setSmartConnectStep('正在检测当前相机 Wi-Fi…');
+      final currentBind = await _native.bindToCurrentCameraWifi();
+      if (currentBind.bound) {
+        final candidateHosts = <String>{
+          if (cleanOverrideHost.isNotEmpty) cleanOverrideHost,
+          if (currentBind.gatewayIp != null &&
+              currentBind.gatewayIp!.trim().isNotEmpty)
+            currentBind.gatewayIp!.trim(),
+          if (saved != null && saved.lastGatewayHost.trim().isNotEmpty)
+            saved.lastGatewayHost.trim(),
+          profile.defaultGatewayHost,
+        }.toList(growable: false);
+
+        for (final host in candidateHosts) {
+          _setSmartConnectStep('已连上相机 Wi-Fi，正在连接$brandLabel机身…');
+          final session = await _tryConnectWifiProtocol(
+            protocol: protocol,
+            host: host,
+            port: targetPort,
+            timeout: const Duration(seconds: 5),
+          );
+          if (session != null && await _attachSession(session)) {
+            await _rememberConnectedCamera(
+              brand: brand,
+              wifiSsid: currentBind.ssid ?? saved?.wifiSsid ?? '',
+              wifiPassphrase: preferredPass,
+              gatewayHost: host,
+              ble: ble,
+            );
+            return true;
+          }
+        }
+      }
+
+      // Level 3: BLE wakeup + remembered Wi-Fi
+      var bleWakeTriggered = false;
+      if (ble.isConnected || (saved?.hasBleDevice ?? false)) {
+        _setSmartConnectStep('正在通过蓝牙唤醒$brandLabel相机…');
+        _wakeupPhase = WakeupPhase.bleWaking;
+        _safeNotify();
+
+        if (!ble.isConnected && saved?.bleDeviceId != null) {
+          await ble.connectByDeviceId(
+            saved!.bleDeviceId!,
+            deviceName: saved.bleDeviceName,
+            serviceUuid: profile.bleServiceUuid,
+          );
+        }
+
+        if (ble.isConnected) {
+          bleWakeTriggered = await ble.triggerWifiWakeup(
+            serviceUuid: profile.bleServiceUuid,
+            characteristicUuid: profile.wakeupCharacteristicUuid,
+            payloadBytes: profile.wakeupPayloadBytes,
+          );
+          if (bleWakeTriggered) {
+            await Future<void>.delayed(
+              Duration(milliseconds: ble.isSimulatedBle ? 100 : 900),
+            );
+          }
+        }
+
+        final knownSsid = cleanOverrideSsid.isNotEmpty
+            ? cleanOverrideSsid
+            : (saved?.wifiSsid.trim() ?? '');
+        if (knownSsid.isNotEmpty) {
+          _wakeupPhase = WakeupPhase.bindingWifi;
+          _setSmartConnectStep('正在接入已记住的相机热点「$knownSsid」…');
+          final bound = await _native.bindToCameraWifi(
+            ssid: knownSsid,
+            passphrase: preferredPass,
+          );
+          if (bound) {
+            _wakeupPhase = WakeupPhase.connectingHighSpeed;
+            _setSmartConnectStep('热点已接入，正在建立高速通道…');
+            final hosts = <String>{
+              if (cleanOverrideHost.isNotEmpty) cleanOverrideHost,
+              if (saved != null && saved.lastGatewayHost.trim().isNotEmpty)
+                saved.lastGatewayHost.trim(),
+              profile.defaultGatewayHost,
+            }.toList(growable: false);
+
+            for (final host in hosts) {
+              final session = await _tryConnectWifiProtocol(
+                protocol: protocol,
+                host: host,
+                port: targetPort,
+                timeout: const Duration(seconds: 6),
+              );
+              if (session != null && await _attachSession(session)) {
+                if (bleWakeTriggered) {
+                  _isPowerOffSession = true;
+                  _wakeupPhase = WakeupPhase.ready;
+                  _wakeupStatusMessage =
+                      '关机高速取图已就绪（传完可点「远程休眠」恢复省电待机）';
+                }
+                await _rememberConnectedCamera(
+                  brand: brand,
+                  wifiSsid: knownSsid,
+                  wifiPassphrase: preferredPass,
+                  gatewayHost: host,
+                  ble: ble,
+                );
+                return true;
+              }
+            }
+          }
+        }
+      }
+
+      // Level 4: Brand-prefix auto Wi-Fi picker (no SSID memorization needed)
+      final prefix = profile.wifiSsidPrefixes.isNotEmpty
+          ? profile.wifiSsidPrefixes.first
+          : brand.englishName;
+      _setSmartConnectStep('正在搜索附近$brandLabel相机热点…');
+      final prefixBind = await _native.bindToCameraWifiByPrefix(
+        ssidPrefix: prefix,
+        passphrase: preferredPass,
+      );
+      if (prefixBind.bound) {
+        _setSmartConnectStep('已接入相机热点，正在建立高速通道…');
+        final host = cleanOverrideHost.isNotEmpty
+            ? cleanOverrideHost
+            : (prefixBind.gatewayIp != null &&
+                    prefixBind.gatewayIp!.trim().isNotEmpty
+                ? prefixBind.gatewayIp!.trim()
+                : profile.defaultGatewayHost);
+        final session = await _tryConnectWifiProtocol(
+          protocol: protocol,
+          host: host,
+          port: targetPort,
+          timeout: const Duration(seconds: 6),
+        );
+        if (session != null && await _attachSession(session)) {
+          if (bleWakeTriggered) {
+            _isPowerOffSession = true;
+            _wakeupPhase = WakeupPhase.ready;
+            _wakeupStatusMessage = '关机高速取图已就绪（传完可点「远程休眠」恢复省电待机）';
+          }
+          await _rememberConnectedCamera(
+            brand: brand,
+            wifiSsid: prefixBind.ssid ?? saved?.wifiSsid ?? '',
+            wifiPassphrase: preferredPass,
+            gatewayHost: host,
+            ble: ble,
+          );
+          return true;
+        }
+      }
+
+      // Level 5: Direct default host fallback + calm guidance
+      final fallbackHost = cleanOverrideHost.isNotEmpty
+          ? cleanOverrideHost
+          : (saved != null && saved.lastGatewayHost.trim().isNotEmpty
+              ? saved.lastGatewayHost.trim()
+              : profile.defaultGatewayHost);
+      _setSmartConnectStep('正在尝试直连$brandLabel默认地址…');
+      final directSession = await _tryConnectWifiProtocol(
+        protocol: protocol,
+        host: fallbackHost,
+        port: targetPort,
+        timeout: const Duration(seconds: 3),
+      );
+      if (directSession != null && await _attachSession(directSession)) {
+        await _rememberConnectedCamera(
+          brand: brand,
+          wifiSsid: saved?.wifiSsid ?? '',
+          wifiPassphrase: preferredPass,
+          gatewayHost: fallbackHost,
+          ble: ble,
+        );
+        return true;
+      }
+
+      _wakeupPhase = WakeupPhase.idle;
+      _statusError = usbAttemptFailed
+          ? '数据线授权未完成，且未发现$brandLabel相机热点。请重新插拔数据线并点“允许”，或点击下方「扫相机屏幕二维码连网」/「打开系统 Wi-Fi 面板」。'
+          : '未自动发现$brandLabel相机。请先打开相机 Wi-Fi 或插上数据线，也可以点击下方「扫相机屏幕二维码连网」或「打开系统 Wi-Fi 面板」。';
+      await disconnect();
+      return false;
+    } catch (_) {
+      _wakeupPhase = WakeupPhase.idle;
+      _statusError =
+          '连接$brandLabel相机时未能完成握手。请点击下方「扫相机屏幕二维码连网」或「打开系统 Wi-Fi 面板」后再试。';
+      await disconnect();
+      return false;
+    } finally {
+      _isConnecting = false;
+      _smartConnectStepMessage = null;
+      _safeNotify();
+    }
+  }
+
+  /// Connects directly from parsed camera-screen Wi-Fi QR credentials and
+  /// saves the camera profile so subsequent 1-tap "下载照片" calls reconnect
+  /// automatically.
+  Future<bool> connectFromWifiQr(
+    CameraWifiCredentials creds, {
+    required CameraBrand fallbackBrand,
+  }) async {
+    await _ensureSavedCamerasLoaded();
+    await disconnect();
+
+    final ssid = creds.ssid.trim();
+    if (ssid.isEmpty) {
+      _statusError = '未读取到相机 Wi-Fi 名称，请重新扫描或手动填写热点名称。';
+      _safeNotify();
+      return false;
+    }
+
+    final brand = creds.brandHint ??
+        CameraWifiQrParser.inferBrandFromSsid(ssid) ??
+        fallbackBrand;
+    final profile = PowerOffWakeupCatalog.forBrand(brand);
+    final protocol = _protocolForBrand(brand);
+    final brandLabel = _shortBrandLabel(brand);
+    final host = (creds.hostHint != null && creds.hostHint!.trim().isNotEmpty)
+        ? creds.hostHint!.trim()
+        : profile.defaultGatewayHost;
+
+    _isConnecting = true;
+    _statusError = null;
+    _setSmartConnectStep('正在接入相机热点「$ssid」…');
+
+    try {
+      final bound = await _native.bindToCameraWifi(
+        ssid: ssid,
+        passphrase: creds.passphrase,
+      );
+      if (!bound) {
+        _statusError =
+            '未能接入相机热点「$ssid」。请确认相机仍停留在 Wi-Fi 二维码界面，或先点「打开系统 Wi-Fi 面板」切换热点。';
+        await disconnect();
+        return false;
+      }
+
+      _setSmartConnectStep('热点已连上，正在连接$brandLabel相机…');
+      final session = await _tryConnectWifiProtocol(
+        protocol: protocol,
+        host: host,
+        port: protocol.defaultPort,
+        timeout: const Duration(seconds: 7),
+      );
+      if (session == null || !await _attachSession(session)) {
+        _statusError =
+            '已接入「$ssid」，但$brandLabel相机未响应传输握手。请确认相机处于手机连接待机状态后重试。';
+        await disconnect();
+        return false;
+      }
+
+      await _rememberConnectedCamera(
+        brand: brand,
+        wifiSsid: ssid,
+        wifiPassphrase: creds.passphrase,
+        gatewayHost: host,
+      );
+      return true;
+    } catch (_) {
+      _statusError =
+          '扫码连接「$ssid」未成功。请核对相机屏幕热点与密码，或通过「打开系统 Wi-Fi 面板」手动连接。';
+      await disconnect();
+      return false;
+    } finally {
+      _isConnecting = false;
+      _smartConnectStepMessage = null;
+      _safeNotify();
+    }
+  }
+
   Future<bool> connectBrandSimulator(CameraBrand brand) async {
     await disconnect();
     _isConnecting = true;
@@ -276,6 +707,7 @@ class CameraSessionController extends ChangeNotifier {
     String passphrase = '',
     bool bindOsWifi = false,
   }) async {
+    await _ensureSavedCamerasLoaded();
     await disconnect();
     _isConnecting = true;
     _statusError = null;
@@ -297,7 +729,16 @@ class CameraSessionController extends ChangeNotifier {
         host: host.trim(),
         port: port,
       );
-      return await _attachSession(session);
+      final ok = await _attachSession(session);
+      if (ok) {
+        await _rememberConnectedCamera(
+          brand: protocol.brand,
+          wifiSsid: ssid.trim(),
+          wifiPassphrase: passphrase,
+          gatewayHost: host.trim(),
+        );
+      }
+      return ok;
     } catch (e) {
       _statusError = 'Wi-Fi 连接失败: $e';
       await disconnect();
@@ -377,6 +818,7 @@ class CameraSessionController extends ChangeNotifier {
     String passphrase = '',
     bool simulated = false,
   }) async {
+    await _ensureSavedCamerasLoaded();
     await disconnect();
     _isConnecting = true;
     _statusError = null;
@@ -384,16 +826,23 @@ class CameraSessionController extends ChangeNotifier {
 
     try {
       _wakeupPhase = WakeupPhase.bleWaking;
-      _wakeupStatusMessage = '正在通过 BLE (${profile.wakeupCharacteristicUuid.substring(4, 8)}) 唤醒关机中的 ${brand.displayName} Wi-Fi…';
+      final shortUuid = profile.wakeupCharacteristicUuid.length >= 8
+          ? profile.wakeupCharacteristicUuid.substring(4, 8)
+          : profile.wakeupCharacteristicUuid;
+      _wakeupStatusMessage =
+          '正在通过 BLE ($shortUuid) 唤醒关机中的 ${brand.displayName} Wi-Fi…';
       notifyListeners();
 
       if (simulated) {
         await ble.connectSimulatedBle();
         await ble.triggerWifiWakeup(
+          serviceUuid: profile.bleServiceUuid,
           characteristicUuid: profile.wakeupCharacteristicUuid,
+          payloadBytes: profile.wakeupPayloadBytes,
         );
         _wakeupPhase = WakeupPhase.connectingHighSpeed;
-        _wakeupStatusMessage = 'BLE 唤醒成功，已切换至 ${profile.highSpeedProtocolLabel} 高速直传…';
+        _wakeupStatusMessage =
+            'BLE 唤醒成功，已切换至 ${profile.highSpeedProtocolLabel} 高速直传…';
         notifyListeners();
 
         final session = await _simulatorStarter(brand);
@@ -408,7 +857,9 @@ class CameraSessionController extends ChangeNotifier {
 
       if (ble.isConnected) {
         await ble.triggerWifiWakeup(
+          serviceUuid: profile.bleServiceUuid,
           characteristicUuid: profile.wakeupCharacteristicUuid,
+          payloadBytes: profile.wakeupPayloadBytes,
         );
       } else {
         await _native.bleTriggerWifiWakeup(
@@ -416,16 +867,39 @@ class CameraSessionController extends ChangeNotifier {
         );
       }
 
-      if (ssid.trim().isNotEmpty) {
+      final saved = _savedCameras.forBrand(brand);
+      final targetSsid =
+          ssid.trim().isNotEmpty ? ssid.trim() : (saved?.wifiSsid.trim() ?? '');
+      final targetPass =
+          passphrase.isNotEmpty ? passphrase : (saved?.wifiPassphrase ?? '');
+      var resolvedGatewayHost =
+          host.trim().isNotEmpty ? host.trim() : profile.defaultGatewayHost;
+
+      if (targetSsid.isNotEmpty) {
         _wakeupPhase = WakeupPhase.bindingWifi;
-        _wakeupStatusMessage = '正在连接相机热点 "$ssid"…';
+        _wakeupStatusMessage = '正在连接相机热点 "$targetSsid"…';
         notifyListeners();
         final bound = await _native.bindToCameraWifi(
-          ssid: ssid.trim(),
-          passphrase: passphrase,
+          ssid: targetSsid,
+          passphrase: targetPass,
         );
         if (!bound) {
-          throw StateError('无法绑定到相机 Wi-Fi "$ssid"');
+          throw StateError('无法绑定到相机 Wi-Fi "$targetSsid"');
+        }
+      } else if (profile.wifiSsidPrefixes.isNotEmpty) {
+        _wakeupPhase = WakeupPhase.bindingWifi;
+        _wakeupStatusMessage =
+            '正在搜索附近${_shortBrandLabel(brand)}相机热点…';
+        notifyListeners();
+        final prefixBind = await _native.bindToCameraWifiByPrefix(
+          ssidPrefix: profile.wifiSsidPrefixes.first,
+          passphrase: targetPass,
+        );
+        if (prefixBind.bound &&
+            prefixBind.gatewayIp != null &&
+            prefixBind.gatewayIp!.trim().isNotEmpty &&
+            host.trim().isEmpty) {
+          resolvedGatewayHost = prefixBind.gatewayIp!.trim();
         }
       }
 
@@ -433,18 +907,11 @@ class CameraSessionController extends ChangeNotifier {
       _wakeupStatusMessage = '正在建立 ${profile.highSpeedProtocolLabel} 高速通道…';
       notifyListeners();
 
-      final protocol = switch (brand) {
-        CameraBrand.nikon => WifiProtocol.nikonPtpIp,
-        CameraBrand.canon => WifiProtocol.canonCcapi,
-        CameraBrand.sony => WifiProtocol.sonyHttp,
-        CameraBrand.fujifilm => WifiProtocol.fujifilmPtpIp,
-        _ => WifiProtocol.nikonPtpIp,
-      };
-      final targetHost = host.trim().isNotEmpty ? host.trim() : protocol.defaultHost;
+      final protocol = _protocolForBrand(brand);
       final targetPort = port ?? protocol.defaultPort;
       final session = await connectWifiCameraSession(
         protocol: protocol,
-        host: targetHost,
+        host: resolvedGatewayHost,
         port: targetPort,
       );
       final ok = await _attachSession(session);
@@ -452,6 +919,13 @@ class CameraSessionController extends ChangeNotifier {
         _isPowerOffSession = true;
         _wakeupPhase = WakeupPhase.ready;
         _wakeupStatusMessage = '关机高速取图已就绪（传完可点「远程休眠」恢复省电待机）';
+        await _rememberConnectedCamera(
+          brand: brand,
+          wifiSsid: targetSsid,
+          wifiPassphrase: targetPass,
+          gatewayHost: resolvedGatewayHost,
+          ble: ble,
+        );
       }
       return ok;
     } catch (e) {
@@ -470,7 +944,16 @@ class CameraSessionController extends ChangeNotifier {
   /// drops Wi-Fi radio power and returns to low-energy BLE standby.
   Future<void> sleepBackAndDisconnect({BleGpsController? ble}) async {
     final brand = activeBrand;
-    ble?.recordCompanionSleep(brand);
+    final profile = PowerOffWakeupCatalog.forBrand(brand);
+    if (ble != null && ble.isConnected) {
+      await ble.triggerRemoteSleep(
+        serviceUuid: profile.bleServiceUuid,
+        characteristicUuid: profile.wakeupCharacteristicUuid,
+        payloadBytes: profile.sleepPayloadBytes,
+      );
+    } else {
+      ble?.recordCompanionSleep(brand);
+    }
     _wakeupStatusMessage = '已发送远程休眠信号：Wi-Fi 射频已断开，相机恢复包内省电待机';
     await disconnect();
   }
@@ -907,6 +1390,10 @@ class CameraSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _savedCameras.removeListener(_safeNotify);
+    if (_ownsSavedCameras) {
+      _savedCameras.dispose();
+    }
     _nativeSub?.cancel();
     _sessionSub?.cancel();
     unawaited(disconnect());

@@ -145,6 +145,34 @@ class ShutterDropNative {
     return ok == true;
   }
 
+  Future<WifiBindResult> bindToCameraWifiByPrefix({
+    required String ssidPrefix,
+    String passphrase = '',
+  }) async {
+    final map = await _invokeSafe<Map<Object?, Object?>>(
+      'bindToCameraWifiByPrefix',
+      {
+        'ssidPrefix': ssidPrefix,
+        'passphrase': passphrase,
+      },
+    );
+    if (map == null) return WifiBindResult.failed;
+    return WifiBindResult.fromMap(map);
+  }
+
+  Future<WifiBindResult> bindToCurrentCameraWifi() async {
+    final map = await _invokeSafe<Map<Object?, Object?>>(
+      'bindToCurrentCameraWifi',
+    );
+    if (map == null) return WifiBindResult.failed;
+    return WifiBindResult.fromMap(map);
+  }
+
+  Future<bool> openWifiSettingsPanel() async {
+    final ok = await _invokeSafe<bool>('openWifiSettingsPanel');
+    return ok == true;
+  }
+
   Future<void> unbindCameraWifi() async {
     await _invokeSafe<void>('unbindCameraWifi');
   }

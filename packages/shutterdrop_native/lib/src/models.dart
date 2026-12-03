@@ -222,3 +222,33 @@ class PickedBinaryFile {
     );
   }
 }
+
+class WifiBindResult {
+  const WifiBindResult({
+    required this.bound,
+    this.gatewayIp,
+    this.localIp,
+    this.ssid,
+  });
+
+  final bool bound;
+  final String? gatewayIp;
+  final String? localIp;
+  final String? ssid;
+
+  static const WifiBindResult failed = WifiBindResult(bound: false);
+
+  static String? _nonEmptyString(Object? value) {
+    if (value is! String) return null;
+    return value.trim().isEmpty ? null : value;
+  }
+
+  factory WifiBindResult.fromMap(Map<Object?, Object?> map) {
+    return WifiBindResult(
+      bound: map['bound'] == true,
+      gatewayIp: _nonEmptyString(map['gatewayIp']),
+      localIp: _nonEmptyString(map['localIp']),
+      ssid: _nonEmptyString(map['ssid']),
+    );
+  }
+}

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shutterdrop_native/shutterdrop_native.dart';
 
@@ -47,5 +48,123 @@ void main() {
     });
     expect(pickedBin.filename, 'Nature_by_Links.NP3');
     expect(pickedBin.bytes, [0x4E, 0x50, 0x33, 0x00]);
+  });
+
+  test('WifiBindResult.fromMap parses bound metadata and normalizes blanks', () {
+    final full = WifiBindResult.fromMap({
+      'bound': true,
+      'gatewayIp': '192.168.1.1',
+      'localIp': '192.168.1.2',
+      'ssid': 'Nikon_Z8_1234',
+    });
+    expect(full.bound, isTrue);
+    expect(full.gatewayIp, '192.168.1.1');
+    expect(full.localIp, '192.168.1.2');
+    expect(full.ssid, 'Nikon_Z8_1234');
+
+    final blankStrings = WifiBindResult.fromMap({
+      'bound': true,
+      'gatewayIp': '   ',
+      'localIp': '',
+      'ssid': null,
+    });
+    expect(blankStrings.bound, isTrue);
+    expect(blankStrings.gatewayIp, isNull);
+    expect(blankStrings.localIp, isNull);
+    expect(blankStrings.ssid, isNull);
+
+    final failed = WifiBindResult.fromMap({'bound': false});
+    expect(failed.bound, isFalse);
+    expect(failed.gatewayIp, isNull);
+    expect(failed.localIp, isNull);
+    expect(failed.ssid, isNull);
+
+    expect(WifiBindResult.failed.bound, isFalse);
+    expect(WifiBindResult.failed.gatewayIp, isNull);
+    expect(WifiBindResult.failed.localIp, isNull);
+    expect(WifiBindResult.failed.ssid, isNull);
+  });
+
+  test('ShutterDropNative Wi-Fi prefix/current/panel methods fall back safely without plugin', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+
+    final byPrefix = await ShutterDropNative.instance.bindToCameraWifiByPrefix(
+      ssidPrefix: 'Nikon_',
+      passphrase: 'password123',
+    );
+    expect(byPrefix.bound, isFalse);
+    expect(byPrefix.gatewayIp, isNull);
+
+    final current = await ShutterDropNative.instance.bindToCurrentCameraWifi();
+    expect(current.bound, isFalse);
+    expect(current.gatewayIp, isNull);
+
+    final openedPanel = await ShutterDropNative.instance.openWifiSettingsPanel();
+    expect(openedPanel, isFalse);
+  });
+
+  test('ShutterDropNative invokes exact MethodChannel contract for smart Wi-Fi APIs', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('dev.shutterdrop.app/camera');
+    final recordedCalls = <MethodCall>[];
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+      recordedCalls.add(call);
+      switch (call.method) {
+        case 'bindToCameraWifiByPrefix':
+          return <String, Object?>{
+            'bound': true,
+            'gatewayIp': '192.168.122.1',
+            'localIp': '192.168.122.10',
+            'ssid': 'DIRECT-A7M4',
+          };
+        case 'bindToCurrentCameraWifi':
+          return <String, Object?>{
+            'bound': true,
+            'gatewayIp': '192.168.1.1',
+            'localIp': '192.168.1.2',
+            'ssid': null,
+          };
+        case 'openWifiSettingsPanel':
+          return true;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final prefixRes = await ShutterDropNative.instance.bindToCameraWifiByPrefix(
+      ssidPrefix: 'DIRECT-',
+      passphrase: 'secret',
+    );
+    expect(prefixRes.bound, isTrue);
+    expect(prefixRes.gatewayIp, '192.168.122.1');
+    expect(prefixRes.localIp, '192.168.122.10');
+    expect(prefixRes.ssid, 'DIRECT-A7M4');
+
+    final currentRes = await ShutterDropNative.instance.bindToCurrentCameraWifi();
+    expect(currentRes.bound, isTrue);
+    expect(currentRes.gatewayIp, '192.168.1.1');
+    expect(currentRes.localIp, '192.168.1.2');
+    expect(currentRes.ssid, isNull);
+
+    final panelOk = await ShutterDropNative.instance.openWifiSettingsPanel();
+    expect(panelOk, isTrue);
+
+    expect(recordedCalls.map((c) => c.method), [
+      'bindToCameraWifiByPrefix',
+      'bindToCurrentCameraWifi',
+      'openWifiSettingsPanel',
+    ]);
+    expect(recordedCalls[0].arguments, {
+      'ssidPrefix': 'DIRECT-',
+      'passphrase': 'secret',
+    });
+    expect(recordedCalls[1].arguments, isNull);
+    expect(recordedCalls[2].arguments, isNull);
   });
 }

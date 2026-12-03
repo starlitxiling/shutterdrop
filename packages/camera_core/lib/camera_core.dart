@@ -4,6 +4,7 @@
 /// Native socket transports are exported separately via `package:camera_core/io.dart`.
 library;
 
+export 'src/ble/camera_wifi_qr_parser.dart';
 export 'src/ble/power_off_wakeup.dart';
 export 'src/camera_contract.dart';
 export 'src/media/cross_brand_color.dart';

@@ -138,8 +138,12 @@ def scroll_and_tap(pattern, direction="down", max_swipes=6, wait_after_s=1.0, mi
 
 screencap("01_launch.png")
 
-# Step 2: Simulated Power-Off Wakeup
-scroll_and_tap(r"模拟关机唤醒", direction="down", max_swipes=5, wait_after_s=2.0, max_y=1150)
+# Step 1b: Verify Hero Connect primary CTA is visible on cold launch
+if not find_node(r"下载照片", min_y=120, max_y=1150):
+    raise RuntimeError("Expected primary 1-tap '下载照片' CTA on Hero Connect screen")
+
+# Step 2: Simulated Power-Off Wakeup (now directly on Hero Connect card)
+scroll_and_tap(r"模拟关机唤醒", direction="down", max_swipes=3, wait_after_s=2.0, max_y=1150)
 if not find_node(r"Nikon NIKON Z 5", min_y=0, max_y=200):
     raise RuntimeError("Expected Nikon NIKON Z 5 badge after simulated power-off wakeup")
 screencap("02_gallery.png")
@@ -208,13 +212,19 @@ adb("shell", "input", "keyevent", "4")
 time.sleep(0.7)
 print("  5/7 Transfers & Companion sheets OK")
 
-# Step 6: Connect tab -> Remote Sleep
+# Step 6: Connect tab -> Remote Sleep + Camera QR Sheet sanity check
 scroll_and_tap(r"连接", direction="up", max_swipes=0, wait_after_s=0.8, min_y=1140, max_y=1280)
 scroll_and_tap(r"^远程休眠$", direction="up", max_swipes=5, wait_after_s=1.2, min_y=60, max_y=1150, clickable_only=True)
 if not find_node(r"未连接相机", min_y=0, max_y=200):
     raise RuntimeError("Expected '未连接相机' badge after Remote Sleep")
 screencap("07_after_sleep.png")
-print("  6/7 Remote Sleep clean disconnect OK")
+scroll_and_tap(r"扫相机屏幕二维码连网", direction="down", max_swipes=3, wait_after_s=0.9, min_y=120, max_y=1150)
+if not find_node(r"连接并记住此相机", min_y=120, max_y=1240):
+    raise RuntimeError("Expected '连接并记住此相机' CTA inside CameraQrScanSheet")
+screencap("08_qr_sheet.png")
+adb("shell", "input", "keyevent", "4")
+time.sleep(0.6)
+print("  6/7 Remote Sleep clean disconnect & Camera QR sheet OK")
 PYEOF
 
 BAD_LOGS="$(adb -s "$ADB_SERIAL" logcat -d | grep -i -E "FATAL EXCEPTION|E AndroidRuntime|E/AndroidRuntime|UnsatisfiedLinkError|NoClassDefFoundError|MissingPluginException|E/flutter|E flutter|EXCEPTION CAUGHT BY" || true)"

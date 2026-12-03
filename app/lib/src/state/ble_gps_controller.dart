@@ -16,6 +16,7 @@ class BleGpsController extends ChangeNotifier {
   bool _connected = false;
   bool _simulatedBle = false;
   bool _gpsSyncEnabled = false;
+  String? _connectedDeviceId;
   String? _connectedDeviceName;
 
   double _latitude = 35.6895;
@@ -30,6 +31,7 @@ class BleGpsController extends ChangeNotifier {
   bool get isConnected => _connected;
   bool get isSimulatedBle => _simulatedBle;
   bool get isGpsSyncEnabled => _gpsSyncEnabled;
+  String? get connectedDeviceId => _connectedDeviceId;
   String? get connectedDeviceName => _connectedDeviceName;
   double get latitude => _latitude;
   double get longitude => _longitude;
@@ -88,6 +90,7 @@ class BleGpsController extends ChangeNotifier {
     } else if (event.type == 'ble_state' &&
         event.payload['state'] == 'disconnected') {
       _connected = false;
+      _connectedDeviceId = null;
       _connectedDeviceName = null;
       notifyListeners();
     }
@@ -116,6 +119,7 @@ class BleGpsController extends ChangeNotifier {
     _scanning = false;
     _simulatedBle = true;
     _connected = true;
+    _connectedDeviceId = 'sim-ble-nikon-z5';
     _connectedDeviceName = 'Nikon Z 5 (BLE 模拟配对)';
     final idBytes = NikonBleCodec.buildDeviceNamePayload('ShutterDrop_App');
     _appendLog(
@@ -133,6 +137,7 @@ class BleGpsController extends ChangeNotifier {
     if (ok) {
       _simulatedBle = false;
       _connected = true;
+      _connectedDeviceId = device.deviceId;
       _connectedDeviceName = device.name;
       final idBytes = NikonBleCodec.buildDeviceNamePayload('ShutterDrop_App');
       await _native.bleWriteCharacteristic(
@@ -140,6 +145,31 @@ class BleGpsController extends ChangeNotifier {
         characteristicUuid: NikonBleUuids.deviceIdCharacteristic,
         bytes: idBytes,
       );
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  /// Reconnects to a previously remembered BLE camera companion device ID.
+  Future<bool> connectByDeviceId(
+    String deviceId, {
+    String? deviceName,
+    String? serviceUuid,
+  }) async {
+    final trimmed = deviceId.trim();
+    if (trimmed.isEmpty) return false;
+    if (_connected && _connectedDeviceId == trimmed) {
+      return true;
+    }
+    final ok = await _native.bleConnect(trimmed, serviceUuid: serviceUuid);
+    if (ok) {
+      _simulatedBle = false;
+      _connected = true;
+      _connectedDeviceId = trimmed;
+      _connectedDeviceName =
+          (deviceName != null && deviceName.trim().isNotEmpty)
+              ? deviceName.trim()
+              : trimmed;
       notifyListeners();
     }
     return ok;
@@ -153,6 +183,7 @@ class BleGpsController extends ChangeNotifier {
     }
     _connected = false;
     _simulatedBle = false;
+    _connectedDeviceId = null;
     _connectedDeviceName = null;
     notifyListeners();
   }
@@ -208,29 +239,114 @@ class BleGpsController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> triggerWifiWakeup({String? characteristicUuid}) async {
+  /// Writes the brand-specific BLE Wi-Fi wakeup sequence to the camera's
+  /// wakeup GATT characteristic so a powered-off camera raises its Wi-Fi AP.
+  Future<bool> triggerWifiWakeup({
+    String? serviceUuid,
+    String? characteristicUuid,
+    List<int>? payloadBytes,
+  }) async {
+    final targetService = serviceUuid ?? NikonBleUuids.smartDeviceService;
     final targetChar =
         characteristicUuid ?? NikonBleUuids.experimentalWifiControlCharacteristic;
+    final bytes = Uint8List.fromList(
+      (payloadBytes != null && payloadBytes.isNotEmpty)
+          ? payloadBytes
+          : const <int>[0x01, 0x00],
+    );
+
     if (_simulatedBle) {
       _appendLog(
         direction: 'TX',
         uuid: targetChar,
-        payload: Uint8List.fromList([0x01, 0x00]),
+        payload: bytes,
         note: 'BLE Wi-Fi high-speed wakeup pulse sent',
       );
       notifyListeners();
-      return;
+      return true;
     }
-    if (_connected) {
-      await _native.bleTriggerWifiWakeup(characteristicUuid: targetChar);
+
+    if (!_connected) {
+      return false;
     }
+
+    var ok = await _native.bleWriteCharacteristic(
+      serviceUuid: targetService,
+      characteristicUuid: targetChar,
+      bytes: bytes,
+    );
+    if (!ok) {
+      ok = await _native.bleTriggerWifiWakeup(characteristicUuid: targetChar);
+    }
+    _appendLog(
+      direction: 'TX',
+      uuid: targetChar,
+      payload: bytes,
+      note: ok
+          ? 'BLE Wi-Fi high-speed wakeup pulse sent'
+          : 'BLE Wi-Fi wakeup write did not acknowledge',
+    );
+    notifyListeners();
+    return ok;
+  }
+
+  /// Writes the brand-specific remote sleep payload over BLE so the camera
+  /// shuts down its Wi-Fi radio and returns to low-energy standby.
+  Future<bool> triggerRemoteSleep({
+    String? serviceUuid,
+    String? characteristicUuid,
+    List<int>? payloadBytes,
+  }) async {
+    final targetService = serviceUuid ?? NikonBleUuids.smartDeviceService;
+    final targetChar =
+        characteristicUuid ?? NikonBleUuids.experimentalWifiControlCharacteristic;
+    final bytes = Uint8List.fromList(
+      (payloadBytes != null && payloadBytes.isNotEmpty)
+          ? payloadBytes
+          : const <int>[0x00, 0x00],
+    );
+
+    if (_simulatedBle) {
+      _appendLog(
+        direction: 'TX',
+        uuid: targetChar,
+        payload: bytes,
+        note: 'Returned camera Wi-Fi radio to power-off BLE standby',
+      );
+      notifyListeners();
+      return true;
+    }
+
+    if (!_connected) {
+      return false;
+    }
+
+    final ok = await _native.bleWriteCharacteristic(
+      serviceUuid: targetService,
+      characteristicUuid: targetChar,
+      bytes: bytes,
+    );
+    _appendLog(
+      direction: 'TX',
+      uuid: targetChar,
+      payload: bytes,
+      note: ok
+          ? 'Returned camera Wi-Fi radio to power-off BLE standby'
+          : 'BLE remote sleep write did not acknowledge',
+    );
+    notifyListeners();
+    return ok;
   }
 
   void recordCompanionSleep(CameraBrand brand) {
+    final profile = PowerOffWakeupCatalog.forBrand(brand);
+    final payload = profile.sleepPayloadBytes.isNotEmpty
+        ? Uint8List.fromList(profile.sleepPayloadBytes)
+        : Uint8List.fromList(const <int>[0x00, 0x00]);
     _appendLog(
       direction: 'TX',
-      uuid: PowerOffWakeupCatalog.forBrand(brand).wakeupCharacteristicUuid,
-      payload: Uint8List.fromList([0x00, 0x00]),
+      uuid: profile.wakeupCharacteristicUuid,
+      payload: payload,
       note: 'Returned ${brand.englishName} Wi-Fi radio to power-off BLE standby',
     );
     notifyListeners();
