@@ -5,10 +5,11 @@ import Foundation
 /// Generic CoreBluetooth + CoreLocation companion bridge supporting multi-brand
 /// camera GATT services (e.g. Nikon `0xDE00`, Canon `0x00020000`, Sony `0xCC00`).
 final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, CLLocationManagerDelegate {
-    private static let defaultWifiControlUuid = "00002003-3dd4-4255-8d62-6dc7b9bd5561"
+    private static let defaultWifiControlUuid = "00002005-3dd4-4255-8d62-6dc7b9bd5561"
     private static let nikonCompanyId = 0x0399
     private static let sonyCompanyId = 0x012D
     private static let canonCompanyId = 0x01A9
+    private static let gattOpTimeoutSeconds: TimeInterval = 8.0
 
     private let emitEvent: ([String: Any]) -> Void
     private lazy var central = CBCentralManager(delegate: self, queue: nil)
@@ -17,13 +18,14 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     private var discovered: [String: CBPeripheral] = [:]
     private var connectedPeripheral: CBPeripheral?
     private var targetServiceFilter: CBUUID?
+    private var pendingScanRequested = false
     private var characteristicsByUuid: [String: CBCharacteristic] = [:]
     private var pendingConnectCompletion: ((Bool) -> Void)?
     private var pendingServiceDiscoveryCount = 0
     private var serviceDiscoveryHadError = false
-    private var pendingReadCompletions: [String: (Data?) -> Void] = [:]
-    private var pendingWriteCompletions: [String: [(Bool) -> Void]] = [:]
-    private var pendingNotifyCompletions: [String: (Bool) -> Void] = [:]
+    private var pendingReadCompletions: [String: (completion: (Data?) -> Void, timer: DispatchWorkItem)] = [:]
+    private var pendingWriteCompletions: [String: [(completion: (Bool) -> Void, timer: DispatchWorkItem)]] = [:]
+    private var pendingNotifyCompletions: [String: (completion: (Bool) -> Void, timer: DispatchWorkItem)] = [:]
     private var gpsSyncEnabled = false
 
     init(emitEvent: @escaping ([String: Any]) -> Void) {
@@ -36,20 +38,32 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     func startScan(serviceUuid: String?) {
         _ = central
         targetServiceFilter = serviceUuid.flatMap { $0.isEmpty ? nil : CBUUID(string: $0) }
+        pendingScanRequested = true
         if central.state == .poweredOn {
-            let services = targetServiceFilter.map { [$0] }
-            central.scanForPeripherals(withServices: services, options: [
+            // Do not pass withServices so Nikon 0x0399 / Sony 0x012D / Canon 0x01A9
+            // standby manufacturer-data advertisements are never hardware-filtered out.
+            central.scanForPeripherals(withServices: nil, options: [
                 CBCentralManagerScanOptionAllowDuplicatesKey: false,
             ])
         }
     }
 
     func stopScan() {
-        central.stopScan()
+        pendingScanRequested = false
+        if central.state == .poweredOn {
+            central.stopScan()
+        }
     }
 
     func connect(deviceId: String, serviceUuid: String?, completion: @escaping (Bool) -> Void) {
-        guard let peripheral = discovered[deviceId] else {
+        var resolvedPeripheral = discovered[deviceId]
+        if resolvedPeripheral == nil, let uuid = UUID(uuidString: deviceId) {
+            if let retrieved = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+                discovered[deviceId] = retrieved
+                resolvedPeripheral = retrieved
+            }
+        }
+        guard let peripheral = resolvedPeripheral else {
             completion(false)
             return
         }
@@ -86,9 +100,18 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
             completion(false)
             return
         }
-        let prev = pendingNotifyCompletions.removeValue(forKey: key)
-        prev?(false)
-        pendingNotifyCompletions[key] = completion
+        if let prev = pendingNotifyCompletions.removeValue(forKey: key) {
+            prev.timer.cancel()
+            prev.completion(false)
+        }
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if let timedOut = self.pendingNotifyCompletions.removeValue(forKey: key) {
+                timedOut.completion(false)
+            }
+        }
+        pendingNotifyCompletions[key] = (completion: completion, timer: timeoutWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.gattOpTimeoutSeconds, execute: timeoutWork)
         peripheral.setNotifyValue(true, for: ch)
     }
 
@@ -114,7 +137,19 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
             "note": "Write dispatched (\(data.count) bytes)",
         ])
         if writeType == .withResponse {
-            pendingWriteCompletions[key, default: []].append(completion)
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                guard var queue = self.pendingWriteCompletions[key], !queue.isEmpty else { return }
+                let head = queue.removeFirst()
+                if queue.isEmpty {
+                    self.pendingWriteCompletions.removeValue(forKey: key)
+                } else {
+                    self.pendingWriteCompletions[key] = queue
+                }
+                head.completion(false)
+            }
+            pendingWriteCompletions[key, default: []].append((completion: completion, timer: timeoutWork))
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.gattOpTimeoutSeconds, execute: timeoutWork)
             peripheral.writeValue(data, for: ch, type: .withResponse)
         } else {
             peripheral.writeValue(data, for: ch, type: .withoutResponse)
@@ -134,9 +169,18 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
             completion(nil)
             return
         }
-        let prev = pendingReadCompletions.removeValue(forKey: key)
-        prev?(nil)
-        pendingReadCompletions[key] = completion
+        if let prev = pendingReadCompletions.removeValue(forKey: key) {
+            prev.timer.cancel()
+            prev.completion(nil)
+        }
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if let timedOut = self.pendingReadCompletions.removeValue(forKey: key) {
+                timedOut.completion(nil)
+            }
+        }
+        pendingReadCompletions[key] = (completion: completion, timer: timeoutWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.gattOpTimeoutSeconds, execute: timeoutWork)
         peripheral.readValue(for: ch)
     }
 
@@ -157,11 +201,7 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     ) {
         let targetUuid = (characteristicUuid?.isEmpty == false ? characteristicUuid : nil)
             ?? Self.defaultWifiControlUuid
-        let payload = data ?? Data([0x01, 0x00])
-        if payload.isEmpty {
-            completion(false)
-            return
-        }
+        let payload = (data?.isEmpty == false ? data : nil) ?? Data([0x01])
         writeCharacteristic(
             serviceUuid: "",
             characteristicUuid: targetUuid,
@@ -175,6 +215,11 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         if central.state == .poweredOn {
             emitEvent(["type": "ble_state", "state": "poweredOn"])
+            if pendingScanRequested {
+                central.scanForPeripherals(withServices: nil, options: [
+                    CBCentralManagerScanOptionAllowDuplicatesKey: false,
+                ])
+            }
         }
     }
 
@@ -239,8 +284,9 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         connectedPeripheral = peripheral
-        let services = targetServiceFilter.map { [$0] }
-        peripheral.discoverServices(services)
+        // Discover all services so Canon dual services (00010000 handshake + 00020000 Wi-Fi)
+        // and Nikon/Sony services are all available regardless of targetServiceFilter.
+        peripheral.discoverServices(nil)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
@@ -310,8 +356,9 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
                 "note": "CCCD enabled",
             ])
         }
-        if let cb = pendingNotifyCompletions.removeValue(forKey: key) {
-            cb(ok)
+        if let entry = pendingNotifyCompletions.removeValue(forKey: key) {
+            entry.timer.cancel()
+            entry.completion(ok)
         }
     }
 
@@ -326,13 +373,14 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
             "note": ok ? "Write completed" : "Write failed: \(error?.localizedDescription ?? "error")",
         ])
         if var queue = pendingWriteCompletions[key], !queue.isEmpty {
-            let cb = queue.removeFirst()
+            let entry = queue.removeFirst()
+            entry.timer.cancel()
             if queue.isEmpty {
                 pendingWriteCompletions.removeValue(forKey: key)
             } else {
                 pendingWriteCompletions[key] = queue
             }
-            cb(ok)
+            entry.completion(ok)
         }
     }
 
@@ -349,8 +397,9 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
                 "note": "Characteristic value updated",
             ])
         }
-        if let cb = pendingReadCompletions.removeValue(forKey: key) {
-            cb(error == nil ? data : nil)
+        if let entry = pendingReadCompletions.removeValue(forKey: key) {
+            entry.timer.cancel()
+            entry.completion(error == nil ? data : nil)
         } else if error == nil, data != nil {
             emitEvent([
                 "type": "ble_characteristic_changed",
@@ -382,22 +431,25 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
 
         let reads = pendingReadCompletions
         pendingReadCompletions.removeAll()
-        for (_, cb) in reads {
-            cb(nil)
+        for (_, entry) in reads {
+            entry.timer.cancel()
+            entry.completion(nil)
         }
 
         let writes = pendingWriteCompletions
         pendingWriteCompletions.removeAll()
         for (_, list) in writes {
-            for cb in list {
-                cb(false)
+            for entry in list {
+                entry.timer.cancel()
+                entry.completion(false)
             }
         }
 
         let notifies = pendingNotifyCompletions
         pendingNotifyCompletions.removeAll()
-        for (_, cb) in notifies {
-            cb(false)
+        for (_, entry) in notifies {
+            entry.timer.cancel()
+            entry.completion(false)
         }
     }
 

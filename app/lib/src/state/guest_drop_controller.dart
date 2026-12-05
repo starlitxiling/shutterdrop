@@ -70,6 +70,7 @@ class GuestDropController extends ChangeNotifier {
   CloudDropUploadResult? _cloudSession;
 
   List<GuestDropPhoto> _activePhotos = const <GuestDropPhoto>[];
+  List<GuestDropPhoto> _pendingFallbackPhotos = const <GuestDropPhoto>[];
   List<GuestDropShareLink> _activePhotoLinks = const <GuestDropShareLink>[];
   int _activePhotoLinkIndex = 0;
   String? _activeToken;
@@ -249,6 +250,7 @@ class GuestDropController extends ChangeNotifier {
     _mode = mode;
     if (mode == GuestDropMode.cloudRelay) {
       _showWifiQr = false;
+      _pendingFallbackPhotos = const <GuestDropPhoto>[];
     }
     _lastError = null;
     _lastFailureReason = null;
@@ -256,7 +258,8 @@ class GuestDropController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> disconnectCameraWifiAndSwitchToHotspot() async {
+  Future<bool> disconnectCameraWifiAndSwitchToHotspot() async {
+    final preserved = List<GuestDropPhoto>.from(_pendingFallbackPhotos);
     try {
       await _native.unbindCameraWifi();
     } on Object catch (e) {
@@ -266,9 +269,23 @@ class GuestDropController extends ChangeNotifier {
     _lastError = null;
     _lastFailureReason = null;
     _vpnActiveOnFailure = false;
-    _statusNote = '已断开相机 Wi-Fi，已切换为「离线热点直传」：请打开手机个人热点后点击「生成取图码」';
     await refreshNetworkHealth(isOnCameraWifi: false);
+
+    if (preserved.isNotEmpty) {
+      String? freshIp;
+      if (!kIsWeb) {
+        try {
+          freshIp = await _native.getLocalIpAddress();
+        } on Object {
+          freshIp = null;
+        }
+      }
+      return startDropFromPhotos(preserved, advertisedIp: freshIp);
+    }
+
+    _statusNote = '已断开相机 Wi-Fi，已切换为「离线热点直传」：请打开手机个人热点后点击「生成取图码」';
     _safeNotify();
+    return false;
   }
 
   Future<bool> openVpnSettings() async {
@@ -449,6 +466,8 @@ class GuestDropController extends ChangeNotifier {
       return await startDropFromPhotos(
         prepared,
         advertisedIp: freshIp,
+        requireCellularRoute:
+            cam.connectionKind == CameraConnectionKind.wifiPtpIp,
       );
     } on CloudDropUploadException catch (e) {
       _lastError = e.message;
@@ -542,8 +561,10 @@ class GuestDropController extends ChangeNotifier {
   Future<bool> startDropFromPhotos(
     List<GuestDropPhoto> photos, {
     String? advertisedIp,
+    bool requireCellularRoute = false,
   }) async {
     if (photos.isEmpty) return false;
+    final preparedCopy = List<GuestDropPhoto>.from(photos);
     await destroySession();
 
     _isBusy = true;
@@ -553,7 +574,7 @@ class GuestDropController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      _activePhotos = List<GuestDropPhoto>.from(photos);
+      _activePhotos = preparedCopy;
       _activePhotoLinks = const <GuestDropShareLink>[];
       _activePhotoLinkIndex = 0;
       _visitorCount = 0;
@@ -613,11 +634,18 @@ class GuestDropController extends ChangeNotifier {
           );
         }
 
+        var cellularBound = false;
         if (!kIsWeb) {
           try {
-            await _native.bindToCellularInternet();
+            cellularBound = await _native.bindToCellularInternet();
           } on Object catch (e) {
             debugPrint('ShutterDrop bindToCellularInternet failed: $e');
+          }
+          if (!cellularBound && requireCellularRoute) {
+            throw const CloudDropUploadException(
+              '当前设备连接着无外网的相机 Wi-Fi，且未检测到可用的 5G / 蜂窝移动网络，无法经 5G 云快传。请改用「附近互传 / 系统分享」，或「断开相机 Wi-Fi，改开热点扫码」。',
+              reason: CloudDropFailureReason.noCellularOrInternet,
+            );
           }
         }
         late final CloudDropUploadResult relayRes;
@@ -629,7 +657,7 @@ class GuestDropController extends ChangeNotifier {
             ttlMinutes: _ttlMinutes,
           );
         } finally {
-          if (!kIsWeb) {
+          if (!kIsWeb && cellularBound) {
             try {
               await _native.unbindCellularInternet();
             } on Object catch (e) {
@@ -656,6 +684,7 @@ class GuestDropController extends ChangeNotifier {
         }
       }
 
+      _pendingFallbackPhotos = const <GuestDropPhoto>[];
       return true;
     } on CloudDropUploadException catch (e) {
       _lastError = e.message;
@@ -667,6 +696,7 @@ class GuestDropController extends ChangeNotifier {
           _vpnActiveOnFailure = false;
         }
       }
+      _pendingFallbackPhotos = preparedCopy;
       _activePhotos = const [];
       _activePhotoLinks = const [];
       _activePhotoLinkIndex = 0;
@@ -677,6 +707,7 @@ class GuestDropController extends ChangeNotifier {
     } catch (e) {
       _lastError = '$e';
       _lastFailureReason = CloudDropFailureReason.unknown;
+      _pendingFallbackPhotos = preparedCopy;
       _activePhotos = const [];
       _activePhotoLinks = const [];
       _activePhotoLinkIndex = 0;
@@ -724,6 +755,7 @@ class GuestDropController extends ChangeNotifier {
     _cloudSession = null;
 
     _activePhotos = const [];
+    _pendingFallbackPhotos = const [];
     _activePhotoLinks = const [];
     _activePhotoLinkIndex = 0;
     _activeToken = null;

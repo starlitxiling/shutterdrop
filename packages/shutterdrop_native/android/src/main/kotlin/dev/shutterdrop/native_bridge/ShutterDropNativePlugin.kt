@@ -55,6 +55,7 @@ class ShutterDropNativePlugin :
         private const val BLE_PERMISSION_REQ_CODE = 42092
         private const val LOCATION_PERMISSION_REQ_CODE = 42093
         private const val LOCAL_MEDIA_PICK_REQ_CODE = 42094
+        private const val MEDIA_LOCATION_PERMISSION_REQ_CODE = 42095
         private const val MAX_TEXT_FILE_BYTES = 8 * 1024 * 1024
         internal const val MAX_LOCAL_MEDIA_FILE_BYTES = 512L * 1024L * 1024L
         internal const val FILE_COPY_BUFFER_BYTES = 256 * 1024
@@ -642,6 +643,24 @@ class ShutterDropNativePlugin :
                 }
                 val preferGallery = call.argument<Boolean>("preferGallery") ?: true
                 pendingLocalMediaPickResult = result
+                val needsMediaLocPerm = preferGallery &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.ACCESS_MEDIA_LOCATION,
+                    ) != PackageManager.PERMISSION_GRANTED
+                if (needsMediaLocPerm) {
+                    try {
+                        ActivityCompat.requestPermissions(
+                            currentActivity,
+                            arrayOf(Manifest.permission.ACCESS_MEDIA_LOCATION),
+                            MEDIA_LOCATION_PERMISSION_REQ_CODE,
+                        )
+                        return
+                    } catch (_: Exception) {
+                        // Degrade gracefully and launch gallery picker below.
+                    }
+                }
                 val launched = launchLocalMediaPicker(currentActivity, preferGallery)
                 if (!launched) {
                     pendingLocalMediaPickResult = null
@@ -699,6 +718,19 @@ class ShutterDropNativePlugin :
         permissions: Array<out String>,
         grantResults: IntArray,
     ): Boolean {
+        if (requestCode == MEDIA_LOCATION_PERMISSION_REQ_CODE) {
+            val currentActivity = activity
+            val pending = pendingLocalMediaPickResult
+            if (pending != null) {
+                val launched = currentActivity != null &&
+                    launchLocalMediaPicker(currentActivity, preferGallery = true)
+                if (!launched) {
+                    pendingLocalMediaPickResult = null
+                    pending.success(null)
+                }
+            }
+            return true
+        }
         if (requestCode != BLE_PERMISSION_REQ_CODE && requestCode != LOCATION_PERMISSION_REQ_CODE) {
             return false
         }
@@ -738,7 +770,25 @@ class ShutterDropNativePlugin :
                     val targetFile = File(cacheDir, "${uniquePrefix}_$filename")
                     outFile = targetFile
 
-                    val writtenBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                    val openUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        try {
+                            MediaStore.setRequireOriginal(uri)
+                        } catch (_: Exception) {
+                            uri
+                        }
+                    } else {
+                        uri
+                    }
+                    val inputStream = try {
+                        context.contentResolver.openInputStream(openUri)
+                    } catch (_: SecurityException) {
+                        if (openUri !== uri) {
+                            context.contentResolver.openInputStream(uri)
+                        } else {
+                            null
+                        }
+                    }
+                    val writtenBytes = inputStream?.use { input ->
                         copyStreamWithLimit(
                             input = input,
                             outputFile = targetFile,

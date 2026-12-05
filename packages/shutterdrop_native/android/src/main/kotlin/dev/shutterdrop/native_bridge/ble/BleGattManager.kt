@@ -288,6 +288,19 @@ class BleGattManager(
                 )
             } else {
                 emitBleError(status = status, operation = "discoverServices")
+                val cancelledOps: List<GattOp>
+                synchronized(gattLock) {
+                    if (activeGatt === gatt) {
+                        activeGatt = null
+                        characteristics.clear()
+                    }
+                    cancelledOps = drainPendingOpsLocked()
+                }
+                disconnectGattSafely(gatt)
+                closeGattSafely(gatt)
+                callback?.invoke(false)
+                failOps(cancelledOps)
+                return
             }
             callback?.invoke(succeeded)
             drainGattOpQueue()
@@ -872,7 +885,7 @@ class BleGattManager(
             }
             characteristicUuid.isNullOrBlank() ||
                 characteristicUuid.equals(DEFAULT_WIFI_CONTROL_UUID, ignoreCase = true) -> {
-                byteArrayOf(0x01, 0x00)
+                byteArrayOf(0x01)
             }
             else -> {
                 onResult?.invoke(false)
@@ -980,7 +993,7 @@ class BleGattManager(
         val cancelledOps: List<GattOp>
         var shouldEmitDisconnected = false
         synchronized(gattLock) {
-            if (activeGatt === gatt || activeGatt == null) {
+            if (activeGatt === gatt) {
                 activeGatt = null
                 characteristics.clear()
                 connectInProgress = false
@@ -1115,13 +1128,22 @@ class BleGattManager(
                 is GattOp.EnableSubscription -> writeCccdDescriptor(gatt, op.characteristic, op.enableValue)
                 is GattOp.ReadCharacteristic -> gatt.readCharacteristic(op.characteristic)
                 is GattOp.WriteCharacteristic -> {
+                    val props = op.characteristic.properties
+                    val writeType = if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE) == 0 &&
+                        (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+                    ) {
+                        BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    } else {
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         gatt.writeCharacteristic(
                             op.characteristic,
                             op.bytes,
-                            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+                            writeType,
                         ) == BluetoothGatt.GATT_SUCCESS
                     } else {
+                        op.characteristic.writeType = writeType
                         @Suppress("DEPRECATION")
                         op.characteristic.value = op.bytes
                         @Suppress("DEPRECATION")
@@ -1252,7 +1274,7 @@ class BleGattManager(
     }
 
     companion object {
-        const val DEFAULT_WIFI_CONTROL_UUID = "00002003-3dd4-4255-8d62-6dc7b9bd5561"
+        const val DEFAULT_WIFI_CONTROL_UUID = "00002005-3dd4-4255-8d62-6dc7b9bd5561"
         const val NIKON_AUTH_CHAR_UUID = "00002000-3dd4-4255-8d62-6dc7b9bd5561"
         const val NIKON_WAKEUP_CHAR_UUID = "00002005-3dd4-4255-8d62-6dc7b9bd5561"
         const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"

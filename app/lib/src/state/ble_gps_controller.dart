@@ -357,6 +357,17 @@ class BleGpsController extends ChangeNotifier {
     _bufferedCharNotifications.removeWhere((n) => n.uuid == normalized);
   }
 
+  void _cancelWaitersFor(String uuid) {
+    final normalized = uuid.trim().toLowerCase();
+    for (var i = _pendingCharWaiters.length - 1; i >= 0; i--) {
+      final w = _pendingCharWaiters[i];
+      if (w.uuid == normalized) {
+        w.timer.cancel();
+        _pendingCharWaiters.removeAt(i);
+      }
+    }
+  }
+
   /// Registers a one-shot awaitable waiter for `ble_characteristic_changed` on
   /// [characteristicUuid]. Call before triggering a write when awaiting an
   /// immediate indication/notification so events are never missed.
@@ -789,9 +800,8 @@ class BleGpsController extends ChangeNotifier {
       bytes: stage1,
     );
     if (!wroteStage1) {
-      _pendingCharWaiters.removeWhere(
-        (w) => w.uuid == NikonBleUuids.pairCharacteristic.toLowerCase(),
-      );
+      stage2Future.ignore();
+      _cancelWaitersFor(NikonBleUuids.pairCharacteristic);
       return (
         authenticated: false,
         clientDeviceId: clientDeviceId,
@@ -820,9 +830,8 @@ class BleGpsController extends ChangeNotifier {
       bytes: stage3.stage3Frame,
     );
     if (!wroteStage3) {
-      _pendingCharWaiters.removeWhere(
-        (w) => w.uuid == NikonBleUuids.pairCharacteristic.toLowerCase(),
-      );
+      stage4Future.ignore();
+      _cancelWaitersFor(NikonBleUuids.pairCharacteristic);
       return (
         authenticated: false,
         clientDeviceId: clientDeviceId,
@@ -1382,6 +1391,7 @@ class BleGpsController extends ChangeNotifier {
   /// disconnected or the brand lacks a verified sleep command.
   Future<bool> triggerRemoteSleep({
     CameraBrand? brand,
+    SavedCameraStore? savedCameras,
     String? serviceUuid,
     String? characteristicUuid,
     List<int>? payloadBytes,
@@ -1438,6 +1448,20 @@ class BleGpsController extends ChangeNotifier {
 
     if (!_connected) {
       return false;
+    }
+
+    if (resolvedBrand == CameraBrand.nikon &&
+        _nikonAuthenticatedDeviceId != _connectedDeviceId) {
+      try {
+        final authRes = await _runNikonBlowfishAuth(
+          savedCameras: savedCameras ?? _savedCameras,
+        );
+        if (!authRes.authenticated) {
+          return false;
+        }
+      } catch (_) {
+        return false;
+      }
     }
 
     final ok = await _native.bleWriteCharacteristic(

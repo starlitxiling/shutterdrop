@@ -116,6 +116,129 @@ class _StubCameraSession implements CameraSession {
   }
 }
 
+class _StubGuestDropServerHandle implements GuestDropServerHandle {
+  _StubGuestDropServerHandle()
+      : expiresAt = DateTime.now().add(const Duration(minutes: 15));
+
+  @override
+  String get token => 'LAN_TEST_TOKEN';
+  @override
+  String get shareUrl => 'http://192.168.43.1:5050/drop/LAN_TEST_TOKEN';
+  @override
+  int get port => 5050;
+  @override
+  final DateTime expiresAt;
+
+  final StreamController<GuestDropServerEvent> _events =
+      StreamController<GuestDropServerEvent>.broadcast();
+  bool _closed = false;
+
+  @override
+  Stream<GuestDropServerEvent> get events => _events.stream;
+
+  @override
+  bool get isClosed => _closed;
+
+  @override
+  Future<void> close() async {
+    _closed = true;
+    if (!_events.isClosed) {
+      await _events.close();
+    }
+  }
+}
+
+class _CountingStubCameraSession extends _StubCameraSession {
+  _CountingStubCameraSession({super.connectionKind});
+
+  int previewCalls = 0;
+
+  @override
+  Future<Uint8List?> getLargePreview(String mediaId) {
+    previewCalls++;
+    return super.getLargePreview(mediaId);
+  }
+}
+
+class _HandshakeFailOnProxyHttpOverrides extends HttpOverrides {
+  _HandshakeFailOnProxyHttpOverrides({required this.failRequestIndex});
+
+  final int failRequestIndex;
+  int proxyRequestCount = 0;
+  int directRequestCount = 0;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    final inner = super.createHttpClient(context);
+    return _HookedHttpClient(inner, this);
+  }
+}
+
+class _HookedHttpClient implements HttpClient {
+  _HookedHttpClient(this._inner, this._owner);
+
+  final HttpClient _inner;
+  final _HandshakeFailOnProxyHttpOverrides _owner;
+  bool _hasProxy = false;
+
+  @override
+  Duration? get connectionTimeout => _inner.connectionTimeout;
+
+  @override
+  set connectionTimeout(Duration? value) => _inner.connectionTimeout = value;
+
+  @override
+  bool get autoUncompress => _inner.autoUncompress;
+
+  @override
+  set autoUncompress(bool value) => _inner.autoUncompress = value;
+
+  @override
+  Duration get idleTimeout => _inner.idleTimeout;
+
+  @override
+  set idleTimeout(Duration value) => _inner.idleTimeout = value;
+
+  @override
+  int? get maxConnectionsPerHost => _inner.maxConnectionsPerHost;
+
+  @override
+  set maxConnectionsPerHost(int? value) =>
+      _inner.maxConnectionsPerHost = value;
+
+  @override
+  String? get userAgent => _inner.userAgent;
+
+  @override
+  set userAgent(String? value) => _inner.userAgent = value;
+
+  @override
+  set findProxy(String Function(Uri url)? f) {
+    _hasProxy =
+        f != null && f(Uri.parse('https://tmpfiles.org/')).contains('PROXY ');
+    // Do NOT forward proxy directive to _inner so actual TCP hits loopback HttpServer.
+  }
+
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) async {
+    if (_hasProxy) {
+      _owner.proxyRequestCount++;
+      if (_owner.proxyRequestCount == _owner.failRequestIndex) {
+        throw const HandshakeException('simulated proxy TLS interruption');
+      }
+    } else {
+      _owner.directRequestCount++;
+    }
+    return _inner.postUrl(url);
+  }
+
+  @override
+  void close({bool force = false}) => _inner.close(force: force);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -953,6 +1076,13 @@ void main() {
 
       final callOrder = <String>[];
       final gd = GuestDropController(
+        lanServerStarter: ({
+          required photos,
+          required photographerCard,
+          required ttlMinutes,
+          advertisedIp,
+        }) async =>
+            _StubGuestDropServerHandle(),
         cloudUploader: ({
           required relayBaseUrl,
           required photos,
@@ -991,6 +1121,13 @@ void main() {
     test('guards >60MB RAW batches over 5G cloud relay', () async {
       var uploadCalled = false;
       final gd = GuestDropController(
+        lanServerStarter: ({
+          required photos,
+          required photographerCard,
+          required ttlMinutes,
+          advertisedIp,
+        }) async =>
+            _StubGuestDropServerHandle(),
         cloudUploader: ({
           required relayBaseUrl,
           required photos,
@@ -1147,6 +1284,7 @@ void main() {
       var vpnOpenCalls = 0;
       nativeCallOverride = (call) async {
         if (call.method == 'isVpnActive') return true;
+        if (call.method == 'bindToCellularInternet') return true;
         if (call.method == 'openVpnSettings') {
           vpnOpenCalls++;
           return true;
@@ -1167,6 +1305,13 @@ void main() {
       addTearDown(filters.dispose);
 
       final gd = GuestDropController(
+        lanServerStarter: ({
+          required photos,
+          required photographerCard,
+          required ttlMinutes,
+          advertisedIp,
+        }) async =>
+            _StubGuestDropServerHandle(),
         cloudUploader: ({
           required relayBaseUrl,
           required photos,
@@ -1213,7 +1358,8 @@ void main() {
       expect(find.byKey(const Key('btn_fallback_nearby_share')), findsOneWidget);
       expect(find.byKey(const Key('btn_fallback_hotspot')), findsOneWidget);
 
-      // Tap '断开相机 Wi-Fi，改开热点扫码' -> calls unbindCameraWifi and switches to LAN mode
+      // Tap '断开相机 Wi-Fi，改开热点扫码' -> calls unbindCameraWifi, switches to LAN mode,
+      // and immediately starts a local QR session from preserved bytes
       recordedNativeCalls.clear();
       await tester.tap(find.byKey(const Key('btn_fallback_hotspot')));
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
@@ -1223,8 +1369,11 @@ void main() {
         isTrue,
       );
       expect(gd.mode, GuestDropMode.lanHotspot);
+      expect(gd.hasActiveSession, isTrue);
+      expect(gd.activeSessionMode, GuestDropMode.lanHotspot);
 
-      // Switch back to cloudRelay and trigger tlsOrProxyBlocked with active VPN
+      // Reset active LAN session and switch back to cloudRelay to trigger tlsOrProxyBlocked with active VPN
+      await gd.destroySession();
       gd.setMode(GuestDropMode.cloudRelay);
       modeError = CloudDropFailureReason.tlsOrProxyBlocked;
       await tester.pumpAndSettle();
@@ -1239,6 +1388,493 @@ void main() {
       await tester.tap(vpnBtn);
       await tester.pumpAndSettle();
       expect(vpnOpenCalls, 1);
+    });
+  });
+
+  group('Step I: P0/P1/P2 review polish checks', () {
+    test('rememberCamera clears stale wifiBssid when SSID switches and smartDownloadConnect ignores Body A BSSID for Body B', () async {
+      final stored = <String>[];
+      final bindCalls = <Map<Object?, Object?>>[];
+      nativeCallOverride = (call) async {
+        switch (call.method) {
+          case 'getStringList':
+            return List<String>.from(stored);
+          case 'setStringList':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            stored
+              ..clear()
+              ..addAll((args['values'] as List).map((e) => e.toString()));
+            return null;
+          case 'bindToCameraWifiDetailed':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            bindCalls.add(args);
+            return <String, Object?>{
+              'bound': true,
+              'ssid': args['ssid'],
+              'bssid': '22:33:44:55:66:77',
+              'gatewayIp': '192.168.1.1',
+            };
+          default:
+            return null;
+        }
+      };
+
+      final store = SavedCameraStore();
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'NIKON Z 5',
+          wifiSsid: 'Z_5_8002847',
+          wifiPassphrase: 'WNIKONZ5',
+          lastGatewayHost: '192.168.1.1',
+          wifiBssid: 'AA:BB:CC:DD:EE:01',
+          lastConnectedAt: DateTime(2026, 12, 5),
+        ),
+      );
+      expect(store.forBrand(CameraBrand.nikon)?.wifiBssid, 'aa:bb:cc:dd:ee:01');
+
+      // Switching body SSID without an explicit BSSID drops Body A's stale BSSID.
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'NIKON Z 8',
+          wifiSsid: 'Z_8_9999999',
+          wifiPassphrase: 'WNIKONZ8',
+          lastGatewayHost: '192.168.1.1',
+          lastConnectedAt: DateTime(2026, 12, 6),
+        ),
+      );
+      expect(store.forBrand(CameraBrand.nikon)?.wifiBssid, isNull);
+
+      // Re-seed Body A with BSSID, then override SSID with Body B in smartDownloadConnect.
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'NIKON Z 5',
+          wifiSsid: 'Z_5_8002847',
+          wifiPassphrase: 'WNIKONZ5',
+          lastGatewayHost: '192.168.1.1',
+          wifiBssid: 'AA:BB:CC:DD:EE:01',
+          lastConnectedAt: DateTime(2026, 12, 5),
+        ),
+      );
+
+      var attempts = 0;
+      final cam = CameraSessionController(
+        savedCameras: store,
+        wifiConnector: ({required protocol, required host, required port}) async {
+          attempts++;
+          if (attempts == 1) {
+            throw const SocketException('Not on wifi yet');
+          }
+          return _StubCameraSession(brand: CameraBrand.nikon);
+        },
+      );
+      addTearDown(cam.dispose);
+      final ble = BleGpsController();
+      addTearDown(ble.dispose);
+
+      final ok = await cam.smartDownloadConnect(
+        brand: CameraBrand.nikon,
+        ble: ble,
+        overrideSsid: 'Z_8_9999999',
+      );
+      expect(ok, isTrue);
+      expect(bindCalls, isNotEmpty);
+      expect(bindCalls.first.containsKey('bssid'), isFalse);
+      expect(store.forBrand(CameraBrand.nikon)?.wifiSsid, 'Z_8_9999999');
+      expect(store.forBrand(CameraBrand.nikon)?.wifiBssid, '22:33:44:55:66:77');
+    });
+
+    test('GuestDropController requireCellularRoute short-circuits no-SIM phones and hotspot fallback reuses preserved bytes without re-reading camera', () async {
+      final countingSession = _CountingStubCameraSession(
+        connectionKind: CameraConnectionKind.wifiPtpIp,
+      );
+      final cam = CameraSessionController(
+        wifiConnector: ({required protocol, required host, required port}) async =>
+            countingSession,
+      );
+      addTearDown(cam.dispose);
+      await cam.connectWifi(
+        protocol: WifiProtocol.nikonPtpIp,
+        host: '192.168.1.1',
+        port: 15740,
+      );
+
+      nativeCallOverride = (call) async {
+        if (call.method == 'bindToCellularInternet') return false;
+        if (call.method == 'getLocalIpAddress') return '192.168.43.1';
+        return null;
+      };
+
+      var uploaderCalls = 0;
+      final gd = GuestDropController(
+        lanServerStarter: ({
+          required photos,
+          required photographerCard,
+          required ttlMinutes,
+          advertisedIp,
+        }) async =>
+            _StubGuestDropServerHandle(),
+        cloudUploader: ({
+          required relayBaseUrl,
+          required photos,
+          required photographerCard,
+          required ttlMinutes,
+        }) async {
+          uploaderCalls++;
+          return CloudDropUploadResult(
+            token: 'unused',
+            shareUrl: 'https://example.com',
+            expiresAt: DateTime.now().add(const Duration(minutes: 10)),
+          );
+        },
+      );
+      addTearDown(gd.dispose);
+
+      final ok5g = await gd.startDropFromMedia(
+        items: cam.filteredMedia,
+        cam: cam,
+        filters: FilterLibraryController(),
+      );
+      expect(ok5g, isFalse);
+      expect(uploaderCalls, 0);
+      expect(gd.lastFailureReason, CloudDropFailureReason.noCellularOrInternet);
+      expect(countingSession.previewCalls, 1);
+
+      recordedNativeCalls.clear();
+      final okHotspot = await gd.disconnectCameraWifiAndSwitchToHotspot();
+      expect(okHotspot, isTrue);
+      expect(
+        recordedNativeCalls.any((c) => c.method == 'unbindCameraWifi'),
+        isTrue,
+      );
+      expect(gd.mode, GuestDropMode.lanHotspot);
+      expect(gd.hasActiveSession, isTrue);
+      expect(gd.activeSessionMode, GuestDropMode.lanHotspot);
+      expect(gd.activePhotos.length, 1);
+      expect(
+        countingSession.previewCalls,
+        1,
+        reason: 'Hotspot fallback must reuse cached bytes rather than re-reading disconnected camera',
+      );
+    });
+
+    test('uploadViaBuiltInProviders clears photoLinks across HandshakeException proxy->DIRECT retry', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      var hitCount = 0;
+      server.listen((req) async {
+        hitCount++;
+        await req.drain<void>();
+        req.response.statusCode = 200;
+        req.response.write(jsonEncode({
+          'data': {'url': 'http://127.0.0.1:${server.port}/dl/$hitCount.jpg'},
+        }));
+        await req.response.close();
+      });
+
+      final overrides = _HandshakeFailOnProxyHttpOverrides(failRequestIndex: 2);
+      final photos = [
+        GuestDropPhoto(
+          id: 'p1',
+          filename: 'A.JPG',
+          mimeType: 'image/jpeg',
+          bytes: Uint8List.fromList([1, 2, 3]),
+        ),
+        GuestDropPhoto(
+          id: 'p2',
+          filename: 'B.JPG',
+          mimeType: 'image/jpeg',
+          bytes: Uint8List.fromList([4, 5, 6]),
+        ),
+      ];
+
+      final res = await HttpOverrides.runWithHttpOverrides(
+        () => uploadViaBuiltInProviders(
+          photos,
+          providers: [
+            BuiltInCloudProvider(
+              name: 'local-test',
+              uploadUrl: 'http://127.0.0.1:${server.port}/upload',
+              kind: BuiltInCloudProviderKind.tmpfiles,
+            ),
+          ],
+          proxyLoader: () async => '127.0.0.1:7890',
+        ),
+        overrides,
+      );
+
+      expect(overrides.proxyRequestCount, 2);
+      expect(overrides.directRequestCount, 2);
+      expect(res.photoLinks.length, 2);
+    });
+
+    test('BleGpsController cancels stage waiters immediately when bleWriteCharacteristic fails', () async {
+      var failOnByte = 0x01;
+      nativeCallOverride = (call) async {
+        switch (call.method) {
+          case 'bleConnect':
+            return true;
+          case 'bleEnableSubscription':
+            return true;
+          case 'bleWriteCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            final raw = args['bytes'] as Uint8List;
+            if (uuid == NikonBleUuids.pairCharacteristic &&
+                raw.isNotEmpty &&
+                raw[0] == failOnByte) {
+              return false;
+            }
+            if (uuid == NikonBleUuids.pairCharacteristic && raw[0] == 0x01) {
+              final camTs8 = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+              final ourView = ByteData.sublistView(raw, 1, 9);
+              final camView = ByteData.sublistView(camTs8);
+              const saltIdx = 2;
+              final salt = NikonBlowfishMac.salts[saltIdx];
+              final mac = NikonBlowfishMac.hashWords([
+                salt.left,
+                salt.right,
+                camView.getUint32(0, Endian.big),
+                camView.getUint32(4, Endian.big),
+                ourView.getUint32(0, Endian.big),
+                ourView.getUint32(4, Endian.big),
+              ]);
+              final stage2 = Uint8List(17);
+              stage2[0] = 0x02;
+              stage2.setRange(1, 9, camTs8);
+              ByteData.sublistView(stage2).setUint32(9, mac.left, Endian.big);
+              ByteData.sublistView(stage2).setUint32(13, mac.right, Endian.big);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage2,
+                });
+              });
+            }
+            return true;
+          default:
+            return null;
+        }
+      };
+
+      final ble = BleGpsController();
+      addTearDown(ble.dispose);
+      ble.init();
+
+      expect(
+        await ble.connectByDeviceId('N1:00:00:00:00:01', deviceName: 'Z 5_1'),
+        isTrue,
+      );
+      final failStage1 = await ble
+          .wakeupCameraWifi(brand: CameraBrand.nikon)
+          .timeout(const Duration(seconds: 2));
+      expect(failStage1.succeeded, isFalse);
+
+      failOnByte = 0x03;
+      final failStage3 = await ble
+          .wakeupCameraWifi(brand: CameraBrand.nikon)
+          .timeout(const Duration(seconds: 2));
+      expect(failStage3.succeeded, isFalse);
+    });
+
+    test('sleepBackAndDisconnect runs Nikon Blowfish auth on reconnect before [0x80] and disconnects timed-out GATT handles', () async {
+      final stored = <String>[];
+      final writes = <({String uuid, Uint8List bytes})>[];
+      var hangBleConnect = false;
+
+      nativeCallOverride = (call) async {
+        switch (call.method) {
+          case 'getStringList':
+            return List<String>.from(stored);
+          case 'setStringList':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            stored
+              ..clear()
+              ..addAll((args['values'] as List).map((e) => e.toString()));
+            return null;
+          case 'bleConnect':
+            if (hangBleConnect) {
+              await Future<void>.delayed(const Duration(milliseconds: 4200));
+            }
+            return true;
+          case 'bleEnableSubscription':
+            return true;
+          case 'bleWriteCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            final copy = Uint8List.fromList(args['bytes'] as Uint8List);
+            writes.add((uuid: uuid, bytes: copy));
+            if (uuid == NikonBleUuids.pairCharacteristic && copy[0] == 0x01) {
+              final camTs8 = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+              final ourView = ByteData.sublistView(copy, 1, 9);
+              final camView = ByteData.sublistView(camTs8);
+              const saltIdx = 2;
+              final salt = NikonBlowfishMac.salts[saltIdx];
+              final mac = NikonBlowfishMac.hashWords([
+                salt.left,
+                salt.right,
+                camView.getUint32(0, Endian.big),
+                camView.getUint32(4, Endian.big),
+                ourView.getUint32(0, Endian.big),
+                ourView.getUint32(4, Endian.big),
+              ]);
+              final stage2 = Uint8List(17);
+              stage2[0] = 0x02;
+              stage2.setRange(1, 9, camTs8);
+              ByteData.sublistView(stage2).setUint32(9, mac.left, Endian.big);
+              ByteData.sublistView(stage2).setUint32(13, mac.right, Endian.big);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage2,
+                });
+              });
+            } else if (uuid == NikonBleUuids.pairCharacteristic &&
+                copy[0] == 0x03) {
+              final stage4 = Uint8List(17);
+              stage4[0] = 0x04;
+              stage4.setRange(1, 9, [1, 2, 3, 4, 5, 6, 7, 8]);
+              stage4.setRange(9, 17, [...ascii.encode('8002847'), 0x00]);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage4,
+                });
+              });
+            }
+            return true;
+          default:
+            return null;
+        }
+      };
+
+      final store = SavedCameraStore();
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'NIKON Z 5',
+          wifiSsid: 'Z_5_8002847',
+          wifiPassphrase: 'WNIKONZ5',
+          lastGatewayHost: '192.168.1.1',
+          bleDeviceId: 'AA:BB:CC:DD:EE:11',
+          bleDeviceName: 'Z 5_8002847',
+          bleClientDeviceId: 0x11223344,
+          bleClientNonce: 0x55667788,
+          lastConnectedAt: DateTime(2026, 12, 6),
+        ),
+      );
+
+      final cam = CameraSessionController(
+        savedCameras: store,
+        simulatorStarter: (brand) async => _StubCameraSession(brand: brand),
+      );
+      addTearDown(cam.dispose);
+      final ble = BleGpsController();
+      addTearDown(ble.dispose);
+      ble.init();
+
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+      await cam.sleepBackAndDisconnect(ble: ble);
+
+      expect(cam.lastSleepNotice, contains('已发送远程休眠指令'));
+      final pairStages = writes
+          .where((w) => w.uuid == NikonBleUuids.pairCharacteristic)
+          .map((w) => w.bytes[0])
+          .toList();
+      expect(pairStages, [0x01, 0x03]);
+      final sleepIdx = writes.indexWhere(
+        (w) =>
+            w.uuid == NikonBleUuids.connectionEstablishmentCharacteristic &&
+            w.bytes.length == 1 &&
+            w.bytes[0] == 0x80,
+      );
+      final stage3Idx = writes.lastIndexWhere(
+        (w) => w.uuid == NikonBleUuids.pairCharacteristic && w.bytes[0] == 0x03,
+      );
+      expect(sleepIdx, greaterThan(stage3Idx));
+
+      // Reconnect timeout (>4s) must clean up GATT handle via bleDisconnect
+      await ble.disconnect();
+      recordedNativeCalls.clear();
+      hangBleConnect = true;
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+      await cam.sleepBackAndDisconnect(ble: ble);
+      expect(
+        recordedNativeCalls.any((c) => c.method == 'bleDisconnect'),
+        isTrue,
+      );
+    });
+
+    test('VPN fast-reset guard ignores Network is unreachable / No route to host', () async {
+      Object errorToThrow = const SocketException(
+        'Network is unreachable',
+        osError: OSError('Network is unreachable', 101),
+      );
+      nativeCallOverride = (call) async {
+        if (call.method == 'isVpnActive') return true;
+        if (call.method == 'bindToCameraWifiDetailed') {
+          return <String, Object?>{
+            'bound': true,
+            'ssid': 'Z_5_8002847',
+            'gatewayIp': '192.168.1.1',
+          };
+        }
+        return null;
+      };
+
+      final cam = CameraSessionController(
+        wifiConnector: ({required protocol, required host, required port}) async {
+          throw errorToThrow;
+        },
+      );
+      addTearDown(cam.dispose);
+
+      expect(
+        await cam.connectWifi(
+          protocol: WifiProtocol.nikonPtpIp,
+          host: '192.168.1.1',
+          port: 15740,
+          bindOsWifi: true,
+          ssid: 'Z_5_8002847',
+          passphrase: 'WNIKONZ5',
+        ),
+        isFalse,
+      );
+      expect(cam.vpnHijackDetected, isFalse);
+
+      errorToThrow = const SocketException(
+        'No route to host',
+        osError: OSError('No route to host', 113),
+      );
+      expect(
+        await cam.connectWifi(
+          protocol: WifiProtocol.nikonPtpIp,
+          host: '192.168.1.1',
+          port: 15740,
+          bindOsWifi: true,
+          ssid: 'Z_5_8002847',
+          passphrase: 'WNIKONZ5',
+        ),
+        isFalse,
+      );
+      expect(cam.vpnHijackDetected, isFalse);
+
+      errorToThrow = const SocketException('Connection reset by peer');
+      final res = await cam.connectWifi(
+        protocol: WifiProtocol.nikonPtpIp,
+        host: '192.168.1.1',
+        port: 15740,
+        bindOsWifi: true,
+        ssid: 'Z_5_8002847',
+        passphrase: 'WNIKONZ5',
+      );
+      expect(res, isFalse);
+      expect(cam.vpnHijackDetected, isTrue);
     });
   });
 

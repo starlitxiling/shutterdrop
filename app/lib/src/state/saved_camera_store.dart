@@ -220,6 +220,12 @@ class SavedCameraStore extends ChangeNotifier {
     final existing = _byBrand[profile.brand];
     final normalizedIncomingBssid =
         SavedCameraProfile.normalizeWifiBssid(profile.wifiBssid);
+    final incomingSsid = profile.wifiSsid.trim();
+    final existingSsid = existing?.wifiSsid.trim() ?? '';
+    final ssidChanged = existing != null &&
+        incomingSsid.isNotEmpty &&
+        existingSsid.isNotEmpty &&
+        incomingSsid != existingSsid;
     final merged = existing == null
         ? profile.copyWith(
             wifiBssid: normalizedIncomingBssid,
@@ -230,8 +236,8 @@ class SavedCameraStore extends ChangeNotifier {
             displayName: profile.displayName.trim().isNotEmpty
                 ? profile.displayName.trim()
                 : existing.displayName,
-            wifiSsid: profile.wifiSsid.trim().isNotEmpty
-                ? profile.wifiSsid.trim()
+            wifiSsid: incomingSsid.isNotEmpty
+                ? incomingSsid
                 : existing.wifiSsid,
             wifiPassphrase:
                 (overwriteEmptyPassphrase || profile.wifiPassphrase.isNotEmpty)
@@ -241,7 +247,9 @@ class SavedCameraStore extends ChangeNotifier {
                 ? profile.lastGatewayHost.trim()
                 : existing.lastGatewayHost,
             wifiBssid: normalizedIncomingBssid ??
-                SavedCameraProfile.normalizeWifiBssid(existing.wifiBssid),
+                (ssidChanged
+                    ? null
+                    : SavedCameraProfile.normalizeWifiBssid(existing.wifiBssid)),
             bleDeviceId: (profile.bleDeviceId != null &&
                     profile.bleDeviceId!.trim().isNotEmpty)
                 ? profile.bleDeviceId!.trim()

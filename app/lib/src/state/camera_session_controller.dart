@@ -368,8 +368,34 @@ class CameraSessionController extends ChangeNotifier {
       '检测到手机 VPN / 代理（如 FlClash）正在劫持相机内网路由，导致 PTP/IP 握手被立即重置。'
       '请在 VPN 访问控制中排除 ShutterDrop，或先关闭 VPN 后重试，也可改用 USB-C 数据线直连。';
 
-  Future<bool> _detectVpnHijackOnFastReset(Duration elapsed) async {
-    if (elapsed >= const Duration(milliseconds: 500)) {
+  static String? _matchingSavedBssid(
+    SavedCameraProfile? saved,
+    String targetSsid,
+  ) {
+    if (saved == null) return null;
+    final cleanTarget = targetSsid.trim();
+    if (cleanTarget.isEmpty || saved.wifiSsid.trim() != cleanTarget) {
+      return null;
+    }
+    return saved.wifiBssid;
+  }
+
+  static bool _isUnreachableRouteError(Object error) {
+    final lower = error.toString().toLowerCase();
+    return lower.contains('network is unreachable') ||
+        lower.contains('no route to host') ||
+        lower.contains('errno = 101') ||
+        lower.contains('errno = 113') ||
+        lower.contains('enetunreach') ||
+        lower.contains('ehostunreach');
+  }
+
+  Future<bool> _detectVpnHijackOnFastReset(
+    Duration elapsed,
+    Object error,
+  ) async {
+    if (elapsed >= const Duration(milliseconds: 500) ||
+        _isUnreachableRouteError(error)) {
       return false;
     }
     try {
@@ -479,7 +505,7 @@ class CameraSessionController extends ChangeNotifier {
       _lastProbeElapsed = sw.elapsed;
       _lastWifiProbeError = _summarizeConnectError(e);
       if (checkVpnOnFastFailure) {
-        await _detectVpnHijackOnFastReset(_lastProbeElapsed);
+        await _detectVpnHijackOnFastReset(_lastProbeElapsed, e);
       }
       return null;
     }
@@ -866,7 +892,7 @@ class CameraSessionController extends ChangeNotifier {
           brand: brand,
           ssid: knownSsid,
           passphrase: preferredPass,
-          savedBssid: saved?.wifiBssid,
+          savedBssid: _matchingSavedBssid(saved, knownSsid),
         );
         if (_isConnectCancelled(gen)) {
           if (bindRes.bound) {
@@ -1224,7 +1250,7 @@ class CameraSessionController extends ChangeNotifier {
         brand: brand,
         ssid: ssid,
         passphrase: creds.passphrase,
-        savedBssid: savedForBrand?.wifiBssid,
+        savedBssid: _matchingSavedBssid(savedForBrand, ssid),
       );
       if (_isConnectCancelled(gen)) {
         if (bindRes.bound) {
@@ -1347,7 +1373,7 @@ class CameraSessionController extends ChangeNotifier {
           brand: protocol.brand,
           ssid: ssid.trim(),
           passphrase: passphrase,
-          savedBssid: savedForBrand?.wifiBssid,
+          savedBssid: _matchingSavedBssid(savedForBrand, ssid),
         );
         if (!bindRes.bound) {
           throw StateError('无法绑定到相机 Wi-Fi "$ssid"');
@@ -1370,7 +1396,7 @@ class CameraSessionController extends ChangeNotifier {
           port: port,
         );
       } catch (e) {
-        if (wifiBound && await _detectVpnHijackOnFastReset(sw.elapsed)) {
+        if (wifiBound && await _detectVpnHijackOnFastReset(sw.elapsed, e)) {
           _statusError = _vpnHijackErrorMessage;
           await disconnect();
           return false;
@@ -1712,7 +1738,7 @@ class CameraSessionController extends ChangeNotifier {
           brand: brand,
           ssid: targetSsid,
           passphrase: targetPass,
-          savedBssid: saved?.wifiBssid,
+          savedBssid: _matchingSavedBssid(saved, targetSsid),
         );
         if (!bindRes.bound) {
           _wakeupPhase = WakeupPhase.idle;
@@ -1839,12 +1865,17 @@ class CameraSessionController extends ChangeNotifier {
                 )
                 .timeout(const Duration(seconds: 4));
           } catch (_) {
-            // Brief reconnect failed; report honestly below.
+            // Brief reconnect failed; release any half-open GATT session and
+            // report honestly below.
+            unawaited(ble.disconnect());
           }
         }
       }
       if (ble.isConnected) {
-        sleepSent = await ble.triggerRemoteSleep(brand: brand);
+        sleepSent = await ble.triggerRemoteSleep(
+          brand: brand,
+          savedCameras: _savedCameras,
+        );
       }
     }
 

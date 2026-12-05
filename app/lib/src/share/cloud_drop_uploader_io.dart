@@ -164,10 +164,13 @@ Future<T> _runWithProxyHandshakeFallback<T>({
       connectionTimeout: connectionTimeout,
       proxyAddress: useProxy ? proxyAddress : null,
     );
+    var completedCleanly = false;
     try {
-      return await action(client);
+      final result = await action(client);
+      completedCleanly = true;
+      return result;
     } finally {
-      client.close();
+      client.close(force: !completedCleanly);
     }
   }
 
@@ -331,6 +334,7 @@ Future<CloudDropUploadResult> uploadViaBuiltInProviders(
         connectionTimeout: const Duration(seconds: 15),
         proxyLoader: proxyLoader,
         action: (client) async {
+          photoLinks.clear();
           for (var i = 0; i < photos.length; i++) {
             final photo = photos[i];
             final safeFilename = _sanitizeMultipartFilename(photo.filename, i);

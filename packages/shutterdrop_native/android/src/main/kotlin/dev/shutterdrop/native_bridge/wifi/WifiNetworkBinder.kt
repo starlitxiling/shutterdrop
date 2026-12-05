@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.MacAddress
@@ -20,6 +21,7 @@ import android.os.Looper
 import android.os.PatternMatcher
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -153,7 +155,9 @@ class WifiNetworkBinder(private val context: Context) {
 
         val completed = AtomicBoolean(false)
         val token = Any()
-        val includeLocationInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hasFineLocationPermission()
+        val includeLocationInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            hasFineLocationPermission() &&
+            isLocationServiceEnabled()
         val requestTimeoutMs = if (normalizedBssid != null) {
             BSSID_REQUEST_TIMEOUT_MS
         } else {
@@ -258,7 +262,10 @@ class WifiNetworkBinder(private val context: Context) {
                 finish(failedBindMap())
             },
             onLostNetwork = { network ->
-                clearCameraWifiNetworkIfMatches(network)
+                val wasBoundCamera = clearCameraWifiNetworkIfMatches(network)
+                if (wasBoundCamera) {
+                    rebindAfterCameraLoss()
+                }
                 val currentNet = availableNetwork.get()
                 if (currentNet == null || currentNet == network) {
                     finish(failedBindMap())
@@ -309,7 +316,9 @@ class WifiNetworkBinder(private val context: Context) {
 
         val completed = AtomicBoolean(false)
         val token = Any()
-        val includeLocationInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hasFineLocationPermission()
+        val includeLocationInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            hasFineLocationPermission() &&
+            isLocationServiceEnabled()
 
         fun finish(payload: Map<String, Any?>) {
             if (completed.compareAndSet(false, true)) {
@@ -409,7 +418,10 @@ class WifiNetworkBinder(private val context: Context) {
                 finish(failedBindMap())
             },
             onLostNetwork = { network ->
-                clearCameraWifiNetworkIfMatches(network)
+                val wasBoundCamera = clearCameraWifiNetworkIfMatches(network)
+                if (wasBoundCamera) {
+                    rebindAfterCameraLoss()
+                }
                 val currentNet = availableNetwork.get()
                 if (currentNet == null || currentNet == network) {
                     finish(failedBindMap())
@@ -603,7 +615,10 @@ class WifiNetworkBinder(private val context: Context) {
             }
 
             override fun onLost(network: Network) {
-                clearCellularNetworkIfMatches(network)
+                val wasBoundCellular = clearCellularNetworkIfMatches(network)
+                if (wasBoundCellular) {
+                    rebindAfterCellularLoss()
+                }
                 val currentNet = availableNetwork.get()
                 if (currentNet == null || currentNet == network) {
                     finish(false)
@@ -713,6 +728,7 @@ class WifiNetworkBinder(private val context: Context) {
         cancelPendingLinkWait()
         val abort: (() -> Unit)?
         val callbackToUnregister: ConnectivityManager.NetworkCallback?
+        val activeCellular: Network?
         synchronized(stateLock) {
             abort = pendingAbort
             pendingAbort = null
@@ -720,11 +736,27 @@ class WifiNetworkBinder(private val context: Context) {
             callbackToUnregister = cameraWifiCallback
             cameraWifiCallback = null
             cameraWifiNetwork = null
+            activeCellular = cellularNetwork
         }
 
-        try {
-            connectivityManager.bindProcessToNetwork(null)
-        } catch (_: Exception) {
+        val cellularStillValid = isNetworkValid(activeCellular)
+        if (cellularStillValid) {
+            try {
+                connectivityManager.bindProcessToNetwork(activeCellular)
+            } catch (_: Exception) {
+                try {
+                    connectivityManager.bindProcessToNetwork(null)
+                } catch (_: Exception) {
+                }
+            }
+        } else {
+            if (activeCellular != null) {
+                clearCellularNetworkIfMatches(activeCellular)
+            }
+            try {
+                connectivityManager.bindProcessToNetwork(null)
+            } catch (_: Exception) {
+            }
         }
         callbackToUnregister?.let {
             try {
@@ -787,6 +819,58 @@ class WifiNetworkBinder(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun isLocationServiceEnabled(): Boolean {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        return try {
+            LocationManagerCompat.isLocationEnabled(lm)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isNetworkValid(network: Network?): Boolean {
+        if (network == null) return false
+        return try {
+            connectivityManager.getNetworkCapabilities(network) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun rebindAfterCameraLoss() {
+        val activeCellular = synchronized(stateLock) { cellularNetwork }
+        if (isNetworkValid(activeCellular)) {
+            try {
+                connectivityManager.bindProcessToNetwork(activeCellular)
+                return
+            } catch (_: Exception) {
+            }
+        } else if (activeCellular != null) {
+            clearCellularNetworkIfMatches(activeCellular)
+        }
+        try {
+            connectivityManager.bindProcessToNetwork(null)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun rebindAfterCellularLoss() {
+        val activeCamera = synchronized(stateLock) { cameraWifiNetwork }
+        if (isNetworkValid(activeCamera)) {
+            try {
+                connectivityManager.bindProcessToNetwork(activeCamera)
+                return
+            } catch (_: Exception) {
+            }
+        } else if (activeCamera != null) {
+            clearCameraWifiNetworkIfMatches(activeCamera)
+        }
+        try {
+            connectivityManager.bindProcessToNetwork(null)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun clearCameraWifiCallback(callback: ConnectivityManager.NetworkCallback) {
         synchronized(stateLock) {
             if (cameraWifiCallback === callback) {
@@ -795,11 +879,13 @@ class WifiNetworkBinder(private val context: Context) {
         }
     }
 
-    private fun clearCameraWifiNetworkIfMatches(network: Network) {
+    private fun clearCameraWifiNetworkIfMatches(network: Network): Boolean {
         synchronized(stateLock) {
             if (cameraWifiNetwork == network) {
                 cameraWifiNetwork = null
+                return true
             }
+            return false
         }
     }
 
@@ -811,11 +897,13 @@ class WifiNetworkBinder(private val context: Context) {
         }
     }
 
-    private fun clearCellularNetworkIfMatches(network: Network) {
+    private fun clearCellularNetworkIfMatches(network: Network): Boolean {
         synchronized(stateLock) {
             if (cellularNetwork == network) {
                 cellularNetwork = null
+                return true
             }
+            return false
         }
     }
 
@@ -882,7 +970,7 @@ class WifiNetworkBinder(private val context: Context) {
 
     @Suppress("DEPRECATION")
     private fun fallbackCurrentWifiBssid(expectedSsid: String?): String? {
-        if (!hasFineLocationPermission()) return null
+        if (!hasFineLocationPermission() || !isLocationServiceEnabled()) return null
         return try {
             val wifiManager =
                 context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
