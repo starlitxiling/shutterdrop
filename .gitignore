@@ -23,6 +23,10 @@ app/.metadata
 # Android / Gradle
 **/.gradle/
 **/local.properties
+**/key.properties
+*.jks
+*.keystore
+*.p12
 *.apk
 *.aab
 *.ap_

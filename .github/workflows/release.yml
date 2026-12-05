@@ -46,6 +46,39 @@ jobs:
           ref: ${{ steps.resolve_tag.outputs.tag }}
           fetch-depth: 0
 
+      - name: Configure Android release signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is missing. Refusing to build an unsigned or debug-signed release APK." >&2
+            exit 1
+          fi
+          if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" || -z "${ANDROID_KEY_ALIAS}" || -z "${ANDROID_KEY_PASSWORD}" ]]; then
+            echo "ERROR: One or more Android signing secrets (ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are missing." >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > app/android/release-keystore.jks
+          chmod 600 app/android/release-keystore.jks
+          if [[ ! -s app/android/release-keystore.jks ]]; then
+            echo "ERROR: Decoded release keystore is empty." >&2
+            exit 1
+          fi
+          {
+            printf 'storeFile=release-keystore.jks\n'
+            printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+          } > app/android/key.properties
+          chmod 600 app/android/key.properties
+          echo "Configured persistent release signing keystore for alias '${ANDROID_KEY_ALIAS}'."
+
       - name: Install ARM64 strip & ELF audit tools
         run: |
           sudo apt-get update
@@ -114,6 +147,43 @@ jobs:
           chmod +x scripts/audit_apk.sh
           ./scripts/audit_apk.sh app/build/app/outputs/flutter-apk/app-release.apk
 
+      - name: Verify APK release signature
+        id: verify_sig
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/app/outputs/flutter-apk/app-release.apk"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$APKSIGNER" ]]; then
+            APKSIGNER="$(command -v apksigner || true)"
+          fi
+          if [[ -z "$APKSIGNER" ]]; then
+            echo "ERROR: apksigner not found under $SDK_ROOT/build-tools or PATH" >&2
+            exit 1
+          fi
+
+          SIG_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
+          echo "$SIG_OUT"
+
+          if echo "$SIG_OUT" | grep -q "CN=Android Debug"; then
+            echo "ERROR: APK is signed with Android Debug certificate! Refusing to publish." >&2
+            exit 1
+          fi
+          if ! echo "$SIG_OUT" | grep -q "CN=ShutterDrop"; then
+            echo "ERROR: APK is not signed with CN=ShutterDrop release certificate! Refusing to publish." >&2
+            exit 1
+          fi
+
+          CERT_SHA256_RAW="$(echo "$SIG_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1 | tr -d '[:space:]')"
+          if [[ -z "$CERT_SHA256_RAW" ]]; then
+            echo "ERROR: Failed to extract Signer #1 certificate SHA-256 digest from apksigner output." >&2
+            exit 1
+          fi
+          CERT_SHA256="$(python3 -c 'import sys; h=sys.argv[1].upper(); assert len(h)==64, h; print(":".join(h[i:i+2] for i in range(0, 64, 2)))' "$CERT_SHA256_RAW")"
+          echo "Verified release certificate SHA-256: $CERT_SHA256"
+          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+
       - name: Package APK & generate release notes
         id: package
         shell: bash
@@ -121,6 +191,7 @@ jobs:
           set -euo pipefail
           TAG="$RELEASE_TAG"
           ARTIFACT="ShutterDrop-${TAG}-arm64.apk"
+          CERT_SHA256="${{ steps.verify_sig.outputs.cert_sha256 }}"
           cp app/build/app/outputs/flutter-apk/app-release.apk "$ARTIFACT"
 
           APK_BYTES="$(stat -c%s "$ARTIFACT")"
@@ -157,6 +228,7 @@ jobs:
           - 文件名：\`${ARTIFACT}\`
           - 体积：\`${APK_BYTES_FMT} B\`（\`${APK_MIB} MiB\`）
           - SHA-256：\`${APK_SHA256}\`
+          - 签名证书 SHA-256：\`${CERT_SHA256}\`
           - 架构：\`arm64-v8a\`
           EOF
 
@@ -183,3 +255,8 @@ jobs:
               --notes-file release_notes.md \
               --latest
           fi
+
+      - name: Clean up signing material
+        if: always()
+        run: |
+          rm -f app/android/release-keystore.jks app/android/key.properties
