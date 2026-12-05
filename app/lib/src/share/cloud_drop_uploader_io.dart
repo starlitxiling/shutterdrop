@@ -8,7 +8,7 @@ import 'package:shutterdrop_native/shutterdrop_native.dart';
 import 'guest_drop_types.dart';
 
 const String _builtInTmpfilesUploadUrl = 'https://tmpfiles.org/api/v1/upload';
-const String _shutterDropUserAgent = 'ShutterDrop/0.2.1';
+const String _shutterDropUserAgent = 'ShutterDrop/0.2.2';
 const String _noInternetErrorMessage =
     '当前网络无法访问公网，如仍连着相机 Wi-Fi 请先切回 5G/蜂窝网络后重试';
 

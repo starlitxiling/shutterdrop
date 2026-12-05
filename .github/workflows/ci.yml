@@ -34,6 +34,8 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: "3.44.0"
+          cache: true
       - run: |
           cd packages/shutterdrop_native
           flutter pub get

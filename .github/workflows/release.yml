@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.2)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Verify, Build & Publish Android arm64 APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: resolve_tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "ERROR: Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve_tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Install ARM64 strip & ELF audit tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.44.0"
+          cache: true
+
+      - name: Verify camera_core
+        run: |
+          cd packages/camera_core
+          dart pub get
+          dart analyze --fatal-infos
+          dart test
+
+      - name: Verify camera_drivers
+        run: |
+          cd packages/camera_drivers
+          dart pub get
+          dart analyze --fatal-infos
+          dart test
+
+      - name: Verify shutterdrop_native
+        run: |
+          cd packages/shutterdrop_native
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Verify app
+        run: |
+          cd app
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Run Android native unit tests
+        run: |
+          cd app
+          flutter build apk --config-only --target-platform android-arm64
+          cd android
+          ./gradlew :shutterdrop_native:testDebugUnitTest
+
+      - name: Build production arm64-v8a Release APK
+        run: |
+          cd app
+          flutter build apk \
+            --release \
+            --target-platform android-arm64 \
+            --split-debug-info=build/app/outputs/symbols-prod \
+            --obfuscate \
+            --dart-define=ENABLE_DEMO_SIM=false
+
+      - name: Audit built APK
+        run: |
+          chmod +x scripts/audit_apk.sh
+          ./scripts/audit_apk.sh app/build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Package APK & generate release notes
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          ARTIFACT="ShutterDrop-${TAG}-arm64.apk"
+          cp app/build/app/outputs/flutter-apk/app-release.apk "$ARTIFACT"
+
+          APK_BYTES="$(stat -c%s "$ARTIFACT")"
+          APK_BYTES_FMT="$(python3 -c "print(f'{int(${APK_BYTES}):,}')")"
+          APK_MIB="$(awk "BEGIN { printf \"%.2f\", ${APK_BYTES} / (1024 * 1024) }")"
+          APK_SHA256="$(sha256sum "$ARTIFACT" | awk '{print $1}')"
+
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+          echo "bytes=$APK_BYTES" >> "$GITHUB_OUTPUT"
+          echo "mib=$APK_MIB" >> "$GITHUB_OUTPUT"
+          echo "sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+
+          TAG_NOTES="$(git tag -l --format='%(contents)' "$TAG" | python3 -c 'import sys; print(sys.stdin.read().strip())')"
+          if [[ -z "$TAG_NOTES" ]]; then
+            PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+            if [[ -n "$PREV_TAG" ]]; then
+              TAG_NOTES="$(git log "${PREV_TAG}..${TAG}" --pretty=format:'- %s')"
+            else
+              TAG_NOTES="$(git log -n 10 --pretty=format:'- %s')"
+            fi
+          fi
+
+          cat > release_notes.md <<EOF
+          ## ShutterDrop ${TAG}
+
+          纯净正式版 Android \`arm64-v8a\` APK（${APK_MIB} MiB）。
+
+          ### 本次更新
+
+          ${TAG_NOTES}
+
+          ### 产物校验
+
+          - 文件名：\`${ARTIFACT}\`
+          - 体积：\`${APK_BYTES_FMT} B\`（\`${APK_MIB} MiB\`）
+          - SHA-256：\`${APK_SHA256}\`
+          - 架构：\`arm64-v8a\`
+          EOF
+
+          cat release_notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          ARTIFACT="${{ steps.package.outputs.artifact }}"
+          TITLE="ShutterDrop ${TAG} (Android arm64)"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARTIFACT" --clobber
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes-file release_notes.md \
+              --latest
+          else
+            gh release create "$TAG" "$ARTIFACT" \
+              --title "$TITLE" \
+              --notes-file release_notes.md \
+              --latest
+          fi

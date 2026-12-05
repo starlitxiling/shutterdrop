@@ -240,7 +240,7 @@ class FilterLibraryController extends ChangeNotifier {
     if (XmpPresetParser.looksLikeXmp(picked.bytes, filename: picked.filename)) {
       try {
         final xmlText = utf8.decode(picked.bytes);
-        return importXmpText(xmlText, filename: picked.filename);
+        return await importXmpText(xmlText, filename: picked.filename);
       } catch (e) {
         _lastError = '解析 Lightroom .xmp 失败: $e';
         notifyListeners();
@@ -249,7 +249,7 @@ class FilterLibraryController extends ChangeNotifier {
     }
     try {
       final text = utf8.decode(picked.bytes);
-      return importCubeText(text, filename: picked.filename);
+      return await importCubeText(text, filename: picked.filename);
     } catch (e) {
       _lastError = '无法识别该滤镜文件（支持 .NP3 / .xmp / .cube）: $e';
       notifyListeners();
