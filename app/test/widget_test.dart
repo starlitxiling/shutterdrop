@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shutterdrop_app/main.dart';
 import 'package:shutterdrop_app/src/share/exif_watermark_renderer.dart';
 import 'package:shutterdrop_app/src/share/guest_drop_server.dart';
+import 'package:shutterdrop_app/src/share/guest_drop_types.dart';
 import 'package:shutterdrop_app/src/share/photo_filter_engine.dart';
 import 'package:shutterdrop_app/src/state/app_update_service.dart';
 import 'package:shutterdrop_app/src/state/ble_gps_controller.dart';
@@ -17,6 +18,7 @@ import 'package:shutterdrop_app/src/state/filter_library_controller.dart';
 import 'package:shutterdrop_app/src/state/guest_drop_controller.dart';
 import 'package:shutterdrop_app/src/ui/app_update_sheet.dart';
 import 'package:shutterdrop_app/src/ui/ble_gps_screen.dart';
+import 'package:shutterdrop_app/src/ui/media_preview_dialog.dart';
 import 'package:shutterdrop_app/src/theme/shutterdrop_theme.dart';
 
 void main() {
@@ -60,7 +62,19 @@ void main() {
       exif: exif,
     );
 
+    expect(
+      WatermarkStyle.values,
+      const [
+        WatermarkStyle.none,
+        WatermarkStyle.nikonOfficial,
+        WatermarkStyle.classicWhite,
+        WatermarkStyle.darkFilm,
+        WatermarkStyle.minimalBadge,
+      ],
+    );
+
     for (final style in [
+      WatermarkStyle.nikonOfficial,
       WatermarkStyle.classicWhite,
       WatermarkStyle.darkFilm,
       WatermarkStyle.minimalBadge,
@@ -68,12 +82,60 @@ void main() {
       final png = await ExifWatermarkRenderer.renderCompositePng(
         sourceImageBytes: jpeg,
         style: style,
-        brand: CameraBrand.hasselblad,
-        filename: 'B000101.3FR',
+        brand: style == WatermarkStyle.nikonOfficial
+            ? CameraBrand.nikon
+            : CameraBrand.hasselblad,
+        filename: style == WatermarkStyle.nikonOfficial
+            ? 'DSC_0406_BKP.JPG'
+            : 'B000101.3FR',
         exif: exif,
       );
       expect(png.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47], reason: '$style PNG magic');
     }
+
+    // Verify Nikon Official PNG has pure white #FFFFFF frame & Nikon yellow #FFE600 badge pixels
+    const nikonExif = CameraExifInfo(
+      make: 'NIKON CORPORATION',
+      model: 'NIKON Z 5',
+      lensModel: 'NIKKOR Z 35mm f/1.8 S',
+      focalLength: '35mm',
+      aperture: 'f/4',
+      shutterSpeed: '1/640s',
+      iso: 100,
+    );
+    final nikonPng = await ExifWatermarkRenderer.renderCompositePng(
+      sourceImageBytes: jpeg,
+      style: WatermarkStyle.nikonOfficial,
+      brand: CameraBrand.nikon,
+      filename: 'DSC_0406_BKP.JPG',
+      exif: nikonExif,
+    );
+    final nikonCompleter = Completer<ui.Image>();
+    ui.decodeImageFromList(nikonPng, nikonCompleter.complete);
+    final nikonImg = await nikonCompleter.future;
+    final nikonRgba = await nikonImg.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final nikonW = nikonImg.width;
+    final nikonH = nikonImg.height;
+    nikonImg.dispose();
+    expect(nikonRgba, isNotNull);
+    expect(nikonRgba!.getUint8(0), 0xFF);
+    expect(nikonRgba.getUint8(1), 0xFF);
+    expect(nikonRgba.getUint8(2), 0xFF);
+
+    var yellowPixels = 0;
+    for (var i = 0; i < nikonW * nikonH * 4; i += 4) {
+      final r = nikonRgba.getUint8(i);
+      final g = nikonRgba.getUint8(i + 1);
+      final b = nikonRgba.getUint8(i + 2);
+      if (r >= 0xF5 && g >= 0xDC && g <= 0xEE && b <= 0x18) {
+        yellowPixels++;
+      }
+    }
+    expect(
+      yellowPixels,
+      greaterThan(25),
+      reason: 'Nikon Official watermark PNG must contain #FFE600 badge pixels',
+    );
 
     final plain = await ExifWatermarkRenderer.renderCompositePng(
       sourceImageBytes: jpeg,
@@ -322,6 +384,10 @@ void main() {
         expiresAt: DateTime.now().add(Duration(minutes: ttlMinutes)),
       ),
     );
+    expect(guestDrop.mode, GuestDropMode.cloudRelay);
+    expect(guestDrop.watermarkStyle, WatermarkStyle.none);
+    // Exercise LAN hotspot flow in this end-to-end test
+    guestDrop.setMode(GuestDropMode.lanHotspot);
     final ble = BleGpsController();
 
     await tester.pumpWidget(
@@ -544,6 +610,14 @@ void main() {
     expect(find.byKey(const Key('btn_smart_download_photos')), findsOneWidget);
     expect(find.text('下载照片'), findsOneWidget);
     expect(find.byKey(const Key('btn_sim_power_off_wake')), findsOneWidget);
+    expect(find.byKey(const Key('row_hero_hotspot_config')), findsOneWidget);
+
+    // Tapping Hero hotspot shortcut opens CameraQrScanSheet directly in 1 tap
+    await tester.tap(find.byKey(const Key('row_hero_hotspot_config')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('input_qr_payload')), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('brand_chip_nikon')), findsOneWidget);
     expect(find.byKey(const Key('brand_chip_hasselblad')), findsOneWidget);
@@ -791,6 +865,277 @@ void main() {
       'https://github.com/starlitxiling/shutterdrop/releases/download/v0.2.1/ShutterDrop-v0.2.1-arm64.apk',
     );
     expect(find.text('已在浏览器中打开下载链接'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Gallery checkbox & multi-select mode prevent accidental preview popup; preview defaults to no-watermark and supports Nikon Official frame',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    final cam = CameraSessionController(
+      ftpStarter: () async => FtpPushSession(),
+    );
+    final ble = BleGpsController();
+
+    await tester.pumpWidget(
+      ShutterDropApp(
+        cameraController: cam,
+        bleController: ble,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Connect Nikon simulator and open Gallery
+    await cam.connectBrandSimulator(CameraBrand.nikon);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('去看照片'));
+    await tester.pumpAndSettle();
+
+    expect(cam.filteredMedia.length, greaterThanOrEqualTo(2));
+    final firstItem = cam.filteredMedia[0];
+    final secondItem = cam.filteredMedia[1];
+
+    // 1. Always-visible checkbox selects without opening MediaPreviewDialog
+    final firstCheckbox = find.byKey(Key('tile_select_${firstItem.id}'));
+    expect(firstCheckbox, findsOneWidget);
+    await tester.tap(firstCheckbox);
+    await tester.pumpAndSettle();
+
+    expect(cam.selectedIds, contains(firstItem.id));
+    expect(find.byType(MediaPreviewDialog), findsNothing);
+    expect(find.text('已选 1 项'), findsOneWidget);
+
+    // 2. While selection is non-empty, tapping second photo body selects it instead of popping up preview
+    await tester.tap(find.text(secondItem.filename));
+    await tester.pumpAndSettle();
+    expect(cam.selectedIds, containsAll([firstItem.id, secondItem.id]));
+    expect(find.byType(MediaPreviewDialog), findsNothing);
+    expect(find.text('已选 2 项'), findsOneWidget);
+
+    // 3. Tapping 完成 exits multi-select mode and clears selection
+    final toggleSelectBtn = find.byKey(const Key('btn_toggle_select_mode'));
+    expect(find.text('完成'), findsOneWidget);
+    await tester.tap(toggleSelectBtn);
+    await tester.pumpAndSettle();
+    expect(cam.selectedIds, isEmpty);
+    expect(find.text('多选'), findsOneWidget);
+
+    // 4. Entering explicit 多选 mode with 0 selected prevents accidental preview popup on tile tap
+    await tester.tap(toggleSelectBtn);
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: toggleSelectBtn, matching: find.text('完成')),
+      findsOneWidget,
+    );
+    await tester.tap(find.text(firstItem.filename));
+    await tester.pumpAndSettle();
+    expect(cam.selectedIds, contains(firstItem.id));
+    expect(find.byType(MediaPreviewDialog), findsNothing);
+
+    // Exit multi-select mode cleanly
+    await tester.tap(toggleSelectBtn);
+    await tester.pumpAndSettle();
+    expect(cam.selectedIds, isEmpty);
+
+    // 5. With 0 selected and not in multi-select mode, single tap opens MediaPreviewDialog
+    await tester.tap(find.text(firstItem.filename));
+    await tester.pumpAndSettle();
+    expect(find.byType(MediaPreviewDialog), findsOneWidget);
+
+    // Default watermark is WatermarkStyle.none (no SHUTTERDROP / Nikon badge footer initially)
+    final previewFrameInitial = tester.widget<WatermarkPreviewFrame>(
+      find.byType(WatermarkPreviewFrame),
+    );
+    expect(previewFrameInitial.style, WatermarkStyle.none);
+
+    // Switch to Nikon Official watermark and verify WatermarkPreviewFrame updates cleanly
+    final wmNikonBtn = find.byKey(const Key('wm_nikonOfficial'));
+    await tester.ensureVisible(wmNikonBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(wmNikonBtn);
+    await tester.pumpAndSettle();
+
+    final previewFrameNikon = tester.widget<WatermarkPreviewFrame>(
+      find.byType(WatermarkPreviewFrame),
+    );
+    expect(previewFrameNikon.style, WatermarkStyle.nikonOfficial);
+    expect(find.textContaining('NIKON'), findsWidgets);
+
+    // Close preview cleanly
+    await tester.tap(find.byTooltip('关闭预览'));
+    await tester.pumpAndSettle();
+    expect(find.byType(MediaPreviewDialog), findsNothing);
+
+    await tester.runAsync(() => cam.disconnect());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'Guest Drop defaults to 5G zero-config mode with multi-photo switcher, LAN cellular warning & Nearby share',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    nativeCallOverride = (call) async {
+      if (call.method == 'getLocalNetworkInfo') {
+        return <String, Object?>{
+          'ip': '100.64.22.88',
+          'interfaceName': 'rmnet_data0',
+          'kind': 'cellular',
+        };
+      }
+      if (call.method == 'openHotspotSettings') {
+        return true;
+      }
+      return null;
+    };
+
+    final cam = CameraSessionController(
+      ftpStarter: () async => FtpPushSession(),
+    );
+    final filters = FilterLibraryController();
+    var uploadCalls = 0;
+    final guestDrop = GuestDropController(
+      cloudUploader: ({
+        required relayBaseUrl,
+        required photos,
+        required photographerCard,
+        required ttlMinutes,
+      }) async {
+        uploadCalls++;
+        expect(relayBaseUrl, isEmpty);
+        expect(photos.length, 2);
+        return CloudDropUploadResult(
+          token: 'tmp5g01',
+          shareUrl: 'https://tmpfiles.org/1001/${photos[0].filename}',
+          expiresAt: DateTime.now().add(const Duration(minutes: 60)),
+          providerLabel: '内置 5G 临时快传 (60分钟自动销毁)',
+          photoLinks: [
+            GuestDropShareLink(
+              filename: photos[0].filename,
+              url: 'https://tmpfiles.org/1001/${photos[0].filename}',
+            ),
+            GuestDropShareLink(
+              filename: photos[1].filename,
+              url: 'https://tmpfiles.org/1002/${photos[1].filename}',
+            ),
+          ],
+        );
+      },
+      lanServerStarter: ({
+        required photos,
+        required photographerCard,
+        required ttlMinutes,
+        advertisedIp,
+      }) async =>
+          _InMemoryGuestDropHandle(
+        token: 'lan88',
+        shareUrl: 'http://192.168.43.1:8788/drop/lan88',
+        port: 8788,
+        expiresAt: DateTime.now().add(Duration(minutes: ttlMinutes)),
+      ),
+    );
+    final ble = BleGpsController();
+
+    expect(guestDrop.mode, GuestDropMode.cloudRelay);
+    expect(guestDrop.watermarkStyle, WatermarkStyle.none);
+
+    await tester.pumpWidget(
+      ShutterDropApp(
+        cameraController: cam,
+        filterController: filters,
+        guestDropController: guestDrop,
+        bleController: ble,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Connect Nikon simulator and open Guest Drop tab
+    await cam.connectBrandSimulator(CameraBrand.nikon);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('送图'));
+    await tester.pumpAndSettle();
+
+    // Default 5G mode UI & Nearby Share button visible
+    expect(find.byKey(const Key('mode_cloud_relay')), findsOneWidget);
+    expect(find.textContaining('内置 5G 临时快传'), findsOneWidget);
+    expect(find.byKey(const Key('btn_guest_native_share')), findsOneWidget);
+
+    // Create 5G drop with default first 2 photos -> active QR + multi-photo link switcher
+    final createBtn = find.byKey(const Key('btn_create_guest_drop'));
+    await tester.scrollUntilVisible(
+      createBtn,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(createBtn);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
+    await tester.pumpAndSettle();
+
+    expect(uploadCalls, 1);
+    expect(guestDrop.hasActiveSession, isTrue);
+    expect(guestDrop.activeSessionMode, GuestDropMode.cloudRelay);
+    expect(find.byKey(const Key('guest_drop_qr_view')), findsOneWidget);
+    expect(find.textContaining('第 1/2 张'), findsOneWidget);
+    expect(find.byKey(const Key('btn_copy_all_photo_links')), findsOneWidget);
+    expect(guestDrop.activeQrPayload, contains('https://tmpfiles.org/1001/'));
+
+    // Switch to 2nd photo link and verify QR payload updates
+    final nextLinkBtn = find.byKey(const Key('btn_next_photo_link'));
+    await tester.ensureVisible(nextLinkBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(nextLinkBtn);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第 2/2 张'), findsOneWidget);
+    expect(guestDrop.activeQrPayload, contains('https://tmpfiles.org/1002/'));
+
+    // Destroy 5G session and switch to LAN hotspot mode -> cellular CGNAT warning appears
+    final destroyBtn = find.byKey(const Key('btn_destroy_guest_drop'));
+    await tester.scrollUntilVisible(
+      destroyBtn,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(destroyBtn);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+
+    final lanModeBtn = find.byKey(const Key('mode_lan_hotspot'));
+    await tester.ensureVisible(lanModeBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(lanModeBtn);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+
+    expect(guestDrop.mode, GuestDropMode.lanHotspot);
+    expect(guestDrop.localNetworkWarning, isNotNull);
+    expect(guestDrop.localNetworkWarning, contains('100.64.22.88'));
+    expect(find.text('打开热点设置'), findsOneWidget);
+
+    recordedNativeCalls.clear();
+    await tester.tap(find.text('打开热点设置'));
+    await tester.pumpAndSettle();
+    expect(
+      recordedNativeCalls.any((c) => c.method == 'openHotspotSettings'),
+      isTrue,
+    );
+
+    // Start LAN drop and verify LAN server handle still works cleanly
+    await tester.scrollUntilVisible(
+      createBtn,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(createBtn);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
+    await tester.pumpAndSettle();
+    expect(guestDrop.activeSessionMode, GuestDropMode.lanHotspot);
+    expect(guestDrop.activeShareUrl, 'http://192.168.43.1:8788/drop/lan88');
+    expect(find.byKey(const Key('btn_toggle_wifi_qr')), findsOneWidget);
+
+    await tester.runAsync(() => guestDrop.destroySession());
+    await tester.runAsync(() => cam.disconnect());
+    await tester.pumpAndSettle();
   });
 }
 

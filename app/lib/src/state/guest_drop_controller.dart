@@ -40,8 +40,6 @@ class GuestDropController extends ChangeNotifier {
         _cloudUploader = cloudUploader ?? uploadGuestDropToRelay;
 
   static const _settingsKey = 'shutterdrop_guest_drop_settings_v1';
-  static const MethodChannel _cameraChannel =
-      MethodChannel('dev.shutterdrop.app/camera');
 
   final ShutterDropNative _native;
   final GuestDropLanStarter _lanServerStarter;
@@ -152,14 +150,9 @@ class GuestDropController extends ChangeNotifier {
     String? ip;
     String? kind;
     try {
-      final rawInfo = await _cameraChannel
-          .invokeMethod<Map<Object?, Object?>>('getLocalNetworkInfo');
-      if (rawInfo != null) {
-        ip = rawInfo['ip']?.toString().trim();
-        kind = rawInfo['kind']?.toString().trim().toLowerCase();
-      }
-    } on MissingPluginException {
-      // Fallback below via ShutterDropNative.getLocalIpAddress.
+      final info = await _native.getLocalNetworkInfo();
+      ip = info.ip?.trim();
+      kind = info.kind.trim().toLowerCase();
     } on PlatformException catch (e) {
       debugPrint('ShutterDrop getLocalNetworkInfo failed: $e');
     }
@@ -197,11 +190,8 @@ class GuestDropController extends ChangeNotifier {
   Future<bool> openHotspotSettings() async {
     if (kIsWeb) return false;
     try {
-      final opened =
-          await _cameraChannel.invokeMethod<bool>('openHotspotSettings');
-      if (opened == true) return true;
-    } on MissingPluginException {
-      // Fall through to Wi-Fi settings panel.
+      final opened = await _native.openHotspotSettings();
+      if (opened) return true;
     } on PlatformException catch (e) {
       debugPrint('ShutterDrop openHotspotSettings failed: $e');
     }
