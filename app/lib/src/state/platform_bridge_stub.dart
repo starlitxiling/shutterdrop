@@ -76,6 +76,10 @@ Future<String?> resolveTempFilePath(String filename) async => null;
 
 Future<StreamedDiskTarget?> openDiskStreamTarget(String filename) async => null;
 
+Future<Uint8List?> readLocalFileBytes(String path) async => null;
+
+Future<int?> getLocalFileSize(String path) async => null;
+
 Future<void> streamFileInChunks(
   String path, {
   required FutureOr<void> Function(Uint8List chunk) onChunk,

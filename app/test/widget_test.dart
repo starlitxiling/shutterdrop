@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:camera_core/camera_core.dart';
@@ -6,6 +7,7 @@ import 'package:camera_drivers/camera_drivers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shutterdrop_native/shutterdrop_native.dart';
 import 'package:shutterdrop_app/main.dart';
 import 'package:shutterdrop_app/src/share/exif_watermark_renderer.dart';
 import 'package:shutterdrop_app/src/share/guest_drop_server.dart';
@@ -1067,7 +1069,14 @@ void main() {
     );
     await tester.pumpAndSettle();
     await tester.tap(createBtn);
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
+    for (var i = 0;
+        i < 60 && !guestDrop.hasActiveSession && guestDrop.lastError == null;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
     await tester.pumpAndSettle();
 
     expect(uploadCalls, 1);
@@ -1127,11 +1136,240 @@ void main() {
     );
     await tester.pumpAndSettle();
     await tester.tap(createBtn);
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
+    for (var i = 0;
+        i < 60 && !guestDrop.hasActiveSession && guestDrop.lastError == null;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
     await tester.pumpAndSettle();
     expect(guestDrop.activeSessionMode, GuestDropMode.lanHotspot);
     expect(guestDrop.activeShareUrl, 'http://192.168.43.1:8788/drop/lan88');
     expect(find.byKey(const Key('btn_toggle_wifi_qr')), findsOneWidget);
+
+    await tester.runAsync(() => guestDrop.destroySession());
+    await tester.runAsync(() => cam.disconnect());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'Native local RAW workflow: Nikon .NEF preview/EXIF/watermark, RAW original share sheet, and Guest Drop original RAW toggle',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    final tempDir = Directory.systemTemp.createTempSync('shutterdrop_raw_test_');
+    addTearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    const nikonExif = CameraExifInfo(
+      make: 'NIKON CORPORATION',
+      model: 'NIKON Z 5',
+      lensModel: 'NIKKOR Z 35mm f/1.8 S',
+      focalLength: '35mm',
+      aperture: 'f/2',
+      shutterSpeed: '1/500s',
+      iso: 100,
+    );
+    final nefBytes = JpegFixtureGenerator.generateNefFixture(
+      seed: 7,
+      totalBytes: 64 * 1024,
+      exif: nikonExif,
+    );
+    final nefFile = File('${tempDir.path}/DSC_9001.NEF');
+    nefFile.writeAsBytesSync(nefBytes, flush: true);
+
+    nativeCallOverride = (call) async {
+      switch (call.method) {
+        case 'getTempDirectory':
+          return tempDir.path;
+        case 'saveToGallery':
+          return true;
+        case 'shareFile':
+          return true;
+        default:
+          return null;
+      }
+    };
+
+    final capturedCloudPhotos = <GuestDropPhoto>[];
+    final cam = CameraSessionController(
+      ftpStarter: () async => FtpPushSession(),
+      localFilePicker: () async => PickedLocalFile(
+        filePath: nefFile.path,
+        filename: 'DSC_9001.NEF',
+        sizeBytes: nefBytes.length,
+      ),
+    );
+    final filters = FilterLibraryController();
+    final guestDrop = GuestDropController(
+      cloudUploader: ({
+        required relayBaseUrl,
+        required photos,
+        required photographerCard,
+        required ttlMinutes,
+      }) async {
+        capturedCloudPhotos
+          ..clear()
+          ..addAll(photos);
+        return CloudDropUploadResult(
+          token: 'raw99',
+          shareUrl: 'https://tmpfiles.org/dl/9001/${photos.first.filename}',
+          expiresAt: DateTime.now().add(Duration(minutes: ttlMinutes)),
+          photoLinks: [
+            for (final p in photos)
+              GuestDropShareLink(
+                filename: p.filename,
+                url: 'https://tmpfiles.org/dl/9001/${p.filename}',
+              ),
+          ],
+          providerLabel: '内置 5G 临时快传',
+        );
+      },
+    );
+    final ble = BleGpsController();
+
+    await tester.pumpWidget(
+      ShutterDropApp(
+        cameraController: cam,
+        filterController: filters,
+        guestDropController: guestDrop,
+        bleController: ble,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Verify ConnectScreen has 'row_open_local_raw', then Gallery empty state has 'btn_open_local_raw'
+    final connectLocalRow = find.byKey(const Key('row_open_local_raw'));
+    await tester.scrollUntilVisible(
+      connectLocalRow,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(connectLocalRow, findsOneWidget);
+
+    await tester.tap(find.text('相册'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('btn_open_local_raw')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn_open_local_raw')));
+    for (var i = 0;
+        i < 40 && !cam.isConnected && cam.statusError == null;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+
+    expect(cam.isConnected, isTrue);
+    expect(cam.activeBrand, CameraBrand.nikon);
+    expect(cam.cameraModel, 'NIKON Z 5');
+    expect(find.text('DSC_9001.NEF'), findsOneWidget);
+
+    // 2. Open preview -> verify 'Nikon NEF 原生 RAW', EXIF, '存 RAW 原片 (.NEF)', Nikon Official watermark
+    await tester.tap(find.text('DSC_9001.NEF'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Nikon NEF 原生 RAW'), findsOneWidget);
+    expect(find.text('NEF 内嵌高清预览'), findsOneWidget);
+    expect(find.text('存 RAW 原片 (.NEF)'), findsOneWidget);
+    expect(find.textContaining('35mm'), findsWidgets);
+
+    final wmNikon = find.byKey(const Key('wm_nikonOfficial'));
+    await tester.ensureVisible(wmNikon);
+    await tester.pumpAndSettle();
+    await tester.tap(wmNikon);
+    await tester.pumpAndSettle();
+    final previewFrameNikon = tester.widget<WatermarkPreviewFrame>(
+      find.byType(WatermarkPreviewFrame),
+    );
+    expect(previewFrameNikon.style, WatermarkStyle.nikonOfficial);
+    expect(find.textContaining('NIKON'), findsWidgets);
+
+    // 3. Download original RAW -> completes in Download/ShutterDrop -> test Transfers RAW share sheet
+    final dlBtn = find.byKey(const Key('btn_download_original'));
+    await tester.ensureVisible(dlBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(dlBtn);
+    for (var i = 0; i < 60 && cam.completedTransferCount < 1; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+
+    expect(cam.completedTransferCount, 1);
+    expect(cam.tasks.first.savedLocation, 'Download/ShutterDrop');
+    expect(find.text('Download/ShutterDrop'), findsOneWidget);
+
+    // Tap share on the completed RAW task -> choose original RAW format
+    recordedNativeCalls.clear();
+    await tester.tap(find.byTooltip('分享').first);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('btn_share_raw_original')), findsOneWidget);
+    expect(find.text('分享原格式 RAW (.NEF)'), findsOneWidget);
+    expect(find.byKey(const Key('btn_share_raw_preview')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('btn_share_raw_original')));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 80)));
+    await tester.pumpAndSettle();
+
+    final shareCall = recordedNativeCalls.firstWhere(
+      (c) => c.method == 'shareFile',
+    );
+    final shareArgs = Map<Object?, Object?>.from(shareCall.arguments as Map);
+    expect(shareArgs['filePath'].toString(), endsWith('DSC_9001.NEF'));
+    expect(shareArgs['mimeType'], 'image/x-nikon-nef');
+
+    // Close Transfers modal bottom sheet
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    // 4. Guest Drop: toggle 'switch_send_original_raw' on -> sends exact original .NEF bytes & MIME type
+    await tester.tap(find.text('送图'));
+    await tester.pumpAndSettle();
+
+    final rawSwitch = find.byKey(const Key('switch_send_original_raw'));
+    await tester.scrollUntilVisible(
+      rawSwitch,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(guestDrop.sendOriginalRaw, isFalse);
+    await tester.tap(rawSwitch);
+    await tester.pumpAndSettle();
+    expect(guestDrop.sendOriginalRaw, isTrue);
+
+    final createBtn = find.byKey(const Key('btn_create_guest_drop'));
+    await tester.scrollUntilVisible(
+      createBtn,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(createBtn);
+    for (var i = 0;
+        i < 60 && !guestDrop.hasActiveSession && guestDrop.lastError == null;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+
+    expect(guestDrop.hasActiveSession, isTrue);
+    expect(capturedCloudPhotos, hasLength(1));
+    expect(capturedCloudPhotos.first.filename, 'DSC_9001.NEF');
+    expect(capturedCloudPhotos.first.mimeType, 'image/x-nikon-nef');
+    expect(capturedCloudPhotos.first.bytes, equals(nefBytes));
 
     await tester.runAsync(() => guestDrop.destroySession());
     await tester.runAsync(() => cam.disconnect());

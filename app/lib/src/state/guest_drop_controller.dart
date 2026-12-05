@@ -48,6 +48,7 @@ class GuestDropController extends ChangeNotifier {
   GuestDropMode _mode = GuestDropMode.cloudRelay;
   int _ttlMinutes = 15;
   WatermarkStyle _watermarkStyle = WatermarkStyle.none;
+  bool _sendOriginalRaw = false;
   PhotographerCard _photographerCard = const PhotographerCard();
   String _hotspotSsid = 'ShutterDrop_AP';
   String _hotspotPassword = '';
@@ -83,6 +84,7 @@ class GuestDropController extends ChangeNotifier {
   GuestDropMode get mode => _mode;
   int get ttlMinutes => _ttlMinutes;
   WatermarkStyle get watermarkStyle => _watermarkStyle;
+  bool get sendOriginalRaw => _sendOriginalRaw;
   PhotographerCard get photographerCard => _photographerCard;
   String get hotspotSsid => _hotspotSsid;
   String get hotspotPassword => _hotspotPassword;
@@ -257,6 +259,12 @@ class GuestDropController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setSendOriginalRaw(bool value) {
+    if (_sendOriginalRaw == value) return;
+    _sendOriginalRaw = value;
+    notifyListeners();
+  }
+
   void setShowWifiQr(bool show) {
     _showWifiQr = show;
     notifyListeners();
@@ -302,6 +310,25 @@ class GuestDropController extends ChangeNotifier {
     final prepared = <GuestDropPhoto>[];
     for (var i = 0; i < items.length; i++) {
       final item = items[i];
+      if (_sendOriginalRaw && item.isRaw) {
+        final rawBytes = await cam.readOriginalMediaBytes(item);
+        if (rawBytes == null || rawBytes.isEmpty) {
+          throw StateError('无法读取原始 RAW 原片：${item.filename}');
+        }
+        prepared.add(
+          GuestDropPhoto(
+            id: 'p${i + 1}',
+            filename: item.filename,
+            mimeType: item.mimeType,
+            bytes: rawBytes,
+            cameraModel: item.exif?.model ?? cam.cameraModel,
+            exposureSummary: item.exif?.exposureSummary,
+            filterName: null,
+          ),
+        );
+        continue;
+      }
+
       final preview = await cam.fetchInstantPreview(item);
       if (preview == null) continue;
 

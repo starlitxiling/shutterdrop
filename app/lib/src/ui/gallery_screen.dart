@@ -58,10 +58,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
       return ColoredBox(
         color: ShutterDropColors.canvas,
         child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 320),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 320),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -113,6 +113,27 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     onPressed: widget.onGoConnect,
                     icon: const Icon(Icons.cable_rounded, size: 18),
                     label: const Text('前往连接相机'),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    key: const Key('btn_open_local_raw'),
+                    onPressed: controller.isConnecting
+                        ? null
+                        : () async {
+                            await controller.openLocalMediaFile();
+                          },
+                    icon: const Icon(Icons.folder_open_rounded, size: 18),
+                    label: const Text('打开本地 RAW 原片'),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    '支持 NEF / ARW / CR3 / RAF / 3FR / RW2 / ORF / DNG 等',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.5,
+                      color: ShutterDropColors.textMuted,
+                    ),
                   ),
                 ],
               ),

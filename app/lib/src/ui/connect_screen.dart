@@ -220,6 +220,14 @@ class _ConnectScreenState extends State<ConnectScreen> {
     }
   }
 
+  Future<void> _openLocalRawFile() async {
+    widget.controller.clearStatusError();
+    final item = await widget.controller.openLocalMediaFile();
+    if (item != null && mounted) {
+      widget.onConnectedGoGallery();
+    }
+  }
+
   Future<void> _openCameraQrSheet() async {
     widget.controller.clearStatusError();
     await CameraQrScanSheet.show(
@@ -909,6 +917,14 @@ class _ConnectScreenState extends State<ConnectScreen> {
                 title: '相机二维码 / 热点配网',
                 subtitle: '用系统相机扫码连热点，或粘贴/输入相机 Wi-Fi 信息',
                 onTap: _openCameraQrSheet,
+              ),
+              const Divider(height: 1, indent: 56),
+              _HelperActionRow(
+                key: const Key('row_open_local_raw'),
+                icon: Icons.folder_open_rounded,
+                title: '打开本地 RAW 原片',
+                subtitle: '直接预览与调色手机里的 NEF / ARW / CR3 / RAF / RW2 / ORF / DNG',
+                onTap: _openLocalRawFile,
               ),
               const Divider(height: 1, indent: 56),
               _HelperActionRow(

@@ -114,6 +114,22 @@ Future<StreamedDiskTarget?> openDiskStreamTarget(String filename) async {
   return StreamedDiskTarget(path: path, file: file);
 }
 
+Future<Uint8List?> readLocalFileBytes(String path) async {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) return null;
+  final file = File(trimmed);
+  if (!await file.exists()) return null;
+  return file.readAsBytes();
+}
+
+Future<int?> getLocalFileSize(String path) async {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) return null;
+  final file = File(trimmed);
+  if (!await file.exists()) return null;
+  return file.length();
+}
+
 Future<void> streamFileInChunks(
   String path, {
   required FutureOr<void> Function(Uint8List chunk) onChunk,
@@ -139,7 +155,15 @@ Future<String> publishFileToGallery({
     mimeType: mimeType,
     albumName: 'ShutterDrop',
   );
-  return saved ? '相册 / ShutterDrop' : '本地文件已落盘 ($filename)';
+  if (!saved) {
+    return '本地文件已落盘 ($filename)';
+  }
+  final kind = CameraMediaItem.classifyMediaKind(filename);
+  return switch (kind) {
+    MediaKind.raw => 'Download/ShutterDrop',
+    MediaKind.video => 'Movies/ShutterDrop',
+    MediaKind.jpeg || MediaKind.other => '相册 / ShutterDrop',
+  };
 }
 
 Future<String> saveAndShareMediaBytes({

@@ -1103,6 +1103,29 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
             const Divider(height: 1, color: ShutterDropColors.border),
             const SizedBox(height: 4),
 
+            SwitchListTile.adaptive(
+              key: const Key('switch_send_original_raw'),
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text(
+                '发送原始 RAW 原片',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: ShutterDropColors.textPrimary,
+                ),
+              ),
+              subtitle: const Text(
+                '开启后直传 .NEF / .ARW / .CR3 等原文件（默认自动转高清直出图）',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: ShutterDropColors.textSecondary,
+                ),
+              ),
+              value: gd.sendOriginalRaw,
+              onChanged: gd.setSendOriginalRaw,
+            ),
+
             // Subtle photographer card toggle
             SwitchListTile(
               key: const Key('switch_photographer_card'),

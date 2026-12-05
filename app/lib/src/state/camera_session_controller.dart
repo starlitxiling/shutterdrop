@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:camera_core/camera_core.dart';
 import 'package:camera_drivers/camera_drivers.dart';
@@ -7,6 +8,7 @@ import 'package:shutterdrop_native/shutterdrop_native.dart';
 
 import '../share/exif_watermark_renderer.dart';
 import 'ble_gps_controller.dart';
+import 'local_file_camera_session.dart';
 import 'native_usb_session.dart';
 import 'platform_bridge.dart';
 import 'saved_camera_store.dart';
@@ -83,12 +85,14 @@ class CameraSessionController extends ChangeNotifier {
     ShutterDropNative? native,
     Future<CameraSession> Function(CameraBrand brand)? simulatorStarter,
     Future<FtpPushSession> Function()? ftpStarter,
+    Future<PickedLocalFile?> Function()? localFilePicker,
   })  : _ledger = ledger ?? TransferLedger(native: native),
         _native = native ?? ShutterDropNative.instance,
         _savedCameras = savedCameras ?? SavedCameraStore(native: native),
         _ownsSavedCameras = savedCameras == null,
         _simulatorStarter = simulatorStarter ?? createSimulatorSession,
-        _ftpStarter = ftpStarter ?? startPlatformFtpReceiver {
+        _ftpStarter = ftpStarter ?? startPlatformFtpReceiver,
+        _localFilePicker = localFilePicker {
     _savedCameras.addListener(_safeNotify);
   }
 
@@ -98,6 +102,7 @@ class CameraSessionController extends ChangeNotifier {
   final bool _ownsSavedCameras;
   final Future<CameraSession> Function(CameraBrand brand) _simulatorStarter;
   final Future<FtpPushSession> Function() _ftpStarter;
+  final Future<PickedLocalFile?> Function()? _localFilePicker;
 
   CameraSession? _session;
   StreamSubscription<NativeEvent>? _nativeSub;
@@ -1262,6 +1267,61 @@ class CameraSessionController extends ChangeNotifier {
     return item;
   }
 
+  /// Opens a local RAW / media file from device storage into a
+  /// [LocalFileCameraSession] (appending if a local session is already active).
+  Future<CameraMediaItem?> openLocalMediaFile() async {
+    final picker = _localFilePicker;
+    final picked = picker != null
+        ? await picker()
+        : await _native.pickLocalMediaFile();
+    if (picked == null || picked.filePath.trim().isEmpty) {
+      return null;
+    }
+
+    _lastSleepNotice = null;
+    _isConnecting = true;
+    _statusError = null;
+    _safeNotify();
+
+    try {
+      final current = _session;
+      if (current is LocalFileCameraSession && current.isConnected) {
+        final added = await current.addLocalFile(picked);
+        _largePreviewCache.remove(added.id);
+        _thumbCache.remove(added.id);
+        await reloadMedia();
+        return added;
+      }
+
+      await disconnect();
+      final localSession = LocalFileCameraSession();
+      final added = await localSession.addLocalFile(picked);
+      await _attachSession(localSession);
+      return added;
+    } catch (e) {
+      _statusError = '打开本地文件失败: $e';
+      _safeNotify();
+      return null;
+    } finally {
+      _isConnecting = false;
+      _safeNotify();
+    }
+  }
+
+  /// Streams exact original file bytes from the active [CameraSession] without
+  /// re-encoding (used for bit-exact original RAW delivery).
+  Future<Uint8List?> readOriginalMediaBytes(CameraMediaItem item) async {
+    final session = _session;
+    if (session == null || !session.isConnected) return null;
+    final builder = BytesBuilder(copy: false);
+    await session.downloadMedia(
+      item.id,
+      onChunk: builder.add,
+    );
+    final bytes = builder.takeBytes();
+    return bytes.isEmpty ? null : bytes;
+  }
+
   /// Sends a BLE wakeup pulse to a powered-off camera, then immediately establishes
   /// a high-speed Wi-Fi TCP session (avoiding slow BLE 2MP transfer).
   Future<bool> wakePowerOffCameraAndConnect({
@@ -1650,7 +1710,7 @@ class CameraSessionController extends ChangeNotifier {
         sourceLabel: item.isRaw
             ? '${item.formatTag} 内嵌高清预览'
             : (extracted?.sourceLabel ?? item.formatTag),
-        exif: extracted?.exif ?? item.exif,
+        exif: ExifParser.merge(extracted?.exif, item.exif),
       );
       _largePreviewCache[item.id] = data;
       return data;
@@ -1775,8 +1835,12 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
-  Future<String> shareCompletedTask(TransferTaskItem task) async {
-    if (task.localFilePath != null && !task.item.isRaw) {
+  Future<String> shareCompletedTask(
+    TransferTaskItem task, {
+    bool preferOriginalRaw = false,
+  }) async {
+    if (task.localFilePath != null &&
+        (!task.item.isRaw || preferOriginalRaw)) {
       final shared = await _native.shareFile(
         filePath: task.localFilePath!,
         mimeType: task.item.mimeType,
@@ -1784,6 +1848,11 @@ class CameraSessionController extends ChangeNotifier {
       );
       if (shared) {
         _lastShareFeedback = '已调起系统分享：${task.item.filename}';
+        notifyListeners();
+        return _lastShareFeedback!;
+      }
+      if (preferOriginalRaw) {
+        _lastShareFeedback = '已保存到本地：${task.item.filename}';
         notifyListeners();
         return _lastShareFeedback!;
       }

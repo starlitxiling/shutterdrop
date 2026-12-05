@@ -288,9 +288,16 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                           spacing: 6,
                           runSpacing: 6,
                           children: [
+                            if (widget.item.isRaw)
+                              _ExifMetaPill(
+                                key: const Key('pill_native_raw_format'),
+                                text:
+                                    '${CameraMediaItem.describeRawFormat(widget.item.filename)} 原生 RAW',
+                                accentTint: true,
+                              ),
                             _ExifMetaPill(
                               text: preview.sourceLabel,
-                              accentTint: widget.item.isRaw,
+                              accentTint: false,
                             ),
                             if (isTinted && !_compareOriginal)
                               _ExifMetaPill(
@@ -807,7 +814,13 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                 widget.onQueuedDownload();
                               },
                               icon: const Icon(Icons.download_rounded, size: 16),
-                              label: const Text('存原图'),
+                              label: Text(
+                                widget.item.isRaw
+                                    ? '存 RAW 原片 (.${widget.item.formatTag})'
+                                    : '存原图',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ),
                         ],
@@ -826,6 +839,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
 
 class _ExifMetaPill extends StatelessWidget {
   const _ExifMetaPill({
+    super.key,
     required this.text,
     this.accentTint = false,
   });
