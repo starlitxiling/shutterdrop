@@ -90,8 +90,28 @@ class LocalFileCameraSession implements CameraSession {
     final filename = picked.filename.trim().isNotEmpty
         ? picked.filename.trim()
         : _basename(filePath);
-    final kind = CameraMediaItem.classifyMediaKind(filename);
-    final formatTag = CameraMediaItem.extractFormatTag(filename, kind);
+    final hasExtension = _hasFileExtension(filename);
+    final isJpegMagic = bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF;
+    final isPngMagic = bytes.length >= 4 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47;
+
+    var kind = CameraMediaItem.classifyMediaKind(filename);
+    var formatTag = CameraMediaItem.extractFormatTag(filename, kind);
+    if (!hasExtension) {
+      if (isJpegMagic) {
+        kind = MediaKind.jpeg;
+        formatTag = 'JPG';
+      } else if (isPngMagic) {
+        kind = MediaKind.jpeg;
+        formatTag = 'PNG';
+      }
+    }
 
     final extracted = RawPreviewExtractor.extract(bytes, filename: filename);
     final directExif = ExifParser.parse(bytes);
@@ -100,7 +120,9 @@ class LocalFileCameraSession implements CameraSession {
     Uint8List? previewBytes = extracted?.jpegBytes;
     if (previewBytes == null &&
         (kind == MediaKind.jpeg ||
-            filename.toLowerCase().endsWith('.png'))) {
+            filename.toLowerCase().endsWith('.png') ||
+            isJpegMagic ||
+            isPngMagic)) {
       previewBytes = Uint8List.fromList(bytes);
     }
 
@@ -174,6 +196,12 @@ class LocalFileCameraSession implements CameraSession {
     final normalized = path.replaceAll('\\', '/');
     final slash = normalized.lastIndexOf('/');
     return slash >= 0 ? normalized.substring(slash + 1) : normalized;
+  }
+
+  static bool _hasFileExtension(String filename) {
+    final base = _basename(filename).trim();
+    final dot = base.lastIndexOf('.');
+    return dot > 0 && dot < base.length - 1;
   }
 
   _LocalMediaEntry? _findEntry(String mediaId) {
@@ -289,7 +317,18 @@ class LocalFileCameraSession implements CameraSession {
   @override
   Future<void> disconnect() async {
     _connected = false;
+    final pathsToClean = _entries
+        .map((e) => e.filePath.trim())
+        .where((p) => p.isNotEmpty)
+        .toList(growable: false);
     _entries.clear();
+    for (final path in pathsToClean) {
+      try {
+        await deleteLocalPickedTempFileIfOwned(path);
+      } catch (_) {
+        // Safe best-effort cleanup.
+      }
+    }
     if (!_events.isClosed) {
       await _events.close();
     }

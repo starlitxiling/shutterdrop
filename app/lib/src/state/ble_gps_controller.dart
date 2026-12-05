@@ -1,19 +1,82 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:camera_core/camera_core.dart';
 import 'package:camera_drivers/camera_drivers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shutterdrop_native/shutterdrop_native.dart';
 
+import 'saved_camera_store.dart';
+
+class BleWakeupOutcome {
+  const BleWakeupOutcome({
+    required this.succeeded,
+    this.ssid,
+    this.passphrase,
+    this.clientDeviceId,
+    this.clientNonce,
+    this.cameraSerial,
+    this.diagnosticNote,
+    this.sonyAdvInfo,
+  });
+
+  final bool succeeded;
+  final String? ssid;
+  final String? passphrase;
+  final int? clientDeviceId;
+  final int? clientNonce;
+  final String? cameraSerial;
+  final String? diagnosticNote;
+  final SonyBleAdvInfo? sonyAdvInfo;
+}
+
+class _PendingCharWaiter {
+  _PendingCharWaiter({
+    required this.uuid,
+    required this.completer,
+    required this.timer,
+    this.predicate,
+  });
+
+  final String uuid;
+  final Completer<Uint8List> completer;
+  final Timer timer;
+  final bool Function(Uint8List bytes)? predicate;
+}
+
+class _BufferedCharNotification {
+  const _BufferedCharNotification({
+    required this.uuid,
+    required this.bytes,
+    required this.receivedAt,
+  });
+
+  final String uuid;
+  final Uint8List bytes;
+  final DateTime receivedAt;
+}
+
 class BleGpsController extends ChangeNotifier {
   BleGpsController({
     ShutterDropNative? native,
+    SavedCameraStore? savedCameras,
     this.onDeviceConnected,
-  }) : _native = native ?? ShutterDropNative.instance;
+    Random? random,
+  })  : _native = native ?? ShutterDropNative.instance,
+        _savedCameras = savedCameras,
+        _random = random ?? Random.secure();
 
   final ShutterDropNative _native;
+  SavedCameraStore? _savedCameras;
+  final Random _random;
   void Function(String deviceId, String deviceName)? onDeviceConnected;
   StreamSubscription<NativeEvent>? _sub;
+
+  final StreamController<({String uuid, Uint8List bytes})> _charChanges =
+      StreamController<({String uuid, Uint8List bytes})>.broadcast();
+  final List<_PendingCharWaiter> _pendingCharWaiters = <_PendingCharWaiter>[];
+  final List<_BufferedCharNotification> _bufferedCharNotifications =
+      <_BufferedCharNotification>[];
 
   bool _scanning = false;
   bool _connected = false;
@@ -24,12 +87,18 @@ class BleGpsController extends ChangeNotifier {
   String? _connectedDeviceName;
   String? _lastError;
 
+  String? _nikonAuthenticatedDeviceId;
+  String? _preferredSortName;
+  int? _preferredNikonClientDeviceId;
+
   double? _latitude;
   double? _longitude;
   double? _altitudeMeters;
   DateTime? _lastPushTime;
 
   final List<NativeBleDevice> _discovered = [];
+  final Map<String, SonyBleAdvInfo> _sonyAdvByDeviceId = {};
+  final Map<String, NikonBleAdvInfo> _nikonAdvByDeviceId = {};
   final List<GattLogEntry> _logs = [];
 
   bool get isScanning => _scanning;
@@ -47,6 +116,40 @@ class BleGpsController extends ChangeNotifier {
   DateTime? get lastPushTime => _lastPushTime;
   List<NativeBleDevice> get discovered => List.unmodifiable(_discovered);
   List<GattLogEntry> get logs => List.unmodifiable(_logs);
+  Stream<({String uuid, Uint8List bytes})> get characteristicChanges =>
+      _charChanges.stream;
+
+  SonyBleAdvInfo? get activeSonyAdvInfo =>
+      _connectedDeviceId != null ? _sonyAdvByDeviceId[_connectedDeviceId!] : null;
+
+  SonyBleAdvInfo? sonyAdvInfoFor(String? deviceId) =>
+      deviceId == null ? null : _sonyAdvByDeviceId[deviceId];
+
+  NikonBleAdvInfo? nikonAdvInfoFor(String? deviceId) =>
+      deviceId == null ? null : _nikonAdvByDeviceId[deviceId];
+
+  void attachSavedCameras(SavedCameraStore savedCameras) {
+    _savedCameras = savedCameras;
+    final nikonProfile = savedCameras.forBrand(CameraBrand.nikon);
+    if (nikonProfile != null) {
+      setSortPreferences(
+        preferredName: nikonProfile.bleDeviceName ?? nikonProfile.displayName,
+        preferredNikonClientDeviceId: nikonProfile.bleClientDeviceId,
+      );
+    }
+  }
+
+  void setSortPreferences({
+    String? preferredName,
+    int? preferredNikonClientDeviceId,
+  }) {
+    _preferredSortName = preferredName?.trim();
+    _preferredNikonClientDeviceId = preferredNikonClientDeviceId;
+    if (_discovered.isNotEmpty) {
+      _sortDiscovered();
+      notifyListeners();
+    }
+  }
 
   bool get _hasUsableCoordinates =>
       (_hasRealLocationFix || _simulatedBle) &&
@@ -86,17 +189,116 @@ class BleGpsController extends ChangeNotifier {
     if (lower.startsWith('z_') || lower.startsWith('z ')) return true;
     return lower.contains('nikon') ||
         lower.contains('eos') ||
+        lower.contains('canon') ||
         lower.contains('ilce') ||
+        lower.contains('sony camera') ||
         lower.contains('fuji') ||
         lower.contains('x2d');
   }
 
-  static int _devicePriority(NativeBleDevice d) {
-    if (d.bonded && d.isCamera) return 3;
-    if (d.isCamera) return 2;
-    if (d.bonded) return 1;
-    return 0;
+  static NikonBleAdvInfo? parseNikonAdv(NativeBleDevice d) {
+    if (d.manufacturerCompanyId != NikonBleUuids.companyId ||
+        d.manufacturerData.length < 4) {
+      return null;
+    }
+    final bytes = Uint8List.fromList(d.manufacturerData);
+    return NikonBleAdvInfo.tryParseManufacturerData(
+          bytes,
+          hasCompanyIdPrefix: false,
+        ) ??
+        NikonBleAdvInfo.tryParseManufacturerData(bytes);
   }
+
+  static SonyBleAdvInfo? parseSonyAdv(NativeBleDevice d) {
+    if (d.manufacturerCompanyId != SonyBleUuids.companyId ||
+        d.manufacturerData.length < 2) {
+      return null;
+    }
+    final bytes = Uint8List.fromList(d.manufacturerData);
+    return SonyBleAdvInfo.tryParseManufacturerData(
+          bytes,
+          includesCompanyId: false,
+        ) ??
+        SonyBleAdvInfo.tryParseManufacturerData(
+          bytes,
+          includesCompanyId: true,
+        );
+  }
+
+  static bool hasVerifiedCameraMfgData(NativeBleDevice d) {
+    if (d.manufacturerCompanyId == NikonBleUuids.companyId &&
+        d.manufacturerData.length >= 4) {
+      return true;
+    }
+    if (d.manufacturerCompanyId == SonyBleUuids.companyId) {
+      return parseSonyAdv(d) != null;
+    }
+    if (d.manufacturerCompanyId == CanonBleUuids.companyId) {
+      return true;
+    }
+    return false;
+  }
+
+  @visibleForTesting
+  static int devicePriorityFor(
+    NativeBleDevice d, {
+    String? preferredName,
+    int? preferredNikonClientDeviceId,
+  }) {
+    final verifiedMfg = hasVerifiedCameraMfgData(d);
+    final sonyRejectedNonCamera =
+        d.manufacturerCompanyId == SonyBleUuids.companyId &&
+            parseSonyAdv(d) == null;
+    final isCam = !sonyRejectedNonCamera &&
+        (d.isCamera || verifiedMfg || _looksLikeCameraName(d.name));
+
+    // Live scan hits MUST rank strictly above static bondedDevices entries
+    // so rotated Nikon Z5 RPA MACs never lose to stale cached addresses.
+    final int baseTier;
+    if (d.fromLiveScan && verifiedMfg) {
+      baseTier = 500;
+    } else if (d.fromLiveScan && isCam) {
+      baseTier = 400;
+    } else if (!d.fromLiveScan && isCam) {
+      baseTier = 200;
+    } else if (d.fromLiveScan) {
+      baseTier = 100;
+    } else if (d.bonded) {
+      baseTier = 50;
+    } else {
+      baseTier = 0;
+    }
+
+    var tieBonus = 0;
+    if (isCam) {
+      if (preferredNikonClientDeviceId != null) {
+        final nikonAdv = parseNikonAdv(d);
+        if (nikonAdv != null && nikonAdv.deviceId == preferredNikonClientDeviceId) {
+          tieBonus += 40;
+        }
+      }
+      final cleanPref = preferredName?.trim().toLowerCase() ?? '';
+      if (cleanPref.isNotEmpty) {
+        final cleanName = d.name.trim().toLowerCase();
+        if (cleanName == cleanPref ||
+            cleanName.contains(cleanPref) ||
+            cleanPref.contains(cleanName)) {
+          tieBonus += 20;
+        }
+      }
+      if (d.bonded) {
+        tieBonus += 5;
+      }
+    }
+
+    return baseTier + tieBonus;
+  }
+
+  int _devicePriority(NativeBleDevice d) => devicePriorityFor(
+        d,
+        preferredName: _preferredSortName,
+        preferredNikonClientDeviceId: _preferredNikonClientDeviceId,
+      );
 
   static String _formatBleError({
     int? status,
@@ -104,10 +306,10 @@ class BleGpsController extends ChangeNotifier {
     required String rawMessage,
   }) {
     if (status == 5) {
-      return '蓝牙鉴权被相机拒绝（GATT status=5）：请在系统蓝牙或 SnapBridge 完成配对鉴权后重试';
+      return '蓝牙鉴权被相机拒绝（GATT status=5）：首次配对请在相机菜单进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，或关闭尼康官方 SnapBridge 后台占线后重试';
     }
     if (status == 15) {
-      return '蓝牙通道需要加密配对（GATT status=15）：请先在系统蓝牙中配对相机';
+      return '蓝牙通道需要加密配对（GATT status=15）：请先在相机「连接到智能设备 → 配对(蓝牙) → 开始配对」与系统蓝牙完成配对，并关闭 SnapBridge 后台占线后重试';
     }
     if (status == 133) {
       return '蓝牙底层连接异常（GATT_ERROR 133）：请关闭再开启手机蓝牙或重启相机后重试';
@@ -128,21 +330,185 @@ class BleGpsController extends ChangeNotifier {
     });
   }
 
+  static Uint8List _extractEventBytes(Object? raw) {
+    if (raw is Uint8List) return raw;
+    if (raw is List) {
+      return Uint8List.fromList(
+        raw.whereType<num>().map((n) => n.toInt() & 0xFF).toList(growable: false),
+      );
+    }
+    return Uint8List(0);
+  }
+
+  void _failPendingCharWaiters(String reason) {
+    if (_pendingCharWaiters.isEmpty) return;
+    final pending = List<_PendingCharWaiter>.from(_pendingCharWaiters);
+    _pendingCharWaiters.clear();
+    for (final w in pending) {
+      w.timer.cancel();
+      if (!w.completer.isCompleted) {
+        w.completer.completeError(StateError(reason));
+      }
+    }
+  }
+
+  void _clearBufferedNotificationsFor(String uuid) {
+    final normalized = uuid.trim().toLowerCase();
+    _bufferedCharNotifications.removeWhere((n) => n.uuid == normalized);
+  }
+
+  /// Registers a one-shot awaitable waiter for `ble_characteristic_changed` on
+  /// [characteristicUuid]. Call before triggering a write when awaiting an
+  /// immediate indication/notification so events are never missed.
+  Future<Uint8List> waitForCharacteristicChange(
+    String characteristicUuid, {
+    Duration timeout = const Duration(seconds: 8),
+    bool Function(Uint8List bytes)? predicate,
+  }) {
+    final targetUuid = characteristicUuid.trim().toLowerCase();
+    final now = DateTime.now();
+    _bufferedCharNotifications.removeWhere(
+      (n) => now.difference(n.receivedAt) > const Duration(seconds: 5),
+    );
+    for (var i = 0; i < _bufferedCharNotifications.length; i++) {
+      final item = _bufferedCharNotifications[i];
+      if (item.uuid == targetUuid &&
+          (predicate == null || predicate(item.bytes))) {
+        _bufferedCharNotifications.removeAt(i);
+        return Future<Uint8List>.value(item.bytes);
+      }
+    }
+
+    final completer = Completer<Uint8List>();
+    late final _PendingCharWaiter waiter;
+    final timer = Timer(timeout, () {
+      _pendingCharWaiters.remove(waiter);
+      if (!completer.isCompleted) {
+        completer.completeError(
+          TimeoutException(
+            '等待蓝牙特征 $targetUuid 通知超时 (${timeout.inSeconds}s)',
+            timeout,
+          ),
+        );
+      }
+    });
+    waiter = _PendingCharWaiter(
+      uuid: targetUuid,
+      completer: completer,
+      timer: timer,
+      predicate: predicate,
+    );
+    _pendingCharWaiters.add(waiter);
+    return completer.future;
+  }
+
+  void _handleCharacteristicChangedEvent(Map<String, Object?> payload) {
+    final uuid =
+        (payload['characteristicUuid'] ?? '').toString().trim().toLowerCase();
+    if (uuid.isEmpty) return;
+    final bytes = _extractEventBytes(payload['bytes']);
+    _charChanges.add((uuid: uuid, bytes: bytes));
+
+    for (var i = 0; i < _pendingCharWaiters.length; i++) {
+      final w = _pendingCharWaiters[i];
+      if (w.uuid == uuid && (w.predicate == null || w.predicate!(bytes))) {
+        _pendingCharWaiters.removeAt(i);
+        w.timer.cancel();
+        if (!w.completer.isCompleted) {
+          w.completer.complete(bytes);
+        }
+        return;
+      }
+    }
+
+    _bufferedCharNotifications.add(
+      _BufferedCharNotification(
+        uuid: uuid,
+        bytes: bytes,
+        receivedAt: DateTime.now(),
+      ),
+    );
+    if (_bufferedCharNotifications.length > 24) {
+      _bufferedCharNotifications.removeAt(0);
+    }
+  }
+
   void _onNativeEvent(NativeEvent event) {
     if (event.type == 'ble_device_found') {
       final incoming = NativeBleDevice.fromMap(event.payload);
       final existingIdx =
           _discovered.indexWhere((d) => d.deviceId == incoming.deviceId);
       final existing = existingIdx >= 0 ? _discovered[existingIdx] : null;
-      final merged = NativeBleDevice(
+      final useIncomingAdv = incoming.fromLiveScan ||
+          existing == null ||
+          !existing.fromLiveScan;
+      final companyId = useIncomingAdv
+          ? (incoming.manufacturerCompanyId ?? existing?.manufacturerCompanyId)
+          : (existing.manufacturerCompanyId ?? incoming.manufacturerCompanyId);
+      final mfgData = useIncomingAdv
+          ? (incoming.manufacturerData.isNotEmpty
+              ? incoming.manufacturerData
+              : (existing?.manufacturerData ?? const <int>[]))
+          : (existing.manufacturerData.isNotEmpty
+              ? existing.manufacturerData
+              : incoming.manufacturerData);
+      final name = incoming.fromLiveScan && incoming.name.trim().isNotEmpty
+          ? incoming.name
+          : (existing != null && existing.fromLiveScan && existing.name.trim().isNotEmpty
+              ? existing.name
+              : incoming.name);
+      final tempMerged = NativeBleDevice(
         deviceId: incoming.deviceId,
-        name: incoming.name,
-        rssi: incoming.rssi,
+        name: name,
+        rssi: incoming.fromLiveScan
+            ? incoming.rssi
+            : (existing?.fromLiveScan == true ? existing!.rssi : incoming.rssi),
         bonded: incoming.bonded || (existing?.bonded ?? false),
-        isCamera: incoming.isCamera ||
-            (existing?.isCamera ?? false) ||
-            _looksLikeCameraName(incoming.name),
+        isCamera: incoming.isCamera || (existing?.isCamera ?? false),
+        fromLiveScan: incoming.fromLiveScan || (existing?.fromLiveScan ?? false),
+        manufacturerCompanyId: companyId,
+        manufacturerData: mfgData,
       );
+
+      final sonyAdv = parseSonyAdv(tempMerged);
+      if (sonyAdv != null) {
+        final firstSeen = !_sonyAdvByDeviceId.containsKey(tempMerged.deviceId);
+        _sonyAdvByDeviceId[tempMerged.deviceId] = sonyAdv;
+        if (firstSeen) {
+          _appendLog(
+            direction: 'INFO',
+            uuid: SonyBleUuids.cameraControlService,
+            payload: sonyAdv.rawPayload,
+            note:
+                'Sony BLE adv: powerOn=${sonyAdv.wirelessPowerOnEnabled}, '
+                'handoverSupported=${sonyAdv.wifiHandoverSupported}, '
+                'handoverEnabled=${sonyAdv.wifiHandoverEnabled}',
+          );
+        }
+      }
+      final nikonAdv = parseNikonAdv(tempMerged);
+      if (nikonAdv != null) {
+        _nikonAdvByDeviceId[tempMerged.deviceId] = nikonAdv;
+      }
+
+      final sonyNonCamera =
+          tempMerged.manufacturerCompanyId == SonyBleUuids.companyId &&
+              sonyAdv == null;
+      final verifiedMfg = hasVerifiedCameraMfgData(tempMerged);
+      final merged = NativeBleDevice(
+        deviceId: tempMerged.deviceId,
+        name: tempMerged.name,
+        rssi: tempMerged.rssi,
+        bonded: tempMerged.bonded,
+        isCamera: !sonyNonCamera &&
+            (tempMerged.isCamera ||
+                verifiedMfg ||
+                _looksLikeCameraName(tempMerged.name)),
+        fromLiveScan: tempMerged.fromLiveScan,
+        manufacturerCompanyId: tempMerged.manufacturerCompanyId,
+        manufacturerData: tempMerged.manufacturerData,
+      );
+
       if (existingIdx >= 0) {
         _discovered[existingIdx] = merged;
       } else {
@@ -150,6 +516,8 @@ class BleGpsController extends ChangeNotifier {
       }
       _sortDiscovered();
       notifyListeners();
+    } else if (event.type == 'ble_characteristic_changed') {
+      _handleCharacteristicChangedEvent(event.payload);
     } else if (event.type == 'ble_error') {
       final status = (event.payload['status'] as num?)?.toInt();
       final operation = (event.payload['operation'] ?? 'BLE').toString();
@@ -161,15 +529,11 @@ class BleGpsController extends ChangeNotifier {
       );
       notifyListeners();
     } else if (event.type == 'ble_gatt_log') {
-      final rawBytes = (event.payload['bytes'] as List<Object?>?)
-              ?.whereType<num>()
-              .map((n) => n.toInt() & 0xFF)
-              .toList(growable: false) ??
-          const <int>[];
+      final rawBytes = _extractEventBytes(event.payload['bytes']);
       _appendLog(
         direction: (event.payload['direction'] ?? 'INFO').toString(),
         uuid: (event.payload['characteristicUuid'] ?? '').toString(),
-        payload: Uint8List.fromList(rawBytes),
+        payload: rawBytes,
         note: (event.payload['note'] ?? '').toString(),
       );
     } else if (event.type == 'location_update') {
@@ -179,7 +543,8 @@ class BleGpsController extends ChangeNotifier {
       if (lat != null && lon != null && lat.isFinite && lon.isFinite) {
         _latitude = lat;
         _longitude = lon;
-        _altitudeMeters = (alt != null && alt.isFinite) ? alt : (_altitudeMeters ?? 0.0);
+        _altitudeMeters =
+            (alt != null && alt.isFinite) ? alt : (_altitudeMeters ?? 0.0);
         _hasRealLocationFix = true;
         _lastError = null;
         if (_gpsSyncEnabled && _connected) {
@@ -193,6 +558,8 @@ class BleGpsController extends ChangeNotifier {
       _connected = false;
       _connectedDeviceId = null;
       _connectedDeviceName = null;
+      _nikonAuthenticatedDeviceId = null;
+      _failPendingCharWaiters('蓝牙连接已断开');
       notifyListeners();
     }
   }
@@ -207,6 +574,12 @@ class BleGpsController extends ChangeNotifier {
         notifyListeners();
         return;
       }
+    }
+    final nikonProfile = _savedCameras?.forBrand(CameraBrand.nikon);
+    if (nikonProfile != null) {
+      _preferredSortName ??=
+          nikonProfile.bleDeviceName ?? nikonProfile.displayName;
+      _preferredNikonClientDeviceId ??= nikonProfile.bleClientDeviceId;
     }
     _discovered.clear();
     _scanning = true;
@@ -237,7 +610,7 @@ class BleGpsController extends ChangeNotifier {
     _connected = true;
     _connectedDeviceId = 'sim-ble-nikon-z5';
     _connectedDeviceName = 'Nikon Z 5 (BLE 模拟配对)';
-    final idBytes = NikonBleCodec.buildDeviceNamePayload('ShutterDrop_App');
+    final idBytes = NikonBleCodec.buildClientDeviceName32('ShutterDrop');
     _appendLog(
       direction: 'TX',
       uuid: NikonBleUuids.deviceIdCharacteristic,
@@ -245,6 +618,278 @@ class BleGpsController extends ChangeNotifier {
       note: 'Simulated pairing & client ID write',
     );
     notifyListeners();
+  }
+
+  CameraBrand _inferBrandForDevice({
+    String? deviceId,
+    String? deviceName,
+    String? serviceUuid,
+  }) {
+    if (deviceId != null) {
+      final dev = _discovered.where((d) => d.deviceId == deviceId).firstOrNull;
+      if (dev?.manufacturerCompanyId == NikonBleUuids.companyId) {
+        return CameraBrand.nikon;
+      }
+      if (dev?.manufacturerCompanyId == CanonBleUuids.companyId) {
+        return CameraBrand.canon;
+      }
+      if (dev?.manufacturerCompanyId == SonyBleUuids.companyId) {
+        return CameraBrand.sony;
+      }
+    }
+    if (serviceUuid != null && serviceUuid.trim().isNotEmpty) {
+      final lowerSvc = serviceUuid.trim().toLowerCase();
+      if (lowerSvc == NikonBleUuids.smartDeviceService) {
+        return CameraBrand.nikon;
+      }
+      if (lowerSvc == CanonBleUuids.wifiService ||
+          lowerSvc == CanonBleUuids.handshakeService) {
+        return CameraBrand.canon;
+      }
+      if (lowerSvc == SonyBleUuids.cameraControlService) {
+        return CameraBrand.sony;
+      }
+    }
+    final lowerName = (deviceName ?? '').toLowerCase();
+    if (lowerName.contains('canon') || lowerName.contains('eos')) {
+      return CameraBrand.canon;
+    }
+    if (lowerName.contains('sony') || lowerName.contains('ilce')) {
+      return CameraBrand.sony;
+    }
+    if (lowerName.contains('fuji')) {
+      return CameraBrand.fujifilm;
+    }
+    if (lowerName.contains('x2d') || lowerName.contains('hasselblad')) {
+      return CameraBrand.hasselblad;
+    }
+    return CameraBrand.nikon;
+  }
+
+  int _generateNonZeroUint32() {
+    while (true) {
+      final hi = _random.nextInt(0x10000);
+      final lo = _random.nextInt(0x10000);
+      final val = ((hi << 16) | lo) & 0xFFFFFFFF;
+      if (val != 0) return val;
+    }
+  }
+
+  Uint8List _generateTimestamp8() {
+    final out = Uint8List(8);
+    for (var i = 0; i < 8; i++) {
+      out[i] = _random.nextInt(256);
+    }
+    return out;
+  }
+
+  Future<void> _persistNikonIdentity({
+    required int clientDeviceId,
+    required int clientNonce,
+    String? cameraSerial,
+    String? wifiSsid,
+    String? wifiPassphrase,
+  }) async {
+    final store = _savedCameras;
+    if (store == null) return;
+    if (!store.isLoaded) {
+      await store.load();
+    }
+    final existing = store.forBrand(CameraBrand.nikon);
+    await store.rememberCamera(
+      SavedCameraProfile(
+        brand: CameraBrand.nikon,
+        displayName: existing?.displayName ??
+            ((cameraSerial != null && cameraSerial.isNotEmpty)
+                ? 'Nikon ($cameraSerial)'
+                : CameraBrand.nikon.displayName),
+        wifiSsid: (wifiSsid != null && wifiSsid.isNotEmpty)
+            ? wifiSsid
+            : (existing?.wifiSsid ?? ''),
+        wifiPassphrase: (wifiPassphrase != null && wifiPassphrase.isNotEmpty)
+            ? wifiPassphrase
+            : (existing?.wifiPassphrase ?? ''),
+        lastGatewayHost: existing?.lastGatewayHost ??
+            PowerOffWakeupCatalog.nikon.defaultGatewayHost,
+        wifiBssid: existing?.wifiBssid,
+        bleDeviceId: _connectedDeviceId ?? existing?.bleDeviceId,
+        bleDeviceName: _connectedDeviceName ?? existing?.bleDeviceName,
+        bleClientDeviceId: clientDeviceId,
+        bleClientNonce: clientNonce,
+        lastConnectedAt: DateTime.now(),
+      ),
+    );
+  }
+
+  Future<
+      ({
+        bool authenticated,
+        int clientDeviceId,
+        int clientNonce,
+        String? cameraSerial,
+        NikonConnectionConfig? config,
+      })> _runNikonBlowfishAuth({
+    SavedCameraStore? savedCameras,
+    String clientName = 'ShutterDrop',
+  }) async {
+    final effectiveStore = savedCameras ?? _savedCameras;
+    if (effectiveStore != null && !effectiveStore.isLoaded) {
+      await effectiveStore.load();
+    }
+    final existingNikon = effectiveStore?.forBrand(CameraBrand.nikon);
+    final clientDeviceId =
+        existingNikon?.bleClientDeviceId ?? _generateNonZeroUint32();
+    final clientNonce =
+        existingNikon?.bleClientNonce ?? _generateNonZeroUint32();
+    if (effectiveStore != null &&
+        (existingNikon?.bleClientDeviceId != clientDeviceId ||
+            existingNikon?.bleClientNonce != clientNonce)) {
+      _savedCameras = effectiveStore;
+      await _persistNikonIdentity(
+        clientDeviceId: clientDeviceId,
+        clientNonce: clientNonce,
+      );
+    }
+
+    _clearBufferedNotificationsFor(NikonBleUuids.pairCharacteristic);
+    final sub2000Ok = await _native.bleEnableSubscription(
+      characteristicUuid: NikonBleUuids.pairCharacteristic,
+      indication: true,
+    );
+    if (!sub2000Ok) {
+      return (
+        authenticated: false,
+        clientDeviceId: clientDeviceId,
+        clientNonce: clientNonce,
+        cameraSerial: null,
+        config: null,
+      );
+    }
+    await _native.bleEnableSubscription(
+      characteristicUuid: NikonBleUuids.lssControlPointCharacteristic,
+      indication: false,
+    );
+
+    final ourTs8 = _generateTimestamp8();
+    final stage1 = NikonBleAuthHandshake.buildStage1Frame(
+      ourTimestamp8: ourTs8,
+      clientDeviceId: clientDeviceId,
+      clientNonce: clientNonce,
+    );
+    final stage2Future = waitForCharacteristicChange(
+      NikonBleUuids.pairCharacteristic,
+      timeout: const Duration(seconds: 8),
+      predicate: (bytes) =>
+          bytes.length == NikonBleAuthHandshake.frameLength &&
+          bytes[0] == NikonBleAuthHandshake.stage2,
+    );
+    final wroteStage1 = await _native.bleWriteCharacteristic(
+      serviceUuid: NikonBleUuids.smartDeviceService,
+      characteristicUuid: NikonBleUuids.pairCharacteristic,
+      bytes: stage1,
+    );
+    if (!wroteStage1) {
+      _pendingCharWaiters.removeWhere(
+        (w) => w.uuid == NikonBleUuids.pairCharacteristic.toLowerCase(),
+      );
+      return (
+        authenticated: false,
+        clientDeviceId: clientDeviceId,
+        clientNonce: clientNonce,
+        cameraSerial: null,
+        config: null,
+      );
+    }
+
+    final stage2Frame = await stage2Future;
+    final stage3 = NikonBleAuthHandshake.processStage2AndBuildStage3(
+      stage2Frame: stage2Frame,
+      ourTimestamp8: ourTs8,
+    );
+
+    final stage4Future = waitForCharacteristicChange(
+      NikonBleUuids.pairCharacteristic,
+      timeout: const Duration(seconds: 8),
+      predicate: (bytes) =>
+          bytes.length == NikonBleAuthHandshake.frameLength &&
+          bytes[0] == NikonBleAuthHandshake.stage4,
+    );
+    final wroteStage3 = await _native.bleWriteCharacteristic(
+      serviceUuid: NikonBleUuids.smartDeviceService,
+      characteristicUuid: NikonBleUuids.pairCharacteristic,
+      bytes: stage3.stage3Frame,
+    );
+    if (!wroteStage3) {
+      _pendingCharWaiters.removeWhere(
+        (w) => w.uuid == NikonBleUuids.pairCharacteristic.toLowerCase(),
+      );
+      return (
+        authenticated: false,
+        clientDeviceId: clientDeviceId,
+        clientNonce: clientNonce,
+        cameraSerial: null,
+        config: null,
+      );
+    }
+
+    final stage4Frame = await stage4Future;
+    final stage4 = NikonBleAuthHandshake.parseStage4Frame(stage4Frame);
+
+    final name32 = NikonBleCodec.buildClientDeviceName32(clientName);
+    await _native.bleWriteCharacteristic(
+      serviceUuid: NikonBleUuids.smartDeviceService,
+      characteristicUuid: NikonBleUuids.deviceIdCharacteristic,
+      bytes: name32,
+    );
+
+    await _native.bleReadCharacteristic(
+      serviceUuid: NikonBleUuids.smartDeviceService,
+      characteristicUuid: NikonBleUuids.powerControlCharacteristic,
+    );
+
+    NikonConnectionConfig? decryptedConfig;
+    final encrypted2004 = await _native.bleReadCharacteristic(
+      serviceUuid: NikonBleUuids.smartDeviceService,
+      characteristicUuid: NikonBleUuids.connectionConfigCharacteristic,
+    );
+    if (encrypted2004 != null && encrypted2004.length >= 98) {
+      decryptedConfig = NikonBleAuthHandshake.tryDecryptConnectionConfig(
+        encrypted2004: encrypted2004,
+        key1: stage4.key1,
+        key2: Uint8List.sublistView(stage1, 9, 17),
+        saltIndex: stage3.saltIndex,
+        stage1Frame: stage1,
+        stage2Frame: stage2Frame,
+      );
+    }
+
+    _nikonAuthenticatedDeviceId = _connectedDeviceId;
+    if (effectiveStore != null) {
+      _savedCameras = effectiveStore;
+      await _persistNikonIdentity(
+        clientDeviceId: clientDeviceId,
+        clientNonce: clientNonce,
+        cameraSerial: stage4.cameraSerial,
+        wifiSsid: decryptedConfig?.ssid,
+        wifiPassphrase: decryptedConfig?.passphrase,
+      );
+    }
+
+    _appendLog(
+      direction: 'INFO',
+      uuid: NikonBleUuids.pairCharacteristic,
+      payload: stage4.key1,
+      note: 'Nikon 4-stage Blowfish auth OK (serial=${stage4.cameraSerial}'
+          '${decryptedConfig != null ? ', ssid=${decryptedConfig.ssid}' : ''})',
+    );
+
+    return (
+      authenticated: true,
+      clientDeviceId: clientDeviceId,
+      clientNonce: clientNonce,
+      cameraSerial: stage4.cameraSerial,
+      config: decryptedConfig,
+    );
   }
 
   Future<bool> connectDevice(NativeBleDevice device) async {
@@ -262,12 +907,20 @@ class BleGpsController extends ChangeNotifier {
       _connected = true;
       _connectedDeviceId = device.deviceId;
       _connectedDeviceName = device.name;
-      final idBytes = NikonBleCodec.buildDeviceNamePayload('ShutterDrop_App');
-      await _native.bleWriteCharacteristic(
-        serviceUuid: NikonBleUuids.smartDeviceService,
-        characteristicUuid: NikonBleUuids.deviceIdCharacteristic,
-        bytes: idBytes,
+      _nikonAuthenticatedDeviceId = null;
+
+      final inferredBrand = _inferBrandForDevice(
+        deviceId: device.deviceId,
+        deviceName: device.name,
       );
+      if (inferredBrand == CameraBrand.nikon) {
+        try {
+          await _runNikonBlowfishAuth();
+        } catch (e) {
+          _lastError ??= '尼康蓝牙鉴权未完成：$e（首次配对请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，并关闭 SnapBridge）';
+        }
+      }
+
       onDeviceConnected?.call(device.deviceId, device.name);
       notifyListeners();
     } else {
@@ -300,6 +953,7 @@ class BleGpsController extends ChangeNotifier {
       _simulatedBle = false;
       _connected = true;
       _connectedDeviceId = trimmed;
+      _nikonAuthenticatedDeviceId = null;
       final resolvedName =
           (deviceName != null && deviceName.trim().isNotEmpty)
               ? deviceName.trim()
@@ -330,6 +984,8 @@ class BleGpsController extends ChangeNotifier {
     _simulatedBle = false;
     _connectedDeviceId = null;
     _connectedDeviceName = null;
+    _nikonAuthenticatedDeviceId = null;
+    _failPendingCharWaiters('蓝牙连接已断开');
     notifyListeners();
   }
 
@@ -397,7 +1053,6 @@ class BleGpsController extends ChangeNotifier {
     if (!_hasRealLocationFix && !_simulatedBle) {
       final granted = await _native.requestLocationPermission();
       if (granted && _connected) {
-        // Trigger native location provider so a real fix can arrive shortly.
         await _native.bleSetGpsSyncEnabled(true);
       }
       if (!_hasRealLocationFix) {
@@ -432,20 +1087,261 @@ class BleGpsController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Dispatches brand-verified BLE Wi-Fi wakeup:
+  /// - Nikon: 4-stage Blowfish auth (`00002000`) -> `00002002` 32B -> `00002004`
+  ///   best-effort decrypt -> write `[0x01]` to `00002005`.
+  /// - Canon: `CanonBleWakeupDriver` (`00010000` -> `00020003` -> `[0x0A]` ->
+  ///   `[0x01]` -> read `00020004`/`00020006`).
+  /// - Sony: `SonyBleAdvInfo` capability check + best-effort `CC06`/`CC07` read
+  ///   (never writes guessed `CC02` bytes).
+  Future<BleWakeupOutcome> wakeupCameraWifi({
+    required CameraBrand brand,
+    SavedCameraStore? savedCameras,
+    String clientName = 'ShutterDrop',
+  }) async {
+    if (_simulatedBle) {
+      final profile = PowerOffWakeupCatalog.forBrand(brand);
+      final bytes = Uint8List.fromList(
+        profile.wakeupPayloadBytes.isNotEmpty
+            ? profile.wakeupPayloadBytes
+            : const <int>[0x01],
+      );
+      _appendLog(
+        direction: 'TX',
+        uuid: profile.wakeupCharacteristicUuid,
+        payload: bytes,
+        note: 'BLE Wi-Fi high-speed wakeup pulse sent',
+      );
+      notifyListeners();
+      return const BleWakeupOutcome(succeeded: true);
+    }
+
+    if (!_connected) {
+      return const BleWakeupOutcome(
+        succeeded: false,
+        diagnosticNote: '蓝牙尚未连接',
+      );
+    }
+
+    switch (brand) {
+      case CameraBrand.nikon:
+        try {
+          int? clientDeviceId;
+          int? clientNonce;
+          String? cameraSerial;
+          NikonConnectionConfig? config;
+
+          if (_nikonAuthenticatedDeviceId != _connectedDeviceId) {
+            final authRes = await _runNikonBlowfishAuth(
+              savedCameras: savedCameras,
+              clientName: clientName,
+            );
+            clientDeviceId = authRes.clientDeviceId;
+            clientNonce = authRes.clientNonce;
+            cameraSerial = authRes.cameraSerial;
+            config = authRes.config;
+            if (!authRes.authenticated) {
+              _lastError ??=
+                  '尼康 00002000 蓝牙鉴权未通过：请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，或关闭 SnapBridge 后台占线后重试';
+              notifyListeners();
+              return BleWakeupOutcome(
+                succeeded: false,
+                clientDeviceId: clientDeviceId,
+                clientNonce: clientNonce,
+                diagnosticNote: _lastError,
+              );
+            }
+          }
+
+          final wakeBytes = Uint8List.fromList(const <int>[0x01]);
+          final ok = await _native.bleWriteCharacteristic(
+            serviceUuid: NikonBleUuids.smartDeviceService,
+            characteristicUuid:
+                NikonBleUuids.connectionEstablishmentCharacteristic,
+            bytes: wakeBytes,
+          );
+          _appendLog(
+            direction: 'TX',
+            uuid: NikonBleUuids.connectionEstablishmentCharacteristic,
+            payload: wakeBytes,
+            note: ok
+                ? 'Nikon 0x2005 [0x01] Wi-Fi AP wakeup sent'
+                : 'Nikon 0x2005 [0x01] wakeup write failed',
+          );
+          if (!ok) {
+            _lastError ??= '写入尼康 00002005 Wi-Fi 唤醒指令失败';
+          }
+          notifyListeners();
+          return BleWakeupOutcome(
+            succeeded: ok,
+            ssid: config?.ssid,
+            passphrase: config?.passphrase,
+            clientDeviceId: clientDeviceId,
+            clientNonce: clientNonce,
+            cameraSerial: cameraSerial,
+            diagnosticNote: ok ? null : _lastError,
+          );
+        } catch (e) {
+          _lastError ??=
+              '尼康蓝牙鉴权/唤醒失败：$e（首次配对请在 Z5「连接到智能设备 → 配对(蓝牙) → 开始配对」或关闭 SnapBridge 后台占线）';
+          notifyListeners();
+          return BleWakeupOutcome(
+            succeeded: false,
+            diagnosticNote: _lastError,
+          );
+        }
+
+      case CameraBrand.canon:
+        try {
+          _clearBufferedNotificationsFor(CanonBleUuids.wifiStatusCharacteristic);
+          final driver = CanonBleWakeupDriver(
+            enableNotifications: (serviceUuid, charUuid) async {
+              final ok = await _native.bleEnableSubscription(
+                characteristicUuid: charUuid,
+                indication: false,
+              );
+              if (!ok) {
+                throw CanonBleWakeupException(
+                  '无法订阅佳能 $charUuid 状态通知',
+                  phase: CanonBleWakeupPhase.subscribing,
+                );
+              }
+            },
+            writeCharacteristic: (serviceUuid, charUuid, value) async {
+              final ok = await _native.bleWriteCharacteristic(
+                serviceUuid: serviceUuid,
+                characteristicUuid: charUuid,
+                bytes: value,
+              );
+              if (!ok) {
+                throw CanonBleWakeupException(
+                  '写入佳能特征 $charUuid 失败',
+                );
+              }
+            },
+            readCharacteristic: (serviceUuid, charUuid) async {
+              final bytes = await _native.bleReadCharacteristic(
+                serviceUuid: serviceUuid,
+                characteristicUuid: charUuid,
+              );
+              if (bytes == null) {
+                throw CanonBleWakeupException(
+                  '读取佳能特征 $charUuid 失败',
+                );
+              }
+              return bytes;
+            },
+            waitForStatusNotification: (serviceUuid, charUuid, timeout) {
+              return waitForCharacteristicChange(charUuid, timeout: timeout);
+            },
+            clientName: clientName,
+          );
+          final res = await driver.wakeup();
+          _appendLog(
+            direction: 'RX',
+            uuid: CanonBleUuids.wifiSsidCharacteristic,
+            payload: res.statusBytes,
+            note: 'Canon BLE Wi-Fi wakeup ready (ssid=${res.ssid})',
+          );
+          notifyListeners();
+          return BleWakeupOutcome(
+            succeeded: true,
+            ssid: res.ssid,
+            passphrase: res.passphrase,
+          );
+        } catch (e) {
+          _lastError = '佳能 BLE 唤醒失败：$e';
+          notifyListeners();
+          return BleWakeupOutcome(
+            succeeded: false,
+            diagnosticNote: _lastError,
+          );
+        }
+
+      case CameraBrand.sony:
+        final adv = activeSonyAdvInfo;
+        final ssidBytes = await _native.bleReadCharacteristic(
+          serviceUuid: SonyBleUuids.cameraControlService,
+          characteristicUuid: SonyBleUuids.wifiSsidCharacteristic,
+        );
+        final passBytes = await _native.bleReadCharacteristic(
+          serviceUuid: SonyBleUuids.cameraControlService,
+          characteristicUuid: SonyBleUuids.wifiPasswordCharacteristic,
+        );
+        final creds = SonyBleCredentialParser.tryParse(
+          ssidBytes: ssidBytes,
+          passwordBytes: passBytes,
+        );
+        final advSummary = adv == null
+            ? '未解析到索尼 0x012D 广播标记'
+            : '关机唤醒=${adv.wirelessPowerOnEnabled ? "已开启" : "未开启"} · '
+                'Wi-Fi 交接支持=${adv.wifiHandoverSupported ? "支持" : "未知"}';
+        final diag = creds != null
+            ? '已从索尼 CC06/CC07 读取热点「${creds.ssid}」（$advSummary；索尼 CC02 唤醒指令未公开，若热点未开启请在机身「智能手机连接」打开 Wi-Fi）'
+            : '索尼 BLE 尚未公开 CC02 唤醒指令（$advSummary）；请在机身手动开启「传输/远程 → 智能手机连接」热点后直连';
+        _appendLog(
+          direction: 'INFO',
+          uuid: SonyBleUuids.cameraControlService,
+          payload: adv?.rawPayload ?? Uint8List(0),
+          note: diag,
+        );
+        notifyListeners();
+        return BleWakeupOutcome(
+          succeeded: false,
+          ssid: creds?.ssid,
+          passphrase: creds?.passphrase,
+          sonyAdvInfo: adv,
+          diagnosticNote: diag,
+        );
+
+      case CameraBrand.fujifilm:
+      case CameraBrand.hasselblad:
+      case CameraBrand.generic:
+        final diag = '${brand.displayName} 暂无公开验证的 BLE 唤醒指令，请先在机身手动开启相机 Wi-Fi 热点';
+        _appendLog(
+          direction: 'INFO',
+          uuid: PowerOffWakeupCatalog.forBrand(brand).wakeupCharacteristicUuid,
+          payload: Uint8List(0),
+          note: diag,
+        );
+        notifyListeners();
+        return BleWakeupOutcome(
+          succeeded: false,
+          diagnosticNote: diag,
+        );
+    }
+  }
+
   /// Writes the brand-specific BLE Wi-Fi wakeup sequence to the camera's
   /// wakeup GATT characteristic so a powered-off camera raises its Wi-Fi AP.
   Future<bool> triggerWifiWakeup({
+    CameraBrand? brand,
     String? serviceUuid,
     String? characteristicUuid,
     List<int>? payloadBytes,
   }) async {
+    if (serviceUuid == null &&
+        characteristicUuid == null &&
+        payloadBytes == null) {
+      final resolvedBrand = brand ??
+          _inferBrandForDevice(
+            deviceId: _connectedDeviceId,
+            deviceName: _connectedDeviceName,
+          );
+      final outcome = await wakeupCameraWifi(
+        brand: resolvedBrand,
+        savedCameras: _savedCameras,
+      );
+      return outcome.succeeded;
+    }
+
     final targetService = serviceUuid ?? NikonBleUuids.smartDeviceService;
     final targetChar =
-        characteristicUuid ?? NikonBleUuids.experimentalWifiControlCharacteristic;
+        characteristicUuid ?? NikonBleUuids.connectionEstablishmentCharacteristic;
     final bytes = Uint8List.fromList(
       (payloadBytes != null && payloadBytes.isNotEmpty)
           ? payloadBytes
-          : const <int>[0x01, 0x00],
+          : const <int>[0x01],
     );
 
     if (_simulatedBle) {
@@ -463,14 +1359,11 @@ class BleGpsController extends ChangeNotifier {
       return false;
     }
 
-    var ok = await _native.bleWriteCharacteristic(
+    final ok = await _native.bleWriteCharacteristic(
       serviceUuid: targetService,
       characteristicUuid: targetChar,
       bytes: bytes,
     );
-    if (!ok) {
-      ok = await _native.bleTriggerWifiWakeup(characteristicUuid: targetChar);
-    }
     _appendLog(
       direction: 'TX',
       uuid: targetChar,
@@ -483,21 +1376,54 @@ class BleGpsController extends ChangeNotifier {
     return ok;
   }
 
-  /// Writes the brand-specific remote sleep payload over BLE so the camera
-  /// shuts down its Wi-Fi radio and returns to low-energy standby.
+  /// Honestly writes the verified remote sleep payload over BLE ONLY when
+  /// connected and the brand has a verified sleep opcode (`[0x80]` on Nikon
+  /// `00002005`, `[0x00]` on Canon `00020002`). Returns `false` if BLE is
+  /// disconnected or the brand lacks a verified sleep command.
   Future<bool> triggerRemoteSleep({
+    CameraBrand? brand,
     String? serviceUuid,
     String? characteristicUuid,
     List<int>? payloadBytes,
   }) async {
-    final targetService = serviceUuid ?? NikonBleUuids.smartDeviceService;
-    final targetChar =
-        characteristicUuid ?? NikonBleUuids.experimentalWifiControlCharacteristic;
-    final bytes = Uint8List.fromList(
-      (payloadBytes != null && payloadBytes.isNotEmpty)
-          ? payloadBytes
-          : const <int>[0x00, 0x00],
-    );
+    final resolvedBrand = brand ??
+        _inferBrandForDevice(
+          deviceId: _connectedDeviceId,
+          deviceName: _connectedDeviceName,
+          serviceUuid: serviceUuid,
+        );
+
+    final String targetService;
+    final String targetChar;
+    final Uint8List bytes;
+
+    if (serviceUuid != null &&
+        characteristicUuid != null &&
+        payloadBytes != null &&
+        payloadBytes.isNotEmpty) {
+      targetService = serviceUuid;
+      targetChar = characteristicUuid;
+      bytes = Uint8List.fromList(payloadBytes);
+    } else if (resolvedBrand == CameraBrand.nikon) {
+      targetService = NikonBleUuids.smartDeviceService;
+      targetChar = NikonBleUuids.connectionEstablishmentCharacteristic;
+      bytes = Uint8List.fromList(const <int>[0x80]);
+    } else if (resolvedBrand == CameraBrand.canon) {
+      targetService = CanonBleUuids.wifiService;
+      targetChar = CanonBleUuids.wifiCommandCharacteristic;
+      bytes = CanonBleCodec.stopWifiCommand;
+    } else if (_simulatedBle) {
+      final profile = PowerOffWakeupCatalog.forBrand(resolvedBrand);
+      targetService = profile.bleServiceUuid;
+      targetChar = profile.wakeupCharacteristicUuid;
+      bytes = Uint8List.fromList(
+        profile.sleepPayloadBytes.isNotEmpty
+            ? profile.sleepPayloadBytes
+            : const <int>[0x00],
+      );
+    } else {
+      return false;
+    }
 
     if (_simulatedBle) {
       _appendLog(
@@ -529,20 +1455,6 @@ class BleGpsController extends ChangeNotifier {
     );
     notifyListeners();
     return ok;
-  }
-
-  void recordCompanionSleep(CameraBrand brand) {
-    final profile = PowerOffWakeupCatalog.forBrand(brand);
-    final payload = profile.sleepPayloadBytes.isNotEmpty
-        ? Uint8List.fromList(profile.sleepPayloadBytes)
-        : Uint8List.fromList(const <int>[0x00, 0x00]);
-    _appendLog(
-      direction: 'TX',
-      uuid: profile.wakeupCharacteristicUuid,
-      payload: payload,
-      note: 'Returned ${brand.englishName} Wi-Fi radio to power-off BLE standby',
-    );
-    notifyListeners();
   }
 
   void _appendLog({
@@ -578,6 +1490,8 @@ class BleGpsController extends ChangeNotifier {
   @override
   void dispose() {
     _sub?.cancel();
+    _failPendingCharWaiters('BleGpsController disposed');
+    _charChanges.close();
     super.dispose();
   }
 }

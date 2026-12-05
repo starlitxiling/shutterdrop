@@ -130,6 +130,21 @@ Future<int?> getLocalFileSize(String path) async {
   return file.length();
 }
 
+Future<void> deleteLocalPickedTempFileIfOwned(String path) async {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) return;
+  final normalized = trimmed.replaceAll('\\', '/');
+  if (!normalized.contains('/picked_raw/')) return;
+  try {
+    final file = File(trimmed);
+    if (await file.exists()) {
+      await file.delete();
+    }
+  } catch (_) {
+    // Best-effort temp file cleanup on disconnect.
+  }
+}
+
 Future<void> streamFileInChunks(
   String path, {
   required FutureOr<void> Function(Uint8List chunk) onChunk,

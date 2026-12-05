@@ -4,6 +4,7 @@
 /// `dart:io` servers/clients are exported via `package:camera_drivers/io.dart`.
 library;
 
+export 'src/canon/canon_ble_wakeup.dart';
 export 'src/canon/canon_ccapi_session.dart';
 export 'src/canon/canon_r5_driver.dart';
 export 'src/common/in_memory_ptp_transport.dart';
@@ -18,4 +19,5 @@ export 'src/nikon/nikon_blowfish.dart';
 export 'src/nikon/nikon_driver.dart';
 export 'src/simulator_factory.dart';
 export 'src/sony/sony_a7rv_driver.dart';
+export 'src/sony/sony_ble_adv.dart';
 export 'src/sony/sony_http_session.dart';

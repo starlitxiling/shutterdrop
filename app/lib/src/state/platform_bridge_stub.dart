@@ -80,6 +80,8 @@ Future<Uint8List?> readLocalFileBytes(String path) async => null;
 
 Future<int?> getLocalFileSize(String path) async => null;
 
+Future<void> deleteLocalPickedTempFileIfOwned(String path) async {}
+
 Future<void> streamFileInChunks(
   String path, {
   required FutureOr<void> Function(Uint8List chunk) onChunk,

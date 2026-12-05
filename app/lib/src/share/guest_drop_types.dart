@@ -6,6 +6,14 @@ enum GuestDropServerEventType {
   expired,
 }
 
+enum CloudDropFailureReason {
+  noCellularOrInternet,
+  tlsOrProxyBlocked,
+  timeout,
+  serverRejected,
+  unknown,
+}
+
 class GuestDropServerEvent {
   const GuestDropServerEvent({
     required this.type,
@@ -38,9 +46,13 @@ class GuestDropShareLink {
 }
 
 class CloudDropUploadException implements Exception {
-  const CloudDropUploadException(this.message);
+  const CloudDropUploadException(
+    this.message, {
+    this.reason = CloudDropFailureReason.unknown,
+  });
 
   final String message;
+  final CloudDropFailureReason reason;
 
   @override
   String toString() => message;

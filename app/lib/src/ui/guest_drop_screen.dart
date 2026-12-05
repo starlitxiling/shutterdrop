@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import '../config/app_build_config.dart';
 import '../share/exif_watermark_renderer.dart';
+import '../share/guest_drop_types.dart';
 import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
 import '../state/guest_drop_controller.dart';
@@ -1249,6 +1250,7 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
             if (gd.lastError != null) ...[
               const SizedBox(height: 12),
               Container(
+                key: const Key('card_guest_drop_error'),
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 decoration: BoxDecoration(
@@ -1258,25 +1260,117 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
                     color: ShutterDropColors.danger.withValues(alpha: 0.24),
                   ),
                 ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const Icon(
-                      Icons.error_outline_rounded,
-                      size: 16,
-                      color: ShutterDropColors.danger,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        gd.lastError!,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          height: 1.45,
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(
+                          Icons.error_outline_rounded,
+                          size: 16,
                           color: ShutterDropColors.danger,
                         ),
-                      ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            gd.lastError!,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              height: 1.45,
+                              color: ShutterDropColors.danger,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
+                    if (gd.lastFailureReason ==
+                        CloudDropFailureReason.noCellularOrInternet) ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          if (cam.isConnected)
+                            OutlinedButton.icon(
+                              key: const Key('btn_fallback_nearby_share'),
+                              onPressed: gd.isBusy ? null : _shareViaSystemNearby,
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 7,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                textStyle: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              icon: const Icon(Icons.share_rounded, size: 14),
+                              label: const Text('附近互传 / 系统分享'),
+                            ),
+                          FilledButton.icon(
+                            key: const Key('btn_fallback_hotspot'),
+                            onPressed: gd.isBusy
+                                ? null
+                                : gd.disconnectCameraWifiAndSwitchToHotspot,
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 7,
+                              ),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              textStyle: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            icon: const Icon(
+                              Icons.wifi_tethering_rounded,
+                              size: 14,
+                            ),
+                            label: const Text('断开相机 Wi-Fi，改开热点扫码'),
+                          ),
+                        ],
+                      ),
+                    ] else if (gd.lastFailureReason ==
+                            CloudDropFailureReason.tlsOrProxyBlocked &&
+                        gd.vpnActiveOnFailure) ...[
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: FilledButton.icon(
+                          key: const Key('btn_guest_open_vpn_settings'),
+                          onPressed: () async {
+                            final messenger = ScaffoldMessenger.maybeOf(context);
+                            final opened = await gd.openVpnSettings();
+                            if (!opened && mounted) {
+                              messenger?.showSnackBar(
+                                const SnackBar(
+                                  content: Text('请在系统设置 → VPN 中绕过或关闭代理后重试'),
+                                ),
+                              );
+                            }
+                          },
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 7,
+                            ),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            textStyle: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          icon: const Icon(Icons.vpn_key_outlined, size: 14),
+                          label: const Text('打开 VPN 设置'),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

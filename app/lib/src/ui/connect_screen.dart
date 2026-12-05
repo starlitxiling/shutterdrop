@@ -220,9 +220,11 @@ class _ConnectScreenState extends State<ConnectScreen> {
     }
   }
 
-  Future<void> _openLocalRawFile() async {
+  Future<void> _openLocalRawFile({bool preferGallery = true}) async {
     widget.controller.clearStatusError();
-    final item = await widget.controller.openLocalMediaFile();
+    final item = await widget.controller.openLocalMediaFile(
+      preferGallery: preferGallery,
+    );
     if (item != null && mounted) {
       widget.onConnectedGoGallery();
     }
@@ -879,7 +881,10 @@ class _ConnectScreenState extends State<ConnectScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 32),
       children: [
-        if (cam.statusError != null) _buildErrorBanner(cam),
+        if (cam.vpnHijackDetected)
+          _buildVpnHijackCard(cam)
+        else if (cam.statusError != null)
+          _buildErrorBanner(cam),
 
         if (cam.isConnecting)
           const Padding(
@@ -921,10 +926,37 @@ class _ConnectScreenState extends State<ConnectScreen> {
               const Divider(height: 1, indent: 56),
               _HelperActionRow(
                 key: const Key('row_open_local_raw'),
-                icon: Icons.folder_open_rounded,
-                title: '打开本地 RAW 原片',
-                subtitle: '直接预览与调色手机里的 NEF / ARW / CR3 / RAF / RW2 / ORF / DNG',
-                onTap: _openLocalRawFile,
+                icon: Icons.photo_library_outlined,
+                title: '打开系统相册选原片',
+                subtitle: '从系统相册挑选原图 / RAW（支持 EXIF 与定位元数据）',
+                onTap: () => _openLocalRawFile(preferGallery: true),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(54, 0, 16, 10),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    key: const Key('btn_connect_open_local_raw_files'),
+                    onPressed: cam.isConnecting
+                        ? null
+                        : () => _openLocalRawFile(preferGallery: false),
+                    style: TextButton.styleFrom(
+                      foregroundColor: ShutterDropColors.textSecondary,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    icon: const Icon(Icons.folder_open_rounded, size: 14),
+                    label: const Text('从文件管理选 RAW（浏览 Download/ 等目录）'),
+                  ),
+                ),
               ),
               const Divider(height: 1, indent: 56),
               _HelperActionRow(
@@ -964,6 +996,109 @@ class _ConnectScreenState extends State<ConnectScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildVpnHijackCard(CameraSessionController cam) {
+    return Container(
+      key: const Key('card_vpn_hijack_diagnostic'),
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: ShutterDropColors.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: ShutterDropColors.danger.withValues(alpha: 0.30),
+        ),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x0A1E1D1B),
+            blurRadius: 12,
+            offset: Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 6,
+                height: 6,
+                decoration: const BoxDecoration(
+                  color: ShutterDropColors.danger,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'VPN / 代理正在拦截相机内网连接',
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                    color: ShutterDropColors.textPrimary,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: '收起提示',
+                visualDensity: VisualDensity.compact,
+                onPressed: cam.clearStatusError,
+                icon: const Icon(
+                  Icons.close_rounded,
+                  size: 16,
+                  color: ShutterDropColors.textSecondary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            '检测到手机 VPN（如 FlClash）开启了全局路由，相机 192.168.x.x 内网握手在 500ms 内被立即重置。请在 FlClash「访问控制 / 分应用代理」中排除 ShutterDrop，或暂时关闭 VPN 后重试。',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.55,
+              color: ShutterDropColors.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            '备选方案：也可直接用 USB-C 数据线直连相机，不受 VPN 路由影响。',
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.45,
+              color: ShutterDropColors.textMuted,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              FilledButton.icon(
+                key: const Key('btn_open_vpn_settings'),
+                onPressed: () async {
+                  final opened = await cam.openVpnSettings();
+                  if (!opened && mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('请在系统设置 → VPN 中暂时关闭代理或排除 ShutterDrop'),
+                      ),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.vpn_key_outlined, size: 16),
+                label: const Text('打开 VPN 设置'),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: cam.clearStatusError,
+                child: const Text('我知道了'),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 

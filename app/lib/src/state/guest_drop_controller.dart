@@ -40,6 +40,7 @@ class GuestDropController extends ChangeNotifier {
         _cloudUploader = cloudUploader ?? uploadGuestDropToRelay;
 
   static const _settingsKey = 'shutterdrop_guest_drop_settings_v1';
+  static const int maxCellularCloudDropBytes = 60 * 1024 * 1024;
 
   final ShutterDropNative _native;
   final GuestDropLanStarter _lanServerStarter;
@@ -59,6 +60,8 @@ class GuestDropController extends ChangeNotifier {
   bool _disposed = false;
   bool _showWifiQr = false;
   String? _lastError;
+  CloudDropFailureReason? _lastFailureReason;
+  bool _vpnActiveOnFailure = false;
   String? _statusNote;
   String? _localNetworkWarning;
 
@@ -97,6 +100,8 @@ class GuestDropController extends ChangeNotifier {
       DateTime.now().isBefore(_expiresAt!);
   bool get showWifiQr => _showWifiQr;
   String? get lastError => _lastError;
+  CloudDropFailureReason? get lastFailureReason => _lastFailureReason;
+  bool get vpnActiveOnFailure => _vpnActiveOnFailure;
   String? get statusNote => _statusNote;
   String? get localNetworkWarning => _localNetworkWarning;
 
@@ -246,7 +251,33 @@ class GuestDropController extends ChangeNotifier {
       _showWifiQr = false;
     }
     _lastError = null;
+    _lastFailureReason = null;
+    _vpnActiveOnFailure = false;
     notifyListeners();
+  }
+
+  Future<void> disconnectCameraWifiAndSwitchToHotspot() async {
+    try {
+      await _native.unbindCameraWifi();
+    } on Object catch (e) {
+      debugPrint('ShutterDrop unbindCameraWifi on hotspot fallback failed: $e');
+    }
+    _mode = GuestDropMode.lanHotspot;
+    _lastError = null;
+    _lastFailureReason = null;
+    _vpnActiveOnFailure = false;
+    _statusNote = '已断开相机 Wi-Fi，已切换为「离线热点直传」：请打开手机个人热点后点击「生成取图码」';
+    await refreshNetworkHealth(isOnCameraWifi: false);
+    _safeNotify();
+  }
+
+  Future<bool> openVpnSettings() async {
+    if (kIsWeb) return false;
+    try {
+      return await _native.openVpnSettings();
+    } on Object {
+      return false;
+    }
   }
 
   void setTtlMinutes(int minutes) {
@@ -385,28 +416,32 @@ class GuestDropController extends ChangeNotifier {
 
     _isBusy = true;
     _lastError = null;
+    _lastFailureReason = null;
+    _vpnActiveOnFailure = false;
     _statusNote = null;
     notifyListeners();
 
     try {
-      // 1. Fetch & render ALL selected photos while still connected to the camera.
+      // Guard huge RAW batches over 5G cloud relay before pulling full RAW bytes.
+      if (_mode == GuestDropMode.cloudRelay && _sendOriginalRaw) {
+        final rawItems = items.where((m) => m.isRaw).toList(growable: false);
+        final estimatedRawBytes =
+            rawItems.fold<int>(0, (sum, m) => sum + m.sizeBytes);
+        if (estimatedRawBytes > maxCellularCloudDropBytes) {
+          _lastFailureReason = CloudDropFailureReason.unknown;
+          _lastError =
+              '所选原始 RAW 总计 ${(estimatedRawBytes / (1024 * 1024)).toStringAsFixed(1)} MB，超过 5G 云快传 60 MB 建议上限。大体积原片请改用「离线热点直传」或「附近互传 / 系统分享」。';
+          return false;
+        }
+      }
+
+      // 1. Fetch & render ALL selected photos while camera Wi-Fi stays bound.
       final prepared = await _preparePhotosFromMedia(
         items: items,
         cam: cam,
         filters: filters,
         watermarkStyleOverride: watermarkStyleOverride,
       );
-
-      // 2. Before uploading over 5G, unbind no-internet camera Wi-Fi on Android
-      // so the HTTPS request routes via cellular/5G automatically.
-      if (_mode == GuestDropMode.cloudRelay &&
-          cam.connectionKind == CameraConnectionKind.wifiPtpIp) {
-        try {
-          await _native.unbindCameraWifi();
-        } on Object catch (e) {
-          debugPrint('ShutterDrop unbindCameraWifi before 5G drop failed: $e');
-        }
-      }
 
       final freshIp = _mode == GuestDropMode.lanHotspot
           ? await cam.refreshLocalIpAddress()
@@ -417,9 +452,18 @@ class GuestDropController extends ChangeNotifier {
       );
     } on CloudDropUploadException catch (e) {
       _lastError = e.message;
+      _lastFailureReason = e.reason;
+      if (e.reason == CloudDropFailureReason.tlsOrProxyBlocked && !kIsWeb) {
+        try {
+          _vpnActiveOnFailure = await _native.isVpnActive();
+        } on Object {
+          _vpnActiveOnFailure = false;
+        }
+      }
       return false;
     } catch (e) {
       _lastError = '生成现场送图码失败: $e';
+      _lastFailureReason = CloudDropFailureReason.unknown;
       return false;
     } finally {
       _isBusy = false;
@@ -504,6 +548,8 @@ class GuestDropController extends ChangeNotifier {
 
     _isBusy = true;
     _lastError = null;
+    _lastFailureReason = null;
+    _vpnActiveOnFailure = false;
     notifyListeners();
 
     try {
@@ -556,12 +602,41 @@ class GuestDropController extends ChangeNotifier {
           }
         });
       } else {
-        final relayRes = await _cloudUploader(
-          relayBaseUrl: _cloudRelayUrl,
-          photos: _activePhotos,
-          photographerCard: _photographerCard,
-          ttlMinutes: _ttlMinutes,
+        final totalBytes = _activePhotos.fold<int>(
+          0,
+          (sum, p) => sum + p.bytes.length,
         );
+        if (totalBytes > maxCellularCloudDropBytes) {
+          throw CloudDropUploadException(
+            '所选文件总计 ${(totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB，超过 5G 云快传 60 MB 建议上限。大体积原片请改用「离线热点直传」或「附近互传 / 系统分享」。',
+            reason: CloudDropFailureReason.unknown,
+          );
+        }
+
+        if (!kIsWeb) {
+          try {
+            await _native.bindToCellularInternet();
+          } on Object catch (e) {
+            debugPrint('ShutterDrop bindToCellularInternet failed: $e');
+          }
+        }
+        late final CloudDropUploadResult relayRes;
+        try {
+          relayRes = await _cloudUploader(
+            relayBaseUrl: _cloudRelayUrl,
+            photos: _activePhotos,
+            photographerCard: _photographerCard,
+            ttlMinutes: _ttlMinutes,
+          );
+        } finally {
+          if (!kIsWeb) {
+            try {
+              await _native.unbindCellularInternet();
+            } on Object catch (e) {
+              debugPrint('ShutterDrop unbindCellularInternet failed: $e');
+            }
+          }
+        }
         _cloudSession = relayRes;
         _activeSessionMode = GuestDropMode.cloudRelay;
         _activeToken = relayRes.token;
@@ -584,6 +659,14 @@ class GuestDropController extends ChangeNotifier {
       return true;
     } on CloudDropUploadException catch (e) {
       _lastError = e.message;
+      _lastFailureReason = e.reason;
+      if (e.reason == CloudDropFailureReason.tlsOrProxyBlocked && !kIsWeb) {
+        try {
+          _vpnActiveOnFailure = await _native.isVpnActive();
+        } on Object {
+          _vpnActiveOnFailure = false;
+        }
+      }
       _activePhotos = const [];
       _activePhotoLinks = const [];
       _activePhotoLinkIndex = 0;
@@ -593,6 +676,7 @@ class GuestDropController extends ChangeNotifier {
       return false;
     } catch (e) {
       _lastError = '$e';
+      _lastFailureReason = CloudDropFailureReason.unknown;
       _activePhotos = const [];
       _activePhotoLinks = const [];
       _activePhotoLinkIndex = 0;

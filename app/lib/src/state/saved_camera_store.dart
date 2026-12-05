@@ -14,8 +14,11 @@ class SavedCameraProfile {
     required this.wifiSsid,
     this.wifiPassphrase = '',
     required this.lastGatewayHost,
+    this.wifiBssid,
     this.bleDeviceId,
     this.bleDeviceName,
+    this.bleClientDeviceId,
+    this.bleClientNonce,
     required this.lastConnectedAt,
   });
 
@@ -24,13 +27,40 @@ class SavedCameraProfile {
   final String wifiSsid;
   final String wifiPassphrase;
   final String lastGatewayHost;
+  final String? wifiBssid;
   final String? bleDeviceId;
   final String? bleDeviceName;
+  final int? bleClientDeviceId;
+  final int? bleClientNonce;
   final DateTime lastConnectedAt;
 
   bool get hasWifiCredentials => wifiSsid.trim().isNotEmpty;
+  bool get hasWifiBssid => normalizeWifiBssid(wifiBssid) != null;
   bool get hasBleDevice =>
       bleDeviceId != null && bleDeviceId!.trim().isNotEmpty;
+  bool get hasBleClientIdentity =>
+      bleClientDeviceId != null && bleClientNonce != null;
+
+  static final RegExp _bssidPattern =
+      RegExp(r'^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$');
+
+  static String? normalizeWifiBssid(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final lower = trimmed.toLowerCase();
+    if (lower == '02:00:00:00:00:00' ||
+        lower == '00:00:00:00:00:00' ||
+        lower == 'ff:ff:ff:ff:ff:ff') {
+      return null;
+    }
+    if (!_bssidPattern.hasMatch(lower)) return null;
+    final firstOctet = int.tryParse(lower.substring(0, 2), radix: 16);
+    if (firstOctet == null || (firstOctet & 1) != 0) {
+      return null;
+    }
+    return lower;
+  }
 
   SavedCameraProfile copyWith({
     CameraBrand? brand,
@@ -38,8 +68,12 @@ class SavedCameraProfile {
     String? wifiSsid,
     String? wifiPassphrase,
     String? lastGatewayHost,
+    String? wifiBssid,
+    bool clearWifiBssid = false,
     String? bleDeviceId,
     String? bleDeviceName,
+    int? bleClientDeviceId,
+    int? bleClientNonce,
     DateTime? lastConnectedAt,
   }) {
     return SavedCameraProfile(
@@ -48,8 +82,12 @@ class SavedCameraProfile {
       wifiSsid: wifiSsid ?? this.wifiSsid,
       wifiPassphrase: wifiPassphrase ?? this.wifiPassphrase,
       lastGatewayHost: lastGatewayHost ?? this.lastGatewayHost,
+      wifiBssid:
+          clearWifiBssid ? null : (normalizeWifiBssid(wifiBssid) ?? this.wifiBssid),
       bleDeviceId: bleDeviceId ?? this.bleDeviceId,
       bleDeviceName: bleDeviceName ?? this.bleDeviceName,
+      bleClientDeviceId: bleClientDeviceId ?? this.bleClientDeviceId,
+      bleClientNonce: bleClientNonce ?? this.bleClientNonce,
       lastConnectedAt: lastConnectedAt ?? this.lastConnectedAt,
     );
   }
@@ -60,8 +98,11 @@ class SavedCameraProfile {
         'wifiSsid': wifiSsid,
         'wifiPassphrase': wifiPassphrase,
         'lastGatewayHost': lastGatewayHost,
+        'wifiBssid': wifiBssid,
         'bleDeviceId': bleDeviceId,
         'bleDeviceName': bleDeviceName,
+        'bleClientDeviceId': bleClientDeviceId,
+        'bleClientNonce': bleClientNonce,
         'lastConnectedAt': lastConnectedAt.toUtc().toIso8601String(),
       };
 
@@ -75,14 +116,20 @@ class SavedCameraProfile {
     final parsedTime = DateTime.tryParse(rawTime)?.toLocal() ?? DateTime.now();
     final bleId = (json['bleDeviceId'] as String?)?.trim();
     final bleName = (json['bleDeviceName'] as String?)?.trim();
+    final rawBssid = json['wifiBssid'] as String?;
+    final clientId = (json['bleClientDeviceId'] as num?)?.toInt();
+    final clientNonce = (json['bleClientNonce'] as num?)?.toInt();
     return SavedCameraProfile(
       brand: brand,
       displayName: (json['displayName'] ?? brand.displayName).toString(),
       wifiSsid: (json['wifiSsid'] ?? '').toString(),
       wifiPassphrase: (json['wifiPassphrase'] ?? '').toString(),
       lastGatewayHost: (json['lastGatewayHost'] ?? '').toString(),
+      wifiBssid: normalizeWifiBssid(rawBssid),
       bleDeviceId: (bleId != null && bleId.isNotEmpty) ? bleId : null,
       bleDeviceName: (bleName != null && bleName.isNotEmpty) ? bleName : null,
+      bleClientDeviceId: clientId,
+      bleClientNonce: clientNonce,
       lastConnectedAt: parsedTime,
     );
   }
@@ -157,13 +204,27 @@ class SavedCameraStore extends ChangeNotifier {
   /// When [overwriteEmptyPassphrase] is `true` (e.g., from an explicit user
   /// Wi-Fi form or QR payload), an empty [profile.wifiPassphrase] explicitly
   /// clears any previously saved passphrase.
+  Future<void> upsert(
+    SavedCameraProfile profile, {
+    bool overwriteEmptyPassphrase = false,
+  }) =>
+      rememberCamera(
+        profile,
+        overwriteEmptyPassphrase: overwriteEmptyPassphrase,
+      );
+
   Future<void> rememberCamera(
     SavedCameraProfile profile, {
     bool overwriteEmptyPassphrase = false,
   }) async {
     final existing = _byBrand[profile.brand];
+    final normalizedIncomingBssid =
+        SavedCameraProfile.normalizeWifiBssid(profile.wifiBssid);
     final merged = existing == null
-        ? profile
+        ? profile.copyWith(
+            wifiBssid: normalizedIncomingBssid,
+            clearWifiBssid: normalizedIncomingBssid == null,
+          )
         : SavedCameraProfile(
             brand: profile.brand,
             displayName: profile.displayName.trim().isNotEmpty
@@ -179,6 +240,8 @@ class SavedCameraStore extends ChangeNotifier {
             lastGatewayHost: profile.lastGatewayHost.trim().isNotEmpty
                 ? profile.lastGatewayHost.trim()
                 : existing.lastGatewayHost,
+            wifiBssid: normalizedIncomingBssid ??
+                SavedCameraProfile.normalizeWifiBssid(existing.wifiBssid),
             bleDeviceId: (profile.bleDeviceId != null &&
                     profile.bleDeviceId!.trim().isNotEmpty)
                 ? profile.bleDeviceId!.trim()
@@ -187,10 +250,21 @@ class SavedCameraStore extends ChangeNotifier {
                     profile.bleDeviceName!.trim().isNotEmpty)
                 ? profile.bleDeviceName!.trim()
                 : existing.bleDeviceName,
+            bleClientDeviceId:
+                profile.bleClientDeviceId ?? existing.bleClientDeviceId,
+            bleClientNonce: profile.bleClientNonce ?? existing.bleClientNonce,
             lastConnectedAt: profile.lastConnectedAt,
           );
 
     _byBrand[merged.brand] = merged;
+    _safeNotify();
+    await _persist();
+  }
+
+  Future<void> clearWifiBssid(CameraBrand brand) async {
+    final existing = _byBrand[brand];
+    if (existing == null || existing.wifiBssid == null) return;
+    _byBrand[brand] = existing.copyWith(clearWifiBssid: true);
     _safeNotify();
     await _persist();
   }

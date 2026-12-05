@@ -56,6 +56,7 @@ class _ShutterDropAppState extends State<ShutterDropApp> {
     _cameraController.init();
     _filterController.init();
     _guestDropController.init();
+    _bleController.attachSavedCameras(_cameraController.savedCameras);
     _bleController.init();
   }
 

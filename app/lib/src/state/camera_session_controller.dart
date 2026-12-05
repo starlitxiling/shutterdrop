@@ -86,13 +86,21 @@ class CameraSessionController extends ChangeNotifier {
     Future<CameraSession> Function(CameraBrand brand)? simulatorStarter,
     Future<FtpPushSession> Function()? ftpStarter,
     Future<PickedLocalFile?> Function()? localFilePicker,
+    Future<PickedLocalFile?> Function({bool preferGallery})? localMediaPicker,
+    Future<CameraSession> Function({
+      required WifiProtocol protocol,
+      required String host,
+      required int port,
+    })? wifiConnector,
   })  : _ledger = ledger ?? TransferLedger(native: native),
         _native = native ?? ShutterDropNative.instance,
         _savedCameras = savedCameras ?? SavedCameraStore(native: native),
         _ownsSavedCameras = savedCameras == null,
         _simulatorStarter = simulatorStarter ?? createSimulatorSession,
         _ftpStarter = ftpStarter ?? startPlatformFtpReceiver,
-        _localFilePicker = localFilePicker {
+        _localFilePicker = localFilePicker,
+        _localMediaPicker = localMediaPicker,
+        _wifiConnector = wifiConnector ?? connectWifiCameraSession {
     _savedCameras.addListener(_safeNotify);
   }
 
@@ -103,6 +111,13 @@ class CameraSessionController extends ChangeNotifier {
   final Future<CameraSession> Function(CameraBrand brand) _simulatorStarter;
   final Future<FtpPushSession> Function() _ftpStarter;
   final Future<PickedLocalFile?> Function()? _localFilePicker;
+  final Future<PickedLocalFile?> Function({bool preferGallery})?
+      _localMediaPicker;
+  final Future<CameraSession> Function({
+    required WifiProtocol protocol,
+    required String host,
+    required int port,
+  }) _wifiConnector;
 
   CameraSession? _session;
   StreamSubscription<NativeEvent>? _nativeSub;
@@ -112,6 +127,7 @@ class CameraSessionController extends ChangeNotifier {
   bool _isLoadingMedia = false;
   bool _isSharing = false;
   bool _isPowerOffSession = false;
+  bool _vpnHijackDetected = false;
   int _connectGeneration = 0;
   WakeupPhase _wakeupPhase = WakeupPhase.idle;
   String? _wakeupStatusMessage;
@@ -151,6 +167,7 @@ class CameraSessionController extends ChangeNotifier {
   bool get isLoadingMedia => _isLoadingMedia;
   bool get isSharing => _isSharing;
   bool get isPowerOffSession => _isPowerOffSession;
+  bool get vpnHijackDetected => _vpnHijackDetected;
   WakeupPhase get wakeupPhase => _wakeupPhase;
   String? get wakeupStatusMessage => _wakeupStatusMessage;
   String? get smartConnectStepMessage => _smartConnectStepMessage;
@@ -193,9 +210,20 @@ class CameraSessionController extends ChangeNotifier {
   bool isPicked(CameraMediaItem item) => _ledger.isPicked(item.dedupKey);
 
   void clearStatusError() {
-    if (_statusError == null) return;
+    if (_statusError == null && !_vpnHijackDetected) return;
     _statusError = null;
+    _vpnHijackDetected = false;
     _safeNotify();
+  }
+
+  Future<bool> openVpnSettings() async {
+    if (kIsWeb) return false;
+    try {
+      return await _native.openVpnSettings();
+    } catch (e) {
+      debugPrint('ShutterDrop openVpnSettings error: $e');
+      return false;
+    }
   }
 
   void clearSleepNotice() {
@@ -277,6 +305,7 @@ class CameraSessionController extends ChangeNotifier {
     String wifiSsid = '',
     String wifiPassphrase = '',
     String gatewayHost = '',
+    String? wifiBssid,
     BleGpsController? ble,
     bool overwriteEmptyPassphrase = false,
   }) async {
@@ -299,12 +328,60 @@ class CameraSessionController extends ChangeNotifier {
         wifiSsid: wifiSsid.trim(),
         wifiPassphrase: wifiPassphrase,
         lastGatewayHost: resolvedHost,
+        wifiBssid: SavedCameraProfile.normalizeWifiBssid(wifiBssid),
         bleDeviceId: ble?.connectedDeviceId,
         bleDeviceName: ble?.connectedDeviceName,
+        bleClientDeviceId: existing?.bleClientDeviceId,
+        bleClientNonce: existing?.bleClientNonce,
         lastConnectedAt: DateTime.now(),
       ),
       overwriteEmptyPassphrase: overwriteEmptyPassphrase,
     );
+  }
+
+  Future<WifiBindResult> _bindCameraWifiWithBssidFallback({
+    required CameraBrand brand,
+    required String ssid,
+    required String passphrase,
+    required String? savedBssid,
+  }) async {
+    final cleanBssid = SavedCameraProfile.normalizeWifiBssid(savedBssid);
+    final firstResult = await _native.bindToCameraWifiDetailed(
+      ssid: ssid,
+      passphrase: passphrase,
+      bssid: cleanBssid,
+    );
+    if (firstResult.bound) {
+      return firstResult;
+    }
+    if (cleanBssid != null) {
+      await _savedCameras.clearWifiBssid(brand);
+      return _native.bindToCameraWifiDetailed(
+        ssid: ssid,
+        passphrase: passphrase,
+      );
+    }
+    return firstResult;
+  }
+
+  static const String _vpnHijackErrorMessage =
+      '检测到手机 VPN / 代理（如 FlClash）正在劫持相机内网路由，导致 PTP/IP 握手被立即重置。'
+      '请在 VPN 访问控制中排除 ShutterDrop，或先关闭 VPN 后重试，也可改用 USB-C 数据线直连。';
+
+  Future<bool> _detectVpnHijackOnFastReset(Duration elapsed) async {
+    if (elapsed >= const Duration(milliseconds: 500)) {
+      return false;
+    }
+    try {
+      final active = await _native.isVpnActive();
+      if (active) {
+        _vpnHijackDetected = true;
+        return true;
+      }
+    } catch (_) {
+      // Ignore native probe errors.
+    }
+    return false;
   }
 
   Future<void> rememberBleCompanion({
@@ -369,30 +446,41 @@ class CameraSessionController extends ChangeNotifier {
     return raw.isEmpty ? '未知网络错误' : raw;
   }
 
+  Duration _lastProbeElapsed = Duration.zero;
+
   Future<CameraSession?> _tryConnectWifiProtocol({
     required WifiProtocol protocol,
     required String host,
     required int port,
     Duration timeout = const Duration(seconds: 6),
+    bool checkVpnOnFastFailure = false,
   }) async {
     final trimmedHost = host.trim();
     if (trimmedHost.isEmpty) return null;
+    final sw = Stopwatch()..start();
     try {
-      final session = await connectWifiCameraSession(
+      final session = await _wifiConnector(
         protocol: protocol,
         host: trimmedHost,
         port: port,
       ).timeout(timeout);
+      _lastProbeElapsed = sw.elapsed;
       _lastWifiProbeError = null;
       return session;
     } on TimeoutException catch (e) {
+      _lastProbeElapsed = sw.elapsed;
       _lastWifiProbeError = _summarizeConnectError(e);
       return null;
     } on UnsupportedError catch (e) {
+      _lastProbeElapsed = sw.elapsed;
       _lastWifiProbeError = _summarizeConnectError(e);
       return null;
     } catch (e) {
+      _lastProbeElapsed = sw.elapsed;
       _lastWifiProbeError = _summarizeConnectError(e);
+      if (checkVpnOnFastFailure) {
+        await _detectVpnHijackOnFastReset(_lastProbeElapsed);
+      }
       return null;
     }
   }
@@ -409,6 +497,7 @@ class CameraSessionController extends ChangeNotifier {
       Duration(milliseconds: 1800),
     ],
     String? stepPrefix,
+    bool wifiBound = false,
   }) async {
     for (var attempt = 0; attempt < backoffs.length; attempt++) {
       if (_isConnectCancelled(generation)) return null;
@@ -431,6 +520,7 @@ class CameraSessionController extends ChangeNotifier {
           host: host,
           port: port,
           timeout: attemptTimeout,
+          checkVpnOnFastFailure: wifiBound,
         );
         if (_isConnectCancelled(generation)) {
           await session?.disconnect();
@@ -438,6 +528,9 @@ class CameraSessionController extends ChangeNotifier {
         }
         if (session != null) {
           return (session: session, host: host);
+        }
+        if (wifiBound && _vpnHijackDetected) {
+          return null;
         }
       }
     }
@@ -546,6 +639,7 @@ class CameraSessionController extends ChangeNotifier {
 
     _isConnecting = true;
     _statusError = null;
+    _vpnHijackDetected = false;
     _lastWifiProbeError = null;
     final profile = PowerOffWakeupCatalog.forBrand(brand);
     final protocol = _protocolForBrand(brand);
@@ -555,10 +649,10 @@ class CameraSessionController extends ChangeNotifier {
     final cleanOverrideHost = overrideHost?.trim() ?? '';
     final cleanOverrideSsid = overrideSsid?.trim() ?? '';
     final cleanOverridePass = overridePassphrase ?? '';
-    final preferredPass = cleanOverridePass.isNotEmpty
+    var preferredPass = cleanOverridePass.isNotEmpty
         ? cleanOverridePass
         : (saved?.wifiPassphrase ?? '');
-    final knownSsid = cleanOverrideSsid.isNotEmpty
+    var knownSsid = cleanOverrideSsid.isNotEmpty
         ? cleanOverrideSsid
         : (saved?.wifiSsid.trim() ?? '');
     var usbAttemptFailed = false;
@@ -651,6 +745,7 @@ class CameraSessionController extends ChangeNotifier {
             host: host,
             port: targetPort,
             timeout: const Duration(seconds: 5),
+            checkVpnOnFastFailure: true,
           );
           if (_isConnectCancelled(gen)) {
             await session?.disconnect();
@@ -667,9 +762,17 @@ class CameraSessionController extends ChangeNotifier {
               wifiSsid: currentBind.ssid ?? knownSsid,
               wifiPassphrase: preferredPass,
               gatewayHost: host,
+              wifiBssid: currentBind.bssid,
               ble: ble,
             );
             return true;
+          }
+          if (_vpnHijackDetected) {
+            await _unbindCameraWifiSafely();
+            _wakeupPhase = WakeupPhase.idle;
+            _statusError = _vpnHijackErrorMessage;
+            await disconnect();
+            return false;
           }
         }
         // Protocol probing failed after Wi-Fi bind: unbind immediately so the
@@ -728,39 +831,56 @@ class CameraSessionController extends ChangeNotifier {
         }
 
         if (ble.isConnected) {
-          bleWakeTriggered = await ble.triggerWifiWakeup(
-            serviceUuid: profile.bleServiceUuid,
-            characteristicUuid: profile.wakeupCharacteristicUuid,
-            payloadBytes: profile.wakeupPayloadBytes,
+          final outcome = await ble.wakeupCameraWifi(
+            brand: brand,
+            savedCameras: _savedCameras,
           );
           if (_isConnectCancelled(gen)) return false;
+          bleWakeTriggered = outcome.succeeded;
+          if (cleanOverrideSsid.isEmpty &&
+              outcome.ssid != null &&
+              outcome.ssid!.trim().isNotEmpty) {
+            knownSsid = outcome.ssid!.trim();
+          }
+          if (cleanOverridePass.isEmpty &&
+              outcome.passphrase != null &&
+              outcome.passphrase!.isNotEmpty) {
+            preferredPass = outcome.passphrase!;
+          }
           if (bleWakeTriggered) {
+            _setSmartConnectStep('蓝牙已唤醒相机，等待热点启动…');
             await Future<void>.delayed(
-              Duration(milliseconds: ble.isSimulatedBle ? 100 : 2800),
+              Duration(milliseconds: ble.isSimulatedBle ? 100 : 4200),
             );
             if (_isConnectCancelled(gen)) return false;
           }
         }
       }
 
-      // Level 3b: Bind remembered / user-entered camera SSID + 3-attempt PTP/IP retry
+      // Level 3b: Bind remembered / user-entered camera SSID + BSSID fast join
+      // + 3-attempt PTP/IP retry (with VPN hijack fast short-circuit)
       if (knownSsid.isNotEmpty) {
         _wakeupPhase = WakeupPhase.bindingWifi;
         _setSmartConnectStep('正在接入相机热点「$knownSsid」…');
-        final bound = await _native.bindToCameraWifi(
+        final bindRes = await _bindCameraWifiWithBssidFallback(
+          brand: brand,
           ssid: knownSsid,
           passphrase: preferredPass,
+          savedBssid: saved?.wifiBssid,
         );
         if (_isConnectCancelled(gen)) {
-          if (bound) {
+          if (bindRes.bound) {
             await _unbindCameraWifiSafely();
           }
           return false;
         }
-        if (bound) {
+        if (bindRes.bound) {
           _wakeupPhase = WakeupPhase.connectingHighSpeed;
           final hosts = <String>{
             if (cleanOverrideHost.isNotEmpty) cleanOverrideHost,
+            if (bindRes.gatewayIp != null &&
+                bindRes.gatewayIp!.trim().isNotEmpty)
+              bindRes.gatewayIp!.trim(),
             if (saved != null && saved.lastGatewayHost.trim().isNotEmpty)
               saved.lastGatewayHost.trim(),
             profile.defaultGatewayHost,
@@ -772,7 +892,19 @@ class CameraSessionController extends ChangeNotifier {
             port: targetPort,
             generation: gen,
             attemptTimeout: const Duration(seconds: 6),
+            backoffs: bleWakeTriggered
+                ? const [
+                    Duration.zero,
+                    Duration(milliseconds: 1200),
+                    Duration(milliseconds: 2200),
+                  ]
+                : const [
+                    Duration.zero,
+                    Duration(milliseconds: 900),
+                    Duration(milliseconds: 1800),
+                  ],
             stepPrefix: '热点已接入，正在建立高速通道…',
+            wifiBound: true,
           );
           if (_isConnectCancelled(gen)) {
             await connected?.session.disconnect();
@@ -792,14 +924,21 @@ class CameraSessionController extends ChangeNotifier {
             }
             await _rememberConnectedCamera(
               brand: brand,
-              wifiSsid: knownSsid,
+              wifiSsid: bindRes.ssid ?? knownSsid,
               wifiPassphrase: preferredPass,
               gatewayHost: connected.host,
+              wifiBssid: bindRes.bssid,
               ble: ble,
             );
             return true;
           }
           await _unbindCameraWifiSafely();
+          if (_vpnHijackDetected) {
+            _wakeupPhase = WakeupPhase.idle;
+            _statusError = _vpnHijackErrorMessage;
+            await disconnect();
+            return false;
+          }
         }
       }
 
@@ -839,6 +978,7 @@ class CameraSessionController extends ChangeNotifier {
               generation: gen,
               attemptTimeout: const Duration(seconds: 6),
               stepPrefix: '已接入相机热点，正在建立高速通道…',
+              wifiBound: true,
             );
             if (_isConnectCancelled(gen)) {
               await connected?.session.disconnect();
@@ -860,11 +1000,18 @@ class CameraSessionController extends ChangeNotifier {
                 wifiSsid: prefixBind.ssid ?? knownSsid,
                 wifiPassphrase: preferredPass,
                 gatewayHost: connected.host,
+                wifiBssid: prefixBind.bssid,
                 ble: ble,
               );
               return true;
             }
             await _unbindCameraWifiSafely();
+            if (_vpnHijackDetected) {
+              _wakeupPhase = WakeupPhase.idle;
+              _statusError = _vpnHijackErrorMessage;
+              await disconnect();
+              return false;
+            }
             break;
           }
         }
@@ -981,10 +1128,12 @@ class CameraSessionController extends ChangeNotifier {
 
     _isConnecting = true;
     _statusError = null;
+    _vpnHijackDetected = false;
     _lastWifiProbeError = null;
     _setSmartConnectStep('正在检测是否已连上相机热点「$ssid」…');
 
     try {
+      final savedForBrand = _savedCameras.forBrand(brand);
       // 1) Probe if camera is already reachable via current camera Wi-Fi or
       // direct TCP (fixes phones already on camera AP AND MuMu emulator).
       final currentBind = await _native.bindToCurrentCameraWifi();
@@ -1012,6 +1161,7 @@ class CameraSessionController extends ChangeNotifier {
             host: candidate,
             port: protocol.defaultPort,
             timeout: const Duration(seconds: 4),
+            checkVpnOnFastFailure: true,
           );
           if (_isConnectCancelled(gen)) {
             await existingSession?.disconnect();
@@ -1028,9 +1178,16 @@ class CameraSessionController extends ChangeNotifier {
               wifiSsid: ssid,
               wifiPassphrase: creds.passphrase,
               gatewayHost: candidate,
+              wifiBssid: currentBind.bssid,
               overwriteEmptyPassphrase: true,
             );
             return true;
+          }
+          if (_vpnHijackDetected) {
+            await _unbindCameraWifiSafely();
+            _statusError = _vpnHijackErrorMessage;
+            await disconnect();
+            return false;
           }
         }
         await _unbindCameraWifiSafely();
@@ -1063,17 +1220,19 @@ class CameraSessionController extends ChangeNotifier {
 
       // 2) Bind OS Wi-Fi to the camera hotspot and retry PTP/IP with backoff.
       _setSmartConnectStep('正在接入相机热点「$ssid」…');
-      final bound = await _native.bindToCameraWifi(
+      final bindRes = await _bindCameraWifiWithBssidFallback(
+        brand: brand,
         ssid: ssid,
         passphrase: creds.passphrase,
+        savedBssid: savedForBrand?.wifiBssid,
       );
       if (_isConnectCancelled(gen)) {
-        if (bound) {
+        if (bindRes.bound) {
           await _unbindCameraWifiSafely();
         }
         return false;
       }
-      if (!bound) {
+      if (!bindRes.bound) {
         final reason = _lastWifiProbeError != null
             ? '（$_lastWifiProbeError）'
             : '';
@@ -1085,6 +1244,8 @@ class CameraSessionController extends ChangeNotifier {
 
       final retryHosts = <String>{
         host,
+        if (bindRes.gatewayIp != null && bindRes.gatewayIp!.trim().isNotEmpty)
+          bindRes.gatewayIp!.trim(),
         profile.defaultGatewayHost,
       }.toList(growable: false);
       final connected = await _connectWifiWithRetry(
@@ -1094,6 +1255,7 @@ class CameraSessionController extends ChangeNotifier {
         generation: gen,
         attemptTimeout: const Duration(seconds: 6),
         stepPrefix: '热点已连上，正在连接$brandLabel相机…',
+        wifiBound: true,
       );
       if (_isConnectCancelled(gen)) {
         await connected?.session.disconnect();
@@ -1101,20 +1263,25 @@ class CameraSessionController extends ChangeNotifier {
         return false;
       }
       if (connected == null || !await _attachSession(connected.session)) {
-        final reason = _lastWifiProbeError != null
-            ? '（原因：$_lastWifiProbeError）'
-            : '';
-        _statusError =
-            '已接入并记住「$ssid」，但$brandLabel相机未响应传输握手$reason。请确认相机处于「连接至智能设备 / Wi-Fi 连接」界面后重试。';
+        if (_vpnHijackDetected) {
+          _statusError = _vpnHijackErrorMessage;
+        } else {
+          final reason = _lastWifiProbeError != null
+              ? '（原因：$_lastWifiProbeError）'
+              : '';
+          _statusError =
+              '已接入并记住「$ssid」，但$brandLabel相机未响应传输握手$reason。请确认相机处于「连接至智能设备 / Wi-Fi 连接」界面后重试。';
+        }
         await disconnect();
         return false;
       }
 
       await _rememberConnectedCamera(
         brand: brand,
-        wifiSsid: ssid,
+        wifiSsid: bindRes.ssid ?? ssid,
         wifiPassphrase: creds.passphrase,
         gatewayHost: connected.host,
+        wifiBssid: bindRes.bssid,
         overwriteEmptyPassphrase: true,
       );
       return true;
@@ -1167,37 +1334,63 @@ class CameraSessionController extends ChangeNotifier {
     await disconnect();
     _isConnecting = true;
     _statusError = null;
+    _vpnHijackDetected = false;
     notifyListeners();
 
     try {
+      String? capturedBssid;
+      var resolvedHost = host.trim();
+      var wifiBound = false;
       if (bindOsWifi && ssid.trim().isNotEmpty) {
-        final bound = await _native.bindToCameraWifi(
+        final savedForBrand = _savedCameras.forBrand(protocol.brand);
+        final bindRes = await _bindCameraWifiWithBssidFallback(
+          brand: protocol.brand,
           ssid: ssid.trim(),
           passphrase: passphrase,
+          savedBssid: savedForBrand?.wifiBssid,
         );
-        if (!bound) {
+        if (!bindRes.bound) {
           throw StateError('无法绑定到相机 Wi-Fi "$ssid"');
+        }
+        wifiBound = true;
+        capturedBssid = bindRes.bssid;
+        if (resolvedHost.isEmpty &&
+            bindRes.gatewayIp != null &&
+            bindRes.gatewayIp!.trim().isNotEmpty) {
+          resolvedHost = bindRes.gatewayIp!.trim();
         }
       }
 
-      final session = await connectWifiCameraSession(
-        protocol: protocol,
-        host: host.trim(),
-        port: port,
-      );
+      final sw = Stopwatch()..start();
+      late final CameraSession session;
+      try {
+        session = await _wifiConnector(
+          protocol: protocol,
+          host: resolvedHost,
+          port: port,
+        );
+      } catch (e) {
+        if (wifiBound && await _detectVpnHijackOnFastReset(sw.elapsed)) {
+          _statusError = _vpnHijackErrorMessage;
+          await disconnect();
+          return false;
+        }
+        rethrow;
+      }
       final ok = await _attachSession(session);
       if (ok) {
         await _rememberConnectedCamera(
           brand: protocol.brand,
           wifiSsid: ssid.trim(),
           wifiPassphrase: passphrase,
-          gatewayHost: host.trim(),
+          gatewayHost: resolvedHost,
+          wifiBssid: capturedBssid,
           overwriteEmptyPassphrase: true,
         );
       }
       return ok;
     } catch (e) {
-      _statusError = 'Wi-Fi 连接失败: $e';
+      _statusError = _vpnHijackDetected ? _vpnHijackErrorMessage : 'Wi-Fi 连接失败: $e';
       await disconnect();
       return false;
     } finally {
@@ -1269,11 +1462,16 @@ class CameraSessionController extends ChangeNotifier {
 
   /// Opens a local RAW / media file from device storage into a
   /// [LocalFileCameraSession] (appending if a local session is already active).
-  Future<CameraMediaItem?> openLocalMediaFile() async {
-    final picker = _localFilePicker;
-    final picked = picker != null
-        ? await picker()
-        : await _native.pickLocalMediaFile();
+  Future<CameraMediaItem?> openLocalMediaFile({
+    bool preferGallery = true,
+  }) async {
+    final mediaPicker = _localMediaPicker;
+    final legacyPicker = _localFilePicker;
+    final picked = mediaPicker != null
+        ? await mediaPicker(preferGallery: preferGallery)
+        : (legacyPicker != null
+            ? await legacyPicker()
+            : await _native.pickLocalMediaFile(preferGallery: preferGallery));
     if (picked == null || picked.filePath.trim().isEmpty) {
       return null;
     }
@@ -1308,6 +1506,9 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
+  Future<CameraMediaItem?> openLocalRawFile({bool preferGallery = true}) =>
+      openLocalMediaFile(preferGallery: preferGallery);
+
   /// Streams exact original file bytes from the active [CameraSession] without
   /// re-encoding (used for bit-exact original RAW delivery).
   Future<Uint8List?> readOriginalMediaBytes(CameraMediaItem item) async {
@@ -1338,6 +1539,7 @@ class CameraSessionController extends ChangeNotifier {
     await disconnect();
     _isConnecting = true;
     _statusError = null;
+    _vpnHijackDetected = false;
     final profile = PowerOffWakeupCatalog.forBrand(brand);
 
     try {
@@ -1351,10 +1553,9 @@ class CameraSessionController extends ChangeNotifier {
 
       if (simulated) {
         await ble.connectSimulatedBle();
-        await ble.triggerWifiWakeup(
-          serviceUuid: profile.bleServiceUuid,
-          characteristicUuid: profile.wakeupCharacteristicUuid,
-          payloadBytes: profile.wakeupPayloadBytes,
+        await ble.wakeupCameraWifi(
+          brand: brand,
+          savedCameras: _savedCameras,
         );
         _wakeupPhase = WakeupPhase.connectingHighSpeed;
         _wakeupStatusMessage =
@@ -1372,9 +1573,9 @@ class CameraSessionController extends ChangeNotifier {
       }
 
       final saved = _savedCameras.forBrand(brand);
-      final targetSsid =
+      var targetSsid =
           ssid.trim().isNotEmpty ? ssid.trim() : (saved?.wifiSsid.trim() ?? '');
-      final targetPass =
+      var targetPass =
           passphrase.isNotEmpty ? passphrase : (saved?.wifiPassphrase ?? '');
       var resolvedGatewayHost = host.trim().isNotEmpty
           ? host.trim()
@@ -1396,21 +1597,30 @@ class CameraSessionController extends ChangeNotifier {
         );
       }
 
-      // Step 2: Attempt BLE Wi-Fi wakeup honestly; never silently sleep 2.5s
-      // and pretend wakeup worked if BLE is disconnected or write failed.
+      // Step 2: Run brand-verified BLE Wi-Fi wakeup honestly.
       var bleWakeSucceeded = false;
       String? bleDiagnosticNote;
       if (ble.isConnected) {
-        bleWakeSucceeded = await ble.triggerWifiWakeup(
-          serviceUuid: profile.bleServiceUuid,
-          characteristicUuid: profile.wakeupCharacteristicUuid,
-          payloadBytes: profile.wakeupPayloadBytes,
+        final outcome = await ble.wakeupCameraWifi(
+          brand: brand,
+          savedCameras: _savedCameras,
         );
+        bleWakeSucceeded = outcome.succeeded;
+        if (ssid.trim().isEmpty &&
+            outcome.ssid != null &&
+            outcome.ssid!.trim().isNotEmpty) {
+          targetSsid = outcome.ssid!.trim();
+        }
+        if (passphrase.isEmpty &&
+            outcome.passphrase != null &&
+            outcome.passphrase!.isNotEmpty) {
+          targetPass = outcome.passphrase!;
+        }
         if (!bleWakeSucceeded) {
-          final bleErr = ble.lastError?.trim();
-          bleDiagnosticNote = brand == CameraBrand.nikon
-              ? '尼康 Z 系列固件在 BLE 唤醒阶段要求 SnapBridge 00002000 Blowfish 鉴权，本次 BLE 唤醒未获相机确认${bleErr != null && bleErr.isNotEmpty ? '（$bleErr）' : ''}。'
-              : '${_shortBrandLabel(brand)} BLE 唤醒未获相机确认${bleErr != null && bleErr.isNotEmpty ? '（$bleErr）' : ''}。';
+          final bleErr = (outcome.diagnosticNote ?? ble.lastError)?.trim();
+          bleDiagnosticNote = (bleErr != null && bleErr.isNotEmpty)
+              ? '$bleErr '
+              : '${_shortBrandLabel(brand)} BLE 唤醒未获相机确认。';
         }
       } else {
         bleDiagnosticNote = brand == CameraBrand.nikon
@@ -1419,8 +1629,10 @@ class CameraSessionController extends ChangeNotifier {
       }
 
       if (bleWakeSucceeded) {
-        // Give the camera Wi-Fi radio time to come up after confirmed BLE wakeup.
-        await Future<void>.delayed(const Duration(milliseconds: 2500));
+        // Allow realistic camera Wi-Fi AP bring-up time (3.5-6.5s).
+        _wakeupStatusMessage = '蓝牙已唤醒相机，等待相机 Wi-Fi 热点启动…';
+        notifyListeners();
+        await Future<void>.delayed(const Duration(milliseconds: 4200));
       } else if (targetSsid.isEmpty && host.trim().isEmpty) {
         // Check if phone is already on camera Wi-Fi before giving up.
         final currentBind = await _native.bindToCurrentCameraWifi();
@@ -1460,6 +1672,7 @@ class CameraSessionController extends ChangeNotifier {
             host: candidate,
             port: targetPort,
             timeout: const Duration(seconds: 4),
+            checkVpnOnFastFailure: true,
           );
           if (existingSession != null && await _attachSession(existingSession)) {
             _isPowerOffSession = bleWakeSucceeded;
@@ -1472,29 +1685,49 @@ class CameraSessionController extends ChangeNotifier {
               wifiSsid: currentBind.ssid ?? targetSsid,
               wifiPassphrase: targetPass,
               gatewayHost: candidate,
+              wifiBssid: currentBind.bssid,
               ble: ble,
             );
             return true;
+          }
+          if (_vpnHijackDetected) {
+            await _unbindCameraWifiSafely();
+            _wakeupPhase = WakeupPhase.idle;
+            _wakeupStatusMessage = null;
+            _statusError = _vpnHijackErrorMessage;
+            await disconnect();
+            return false;
           }
         }
         await _unbindCameraWifiSafely();
       }
 
+      var wifiBound = false;
+      String? capturedBssid;
       if (targetSsid.isNotEmpty) {
         _wakeupPhase = WakeupPhase.bindingWifi;
         _wakeupStatusMessage = '正在连接相机热点 "$targetSsid"…';
         notifyListeners();
-        final bound = await _native.bindToCameraWifi(
+        final bindRes = await _bindCameraWifiWithBssidFallback(
+          brand: brand,
           ssid: targetSsid,
           passphrase: targetPass,
+          savedBssid: saved?.wifiBssid,
         );
-        if (!bound) {
+        if (!bindRes.bound) {
           _wakeupPhase = WakeupPhase.idle;
           _wakeupStatusMessage = null;
           _statusError =
               '${bleDiagnosticNote ?? ''}未能接入相机热点「$targetSsid」。请先在相机菜单手动开启 Wi-Fi 连接界面，或点击「打开系统 Wi-Fi 面板」手动连接。';
           await disconnect();
           return false;
+        }
+        wifiBound = true;
+        capturedBssid = bindRes.bssid;
+        if (bindRes.gatewayIp != null &&
+            bindRes.gatewayIp!.trim().isNotEmpty &&
+            host.trim().isEmpty) {
+          resolvedGatewayHost = bindRes.gatewayIp!.trim();
         }
       } else if (profile.wifiSsidPrefixes.isNotEmpty && targetPass.isNotEmpty) {
         _wakeupPhase = WakeupPhase.bindingWifi;
@@ -1505,11 +1738,14 @@ class CameraSessionController extends ChangeNotifier {
           ssidPrefix: profile.wifiSsidPrefixes.first,
           passphrase: targetPass,
         );
-        if (prefixBind.bound &&
-            prefixBind.gatewayIp != null &&
-            prefixBind.gatewayIp!.trim().isNotEmpty &&
-            host.trim().isEmpty) {
-          resolvedGatewayHost = prefixBind.gatewayIp!.trim();
+        if (prefixBind.bound) {
+          wifiBound = true;
+          capturedBssid = prefixBind.bssid;
+          if (prefixBind.gatewayIp != null &&
+              prefixBind.gatewayIp!.trim().isNotEmpty &&
+              host.trim().isEmpty) {
+            resolvedGatewayHost = prefixBind.gatewayIp!.trim();
+          }
         }
       }
 
@@ -1527,15 +1763,31 @@ class CameraSessionController extends ChangeNotifier {
         port: targetPort,
         generation: gen,
         attemptTimeout: const Duration(seconds: 6),
+        backoffs: bleWakeSucceeded
+            ? const [
+                Duration.zero,
+                Duration(milliseconds: 1200),
+                Duration(milliseconds: 2200),
+              ]
+            : const [
+                Duration.zero,
+                Duration(milliseconds: 900),
+                Duration(milliseconds: 1800),
+              ],
+        wifiBound: wifiBound,
       );
       if (connected == null || !await _attachSession(connected.session)) {
-        final reason = _lastWifiProbeError != null
-            ? '（原因：$_lastWifiProbeError）'
-            : '';
         _wakeupPhase = WakeupPhase.idle;
         _wakeupStatusMessage = null;
-        _statusError =
-            '${bleDiagnosticNote ?? ''}Wi-Fi 直连未能完成握手$reason。请确认相机已开启 Wi-Fi 连接界面，再点「下载照片」。';
+        if (_vpnHijackDetected) {
+          _statusError = _vpnHijackErrorMessage;
+        } else {
+          final reason = _lastWifiProbeError != null
+              ? '（原因：$_lastWifiProbeError）'
+              : '';
+          _statusError =
+              '${bleDiagnosticNote ?? ''}Wi-Fi 直连未能完成握手$reason。请确认相机已开启 Wi-Fi 连接界面，再点「下载照片」。';
+        }
         await disconnect();
         return false;
       }
@@ -1550,6 +1802,7 @@ class CameraSessionController extends ChangeNotifier {
         wifiSsid: targetSsid,
         wifiPassphrase: targetPass,
         gatewayHost: connected.host,
+        wifiBssid: capturedBssid,
         ble: ble,
       );
       return true;
@@ -1565,23 +1818,45 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
-  /// Cuts the Wi-Fi link after finishing a powered-off transfer so the camera
-  /// drops Wi-Fi radio power and returns to low-energy BLE standby.
+  /// Cuts the Wi-Fi link after finishing a transfer; sends a real BLE sleep
+  /// signal only when BLE is connected and verified for the brand, otherwise
+  /// honestly reports that Wi-Fi is disconnected and the camera will auto-sleep.
   Future<void> sleepBackAndDisconnect({BleGpsController? ble}) async {
     final brand = activeBrand;
     final profile = PowerOffWakeupCatalog.forBrand(brand);
-    if (ble != null && ble.isConnected) {
-      await ble.triggerRemoteSleep(
-        serviceUuid: profile.bleServiceUuid,
-        characteristicUuid: profile.wakeupCharacteristicUuid,
-        payloadBytes: profile.sleepPayloadBytes,
-      );
-    } else {
-      ble?.recordCompanionSleep(brand);
+    var sleepSent = false;
+
+    if (ble != null) {
+      if (!ble.isConnected) {
+        final saved = _savedCameras.forBrand(brand);
+        if (saved != null && saved.hasBleDevice) {
+          try {
+            await ble
+                .connectByDeviceId(
+                  saved.bleDeviceId!,
+                  deviceName: saved.bleDeviceName,
+                  serviceUuid: profile.bleServiceUuid,
+                )
+                .timeout(const Duration(seconds: 4));
+          } catch (_) {
+            // Brief reconnect failed; report honestly below.
+          }
+        }
+      }
+      if (ble.isConnected) {
+        sleepSent = await ble.triggerRemoteSleep(brand: brand);
+      }
     }
-    _wakeupStatusMessage = '已发送远程休眠信号：Wi-Fi 射频已断开，相机恢复包内省电待机';
-    await disconnect();
-    _lastSleepNotice = '已发送远程休眠指令，相机已断开';
+
+    if (sleepSent) {
+      _wakeupStatusMessage = '已发送远程休眠信号：Wi-Fi 射频已断开，相机恢复包内省电待机';
+      await disconnect();
+      _lastSleepNotice = '已发送远程休眠指令，相机已断开';
+    } else {
+      _wakeupStatusMessage = 'Wi-Fi 已断开；蓝牙未连接或未确认，相机将按机身设定自动休眠';
+      await disconnect();
+      _lastSleepNotice = 'Wi-Fi 已断开（蓝牙未连接，相机将自动休眠）';
+    }
     _safeNotify();
   }
 

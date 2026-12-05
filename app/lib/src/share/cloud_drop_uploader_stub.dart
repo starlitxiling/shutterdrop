@@ -2,6 +2,20 @@ import 'package:camera_core/camera_core.dart';
 
 import 'guest_drop_types.dart';
 
+Duration computeCloudDropUploadTimeout(int totalBytes) {
+  final estimatedSeconds = (totalBytes / (200 * 1024)).ceil();
+  final seconds = estimatedSeconds < 45 ? 45 : estimatedSeconds;
+  return Duration(seconds: seconds);
+}
+
+CloudDropUploadException classifyCloudDropError(Object error) {
+  if (error is CloudDropUploadException) return error;
+  return CloudDropUploadException(
+    '5G 上传失败：$error',
+    reason: CloudDropFailureReason.unknown,
+  );
+}
+
 Future<CloudDropUploadResult> uploadGuestDropToRelay({
   required String relayBaseUrl,
   required List<GuestDropPhoto> photos,

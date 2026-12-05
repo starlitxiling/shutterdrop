@@ -120,10 +120,25 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     onPressed: controller.isConnecting
                         ? null
                         : () async {
-                            await controller.openLocalMediaFile();
+                            await controller.openLocalMediaFile(
+                              preferGallery: true,
+                            );
                           },
-                    icon: const Icon(Icons.folder_open_rounded, size: 18),
-                    label: const Text('打开本地 RAW 原片'),
+                    icon: const Icon(Icons.photo_library_outlined, size: 18),
+                    label: const Text('打开系统相册选原片'),
+                  ),
+                  const SizedBox(height: 4),
+                  TextButton.icon(
+                    key: const Key('btn_open_local_raw_files'),
+                    onPressed: controller.isConnecting
+                        ? null
+                        : () async {
+                            await controller.openLocalMediaFile(
+                              preferGallery: false,
+                            );
+                          },
+                    icon: const Icon(Icons.folder_open_rounded, size: 15),
+                    label: const Text('从文件管理选 RAW'),
                   ),
                   const SizedBox(height: 8),
                   const Text(
