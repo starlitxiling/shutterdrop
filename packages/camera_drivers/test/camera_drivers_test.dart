@@ -246,4 +246,383 @@ void main() {
       expect(decodedGeo.altitudeMeters, closeTo(42.5, 0.2));
     });
   });
+
+  group('Nikon SnapBridge BLE 0000DE00 Blowfish auth & LSS codecs', () {
+    Uint8List hexToBytes(String hex) {
+      final clean = hex.replaceAll(' ', '');
+      final out = Uint8List(clean.length ~/ 2);
+      for (var i = 0; i < out.length; i++) {
+        out[i] = int.parse(clean.substring(i * 2, i * 2 + 2), radix: 16);
+      }
+      return out;
+    }
+
+    String bytesToHex(Uint8List bytes) => bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+
+    test('Blowfish-ECB matches official Schneier test vectors and roundtrips', () {
+      final vectors = <({List<int> key, String ptHex, String ctHex})>[
+        (
+          key: hexToBytes('0000000000000000'),
+          ptHex: '0000000000000000',
+          ctHex: '4ef997456198dd78',
+        ),
+        (
+          key: hexToBytes('ffffffffffffffff'),
+          ptHex: 'ffffffffffffffff',
+          ctHex: '51866fd5b85ecb8a',
+        ),
+        (
+          key: hexToBytes('0123456789abcdef'),
+          ptHex: '1111111111111111',
+          ctHex: '61f9c3802281b096',
+        ),
+        (
+          key: utf8.encode('Who is John Galt?'),
+          ptHex: 'fedcba9876543210',
+          ctHex: 'cc91732b8022f684',
+        ),
+        (
+          key: NikonBlowfishMac.nikonKey,
+          ptHex: '0102030405060708',
+          ctHex: '565cc6e28ae2685b',
+        ),
+      ];
+
+      for (final v in vectors) {
+        final cipher = BlowfishCipher(v.key);
+        final pt = hexToBytes(v.ptHex);
+        final ct = cipher.encryptEcb(pt);
+        expect(bytesToHex(ct), v.ctHex);
+        expect(bytesToHex(cipher.decryptEcb(ct)), v.ptHex);
+      }
+
+      // Multi-block CBC roundtrip with zero IV and custom IV
+      final cipher = BlowfishCipher(NikonBlowfishMac.nikonKey);
+      final multiBlock = Uint8List.fromList(List<int>.generate(32, (i) => i * 7));
+      final cbcZero = cipher.encryptCbc(multiBlock);
+      expect(cipher.decryptCbc(cbcZero), multiBlock);
+      final customIv = hexToBytes('0102030405060708');
+      final cbcIv = cipher.encryptCbc(multiBlock, iv: customIv);
+      expect(cipher.decryptCbc(cbcIv, iv: customIv), multiBlock);
+      expect(cbcIv, isNot(cbcZero));
+    });
+
+    test('Nikon CBC-MAC & 4-stage 00002000 handshake roundtrip across all 8 salts', () {
+      final ourTs = hexToBytes('1122334455667788');
+      final camTs = hexToBytes('a1b2c3d4e5f60718');
+      const clientDeviceId = 0x12345601;
+      const clientNonce = 0x9ABCDEF0;
+
+      final stage1 = NikonBleAuthHandshake.buildStage1Frame(
+        ourTimestamp8: ourTs,
+        clientDeviceId: clientDeviceId,
+        clientNonce: clientNonce,
+      );
+      expect(stage1.length, 17);
+      expect(stage1[0], 0x01);
+      expect(stage1.sublist(1, 9), ourTs);
+      final stage1View = ByteData.sublistView(stage1);
+      expect(stage1View.getUint32(9, Endian.little), clientDeviceId);
+      expect(stage1View.getUint32(13, Endian.little), clientNonce);
+
+      final ourView = ByteData.sublistView(ourTs);
+      final camView = ByteData.sublistView(camTs);
+      final ourLo = ourView.getUint32(0, Endian.big);
+      final ourHi = ourView.getUint32(4, Endian.big);
+      final camLo = camView.getUint32(0, Endian.big);
+      final camHi = camView.getUint32(4, Endian.big);
+
+      // Verify full handshake roundtrip for every one of the 8 verified salts.
+      for (var saltIdx = 0; saltIdx < NikonBlowfishMac.salts.length; saltIdx++) {
+        final salt = NikonBlowfishMac.salts[saltIdx];
+
+        // Simulated Nikon camera builds Stage 2 indication.
+        final camMac = NikonBlowfishMac.hashWords(<int>[
+          salt.left,
+          salt.right,
+          camLo,
+          camHi,
+          ourLo,
+          ourHi,
+        ]);
+        final stage2 = Uint8List(17);
+        final stage2View = ByteData.sublistView(stage2);
+        stage2[0] = 0x02;
+        stage2.setRange(1, 9, camTs);
+        stage2View.setUint32(9, camMac.left, Endian.big);
+        stage2View.setUint32(13, camMac.right, Endian.big);
+
+        final stage3Result = NikonBleAuthHandshake.processStage2AndBuildStage3(
+          stage2Frame: stage2,
+          ourTimestamp8: ourTs,
+        );
+        expect(stage3Result.saltIndex, saltIdx);
+        expect(stage3Result.camTimestamp8, camTs);
+        expect(stage3Result.stage3Frame.length, 17);
+        expect(stage3Result.stage3Frame[0], 0x03);
+        expect(stage3Result.stage3Frame.sublist(1, 9), ourTs);
+
+        // Simulated camera verifies Stage 3 response (swapped timestamp order).
+        final expectedStage3Mac = NikonBlowfishMac.hashWords(<int>[
+          salt.left,
+          salt.right,
+          ourLo,
+          ourHi,
+          camLo,
+          camHi,
+        ]);
+        final stage3View = ByteData.sublistView(stage3Result.stage3Frame);
+        expect(stage3View.getUint32(9, Endian.big), expectedStage3Mac.left);
+        expect(stage3View.getUint32(13, Endian.big), expectedStage3Mac.right);
+      }
+
+      // Simulated camera Stage 4 indication carrying camera serial ("8002847\0").
+      final stage4 = Uint8List(17);
+      stage4[0] = 0x04;
+      stage4.setRange(1, 9, camTs);
+      stage4.setRange(9, 16, ascii.encode('8002847'));
+      stage4[16] = 0x00;
+
+      final stage4Result = NikonBleAuthHandshake.parseStage4Frame(stage4);
+      expect(stage4Result.camTimestamp8, camTs);
+      expect(stage4Result.key1, stage4.sublist(9, 17));
+      expect(stage4Result.cameraSerial, '8002847');
+
+      // Error handling: tampered Stage 2 MAC & bad stage byte throw FormatException.
+      final badStage2 = Uint8List(17)
+        ..[0] = 0x02
+        ..setRange(1, 9, camTs)
+        ..[9] = 0xDE
+        ..[10] = 0xAD;
+      expect(
+        () => NikonBleAuthHandshake.processStage2AndBuildStage3(
+          stage2Frame: badStage2,
+          ourTimestamp8: ourTs,
+        ),
+        throwsFormatException,
+      );
+      final wrongStage = Uint8List(17)..[0] = 0x05;
+      expect(
+        () => NikonBleAuthHandshake.parseStage4Frame(wrongStage),
+        throwsFormatException,
+      );
+    });
+
+    test('00002004 CONNECTION_CONFIGURATION decrypts valid ciphertext and falls back cleanly', () {
+      final key1 = Uint8List.fromList(<int>[...ascii.encode('8002847'), 0x00]);
+      final key2 = hexToBytes('01563412f0debc9a');
+      final stage1 = Uint8List(17)
+        ..[0] = 0x01
+        ..setRange(1, 9, hexToBytes('1122334455667788'))
+        ..setRange(9, 17, key2);
+      final stage2 = Uint8List(17)
+        ..[0] = 0x02
+        ..setRange(1, 9, hexToBytes('a1b2c3d4e5f60718'));
+      const saltIndex = 3;
+
+      // 1. Zf-verified KDF: K = CBC-MAC_nikonKey(key1 || key2 || ctx)
+      final ctx = Uint8List.fromList(<int>[
+        saltIndex,
+        stage2[2],
+        stage2[3],
+        stage2[4],
+        stage1[1],
+        stage1[2],
+        stage1[3],
+        stage1[4],
+      ]);
+      final kdfMaterial = Uint8List(24)
+        ..setRange(0, 8, key1)
+        ..setRange(8, 16, key2)
+        ..setRange(16, 24, ctx);
+      final sessionKey = NikonBlowfishMac.hashBytes(kdfMaterial);
+      final sessionCipher = BlowfishCipher(sessionKey);
+
+      final plainSsid = Uint8List(32)
+        ..setRange(0, 'Z_5_8002847'.length, ascii.encode('Z_5_8002847'));
+      final plainPass = Uint8List(64)
+        ..setRange(0, 'NIKONZ500'.length, ascii.encode('NIKONZ500'));
+
+      final payload102 = Uint8List(102);
+      payload102[0] = 0x03; // hasWifiSetting | hasBtSetting
+      payload102.setRange(1, 33, sessionCipher.encryptCbc(plainSsid));
+      payload102.setRange(33, 97, sessionCipher.encryptCbc(plainPass));
+      payload102[97] = 0x01; // WPA2
+      ByteData.sublistView(payload102).setUint32(98, 1024, Endian.little);
+
+      final decrypted = NikonBleAuthHandshake.tryDecryptConnectionConfig(
+        encrypted2004: payload102,
+        key1: key1,
+        key2: key2,
+        saltIndex: saltIndex,
+        stage1Frame: stage1,
+        stage2Frame: stage2,
+      );
+      expect(decrypted, isNotNull);
+      expect(decrypted!.ssid, 'Z_5_8002847');
+      expect(decrypted.passphrase, 'NIKONZ500');
+      expect(decrypted.encryptMode, 0x01);
+      expect(decrypted.sppMaxDataLength, 1024);
+
+      // 2. Context-free KDF (key1 || key2) with OPEN network
+      final key12 = Uint8List(16)
+        ..setRange(0, 8, key1)
+        ..setRange(8, 16, key2);
+      final fallbackCipher = BlowfishCipher(NikonBlowfishMac.hashBytes(key12));
+      final payload98 = Uint8List(98);
+      payload98[0] = 0x01; // hasWifiSetting only
+      payload98.setRange(1, 33, fallbackCipher.encryptCbc(plainSsid));
+      payload98.setRange(33, 97, fallbackCipher.encryptCbc(Uint8List(64)));
+      payload98[97] = 0x00; // OPEN
+
+      final decryptedOpen = NikonBleAuthHandshake.tryDecryptConnectionConfig(
+        encrypted2004: payload98,
+        key1: key1,
+        key2: key2,
+      );
+      expect(decryptedOpen, isNotNull);
+      expect(decryptedOpen!.ssid, 'Z_5_8002847');
+      expect(decryptedOpen.passphrase, isEmpty);
+      expect(decryptedOpen.encryptMode, 0x00);
+      expect(decryptedOpen.sppMaxDataLength, isNull);
+
+      // 3. Unknown / proprietary schedule ciphertext returns null cleanly (no crash)
+      final unknownCiphertext = Uint8List.fromList(
+        List<int>.generate(98, (i) => (i * 37 + 13) & 0xFF),
+      )..[0] = 0x01;
+      expect(
+        NikonBleAuthHandshake.tryDecryptConnectionConfig(
+          encrypted2004: unknownCiphertext,
+          key1: key1,
+          key2: key2,
+          saltIndex: saltIndex,
+          stage1Frame: stage1,
+          stage2Frame: stage2,
+        ),
+        isNull,
+      );
+
+      // 4. Short buffer / missing Wi-Fi flag returns null cleanly
+      expect(
+        NikonBleAuthHandshake.tryDecryptConnectionConfig(
+          encrypted2004: Uint8List(16),
+          key1: key1,
+          key2: key2,
+        ),
+        isNull,
+      );
+      final noWifiPayload = Uint8List.fromList(payload102)..[0] = 0x02;
+      expect(
+        NikonBleAuthHandshake.tryDecryptConnectionConfig(
+          encrypted2004: noWifiPayload,
+          key1: key1,
+          key2: key2,
+        ),
+        isNull,
+      );
+    });
+
+    test('Nikon 0x0399 manufacturer data parser handles prefixed and stripped payloads', () {
+      // Raw AD 0xFF with Nikon company ID LE [0x99, 0x03], standby=1
+      final rawStandby = Uint8List.fromList(<int>[
+        0x99, 0x03, 0x01, 0x56, 0x34, 0x12, 0x01,
+      ]);
+      final info1 = NikonBleAdvInfo.tryParseManufacturerData(rawStandby);
+      expect(info1, isNotNull);
+      expect(info1!.deviceId, 0x12345601);
+      expect(info1.deviceIdHex, '12345601');
+      expect(info1.isStandby, isTrue);
+      expect(info1.statusByte, 0x01);
+
+      // Raw AD 0xFF awake (statusByte=0x00)
+      final rawAwake = Uint8List.fromList(<int>[
+        0x99, 0x03, 0xAA, 0xBB, 0xCC, 0xDD, 0x00,
+      ]);
+      final info2 = NikonBleAdvInfo.tryParseManufacturerData(rawAwake);
+      expect(info2, isNotNull);
+      expect(info2!.deviceId, 0xDDCCBBAA);
+      expect(info2.isStandby, isFalse);
+
+      // Android ScanRecord.getManufacturerSpecificData(0x0399) (stripped 5B)
+      final androidStripped = Uint8List.fromList(<int>[
+        0x01, 0x56, 0x34, 0x12, 0x03,
+      ]);
+      final info3 = NikonBleAdvInfo.tryParseManufacturerData(androidStripped);
+      expect(info3, isNotNull);
+      expect(info3!.deviceId, 0x12345601);
+      expect(info3.isStandby, isTrue);
+
+      // Android stripped 4B (no status byte)
+      final android4B = Uint8List.fromList(<int>[0x78, 0x56, 0x34, 0x12]);
+      final info4 = NikonBleAdvInfo.tryParseManufacturerData(android4B);
+      expect(info4, isNotNull);
+      expect(info4!.deviceId, 0x12345678);
+      expect(info4.isStandby, isFalse);
+      expect(info4.statusByte, isNull);
+
+      // Non-Nikon company ID & short buffers rejected
+      final appleAdv = Uint8List.fromList(<int>[
+        0x4C, 0x00, 0x02, 0x15, 0xAA, 0xBB, 0xCC,
+      ]);
+      expect(NikonBleAdvInfo.tryParseManufacturerData(appleAdv), isNull);
+      expect(
+        NikonBleAdvInfo.tryParseManufacturerData(Uint8List.fromList(<int>[1, 2, 3])),
+        isNull,
+      );
+    });
+
+    test('NikonBleCodec.buildClientDeviceName32, LSS UUIDs, and PowerOffWakeupCatalog.nikon', () {
+      final padded = NikonBleCodec.buildClientDeviceName32('Android_Pixel_1234');
+      expect(padded.length, 32);
+      expect(ascii.decode(padded.sublist(0, 18)), 'Android_Pixel_1234');
+      expect(padded.sublist(18), everyElement(0x00));
+
+      final truncated = NikonBleCodec.buildClientDeviceName32(
+        'ShutterDrop_UltraLongControllerName_9999',
+      );
+      expect(truncated.length, 32);
+      expect(ascii.decode(truncated), 'ShutterDrop_UltraLongControllerN');
+
+      final sanitized = NikonBleCodec.buildClientDeviceName32('相机_Z5');
+      expect(sanitized.length, 32);
+      expect(ascii.decode(sanitized.sublist(0, 5)), '___Z5');
+      expect(sanitized.sublist(5), everyElement(0x00));
+
+      // Verify complete LSS GATT UUID map and fixed experimentalWifiControlCharacteristic
+      expect(
+        NikonBleUuids.powerControlCharacteristic,
+        '00002001-3dd4-4255-8d62-6dc7b9bd5561',
+      );
+      expect(
+        NikonBleUuids.serverDeviceNameCharacteristic,
+        '00002003-3dd4-4255-8d62-6dc7b9bd5561',
+      );
+      expect(
+        NikonBleUuids.connectionConfigCharacteristic,
+        '00002004-3dd4-4255-8d62-6dc7b9bd5561',
+      );
+      expect(
+        NikonBleUuids.connectionEstablishmentCharacteristic,
+        '00002005-3dd4-4255-8d62-6dc7b9bd5561',
+      );
+      expect(
+        NikonBleUuids.lssControlPointCharacteristic,
+        '00002008-3dd4-4255-8d62-6dc7b9bd5561',
+      );
+      expect(
+        NikonBleUuids.experimentalWifiControlCharacteristic,
+        NikonBleUuids.connectionEstablishmentCharacteristic,
+      );
+
+      // Verify PowerOffWakeupCatalog.nikon verified 0x2005 bitfield payloads
+      expect(
+        PowerOffWakeupCatalog.nikon.wakeupCharacteristicUuid,
+        '00002005-3DD4-4255-8D62-6DC7B9BD5561',
+      );
+      expect(PowerOffWakeupCatalog.nikon.wakeupPayloadBytes, <int>[0x01]);
+      expect(PowerOffWakeupCatalog.nikon.sleepPayloadBytes, <int>[0x80]);
+    });
+  });
 }

@@ -55,15 +55,16 @@ abstract final class PowerOffWakeupCatalog {
     wifiSsidPrefixes: <String>['Nikon_', 'NIKON_', 'Z_'],
     defaultGatewayHost: '192.168.1.1',
     wakeupPayloadBytes: <int>[0x01],
-    sleepPayloadBytes: <int>[0x00],
+    sleepPayloadBytes: <int>[0x80],
     wifiCredentialCharacteristicUuid: '00002004-3DD4-4255-8D62-6DC7B9BD5561',
     isVerifiedHardwareProtocol: true,
     protocolEvidenceNote:
-        'Verified via SnapBridge APK analysis, qDslrDashboard, lilting.ch & skyblond.info: '
-        'Service 0000DE00-3DD4-4255-8D62-6DC7B9BD5561; write [0x01] to 00002005 '
-        '(CONNECTION_ESTABLISHMENT) after 00002000 Blowfish auth to start Wi-Fi AP; '
-        '00002004 (CONNECTION_CONFIGURATION) & 00002003 (SERVER_DEVICE_NAME) expose AP config. '
-        'Sleep payload [0x00] is best-effort teardown.',
+        'Verified via SnapBridge smali (FullSnap), nsg, furble, ZPill & birdcam: '
+        'Service 0000DE00-3DD4-4255-8D62-6DC7B9BD5561; after 00002000 4-stage '
+        'Blowfish CBC-MAC auth, write [0x01] (bit0) to 00002005 '
+        '(CONNECTION_ESTABLISHMENT) to start Wi-Fi AP and [0x80] (bit7) to '
+        'stop/sleep Wi-Fi AP; 00002004 (CONNECTION_CONFIGURATION) holds '
+        'encrypted Wi-Fi credentials.',
   );
 
   static const sony = BrandPowerOffProfile(

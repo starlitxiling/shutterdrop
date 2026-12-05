@@ -7,18 +7,51 @@ import 'package:camera_core/camera_core.dart';
 abstract final class NikonBleUuids {
   static const int companyId = 0x0399;
 
+  /// Primary Nikon LSS (Low-energy Smart-device Service) UUID (`0000DE00`).
   static const String smartDeviceService =
       '0000de00-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002000` AUTHENTICATION (Indicate + Write) — 4-stage Blowfish CBC-MAC.
   static const String pairCharacteristic =
       '00002000-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002001` POWER_CONTROL (Read/Write, 1B enum).
+  static const String powerControlCharacteristic =
+      '00002001-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002002` CLIENT_DEVICE_NAME (Write 32B ASCII NUL-padded, post-Stage 4).
   static const String deviceIdCharacteristic =
       '00002002-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002003` SERVER_DEVICE_NAME (Read camera Classic BT name for BR/EDR).
+  static const String serverDeviceNameCharacteristic =
+      '00002003-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002004` CONNECTION_CONFIGURATION (Read encrypted Wi-Fi credentials).
+  static const String connectionConfigCharacteristic =
+      '00002004-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002005` CONNECTION_ESTABLISHMENT (Read/Write 1B bitfield:
+  /// `[0x01]` start Wi-Fi AP, `[0x02]` start BT SPP, `[0x80]` stop/sleep).
+  static const String connectionEstablishmentCharacteristic =
+      '00002005-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002006` CURRENT_TIME (Write 10B; also serves as BLE keepalive).
   static const String timeCharacteristic =
       '00002006-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002007` LOCATION_INFORMATION (Write GPS fix).
   static const String geoCharacteristic =
       '00002007-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002008` LSS_CONTROL_POINT (Notify + RW, 2B LE request bitfield).
+  static const String lssControlPointCharacteristic =
+      '00002008-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// Alias retained for backward compatibility; now points to verified
+  /// `00002005` (`CONNECTION_ESTABLISHMENT`).
   static const String experimentalWifiControlCharacteristic =
-      '00002003-3dd4-4255-8d62-6dc7b9bd5561';
+      connectionEstablishmentCharacteristic;
 }
 
 class DecodedNikonTime {
@@ -251,6 +284,22 @@ abstract final class NikonBleCodec {
   static Uint8List buildDeviceNamePayload(String name) {
     final sanitized = name.length > 20 ? name.substring(0, 20) : name;
     return Uint8List.fromList(utf8.encode(sanitized));
+  }
+
+  /// Encodes a controller device name as a 32-byte ASCII NUL-padded buffer
+  /// for `00002002` (`CLIENT_DEVICE_NAME`) written immediately after Stage 4.
+  ///
+  /// Non-printable or non-ASCII code units are replaced with `_`, and names
+  /// longer than 32 bytes are truncated to 32 bytes.
+  static Uint8List buildClientDeviceName32(String name) {
+    final out = Uint8List(32);
+    var written = 0;
+    for (final rune in name.runes) {
+      if (written >= 32) break;
+      final byte = (rune >= 0x20 && rune <= 0x7E) ? rune : 0x5F; // '_'
+      out[written++] = byte;
+    }
+    return out;
   }
 
   static String formatHex(Uint8List bytes) {

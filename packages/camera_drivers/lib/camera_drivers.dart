@@ -14,6 +14,7 @@ export 'src/fujifilm/fujifilm_ptpip_session.dart';
 export 'src/fujifilm/fujifilm_xt5_driver.dart';
 export 'src/hasselblad/hasselblad_driver.dart';
 export 'src/nikon/nikon_ble_companion.dart';
+export 'src/nikon/nikon_blowfish.dart';
 export 'src/nikon/nikon_driver.dart';
 export 'src/simulator_factory.dart';
 export 'src/sony/sony_a7rv_driver.dart';
