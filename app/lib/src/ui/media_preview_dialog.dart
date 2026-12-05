@@ -32,7 +32,7 @@ class MediaPreviewDialog extends StatefulWidget {
 
 class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
   late Future<InstantPreviewData?> _previewFuture;
-  WatermarkStyle _watermarkStyle = WatermarkStyle.classicWhite;
+  WatermarkStyle _watermarkStyle = WatermarkStyle.none;
   bool _compareOriginal = false;
   String? _shareFeedback;
   bool _shareFeedbackIsError = false;

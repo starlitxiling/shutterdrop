@@ -8,7 +8,7 @@ import '../state/guest_drop_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 import 'media_preview_dialog.dart';
 
-class GalleryScreen extends StatelessWidget {
+class GalleryScreen extends StatefulWidget {
   const GalleryScreen({
     super.key,
     required this.controller,
@@ -27,7 +27,33 @@ class GalleryScreen extends StatelessWidget {
   final VoidCallback onGoTransfers;
 
   @override
+  State<GalleryScreen> createState() => _GalleryScreenState();
+}
+
+class _GalleryScreenState extends State<GalleryScreen> {
+  bool _selectionMode = false;
+
+  void _toggleSelectionMode(bool isMultiSelectActive) {
+    if (isMultiSelectActive) {
+      setState(() => _selectionMode = false);
+      widget.controller.clearSelection();
+    } else {
+      setState(() => _selectionMode = true);
+    }
+  }
+
+  void _exitSelectionModeAndClear() {
+    if (_selectionMode) {
+      setState(() => _selectionMode = false);
+    }
+    widget.controller.clearSelection();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final filterController = widget.filterController;
+    final guestDropController = widget.guestDropController;
     if (!controller.isConnected) {
       return ColoredBox(
         color: ShutterDropColors.canvas,
@@ -84,7 +110,7 @@ class GalleryScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 22),
                   FilledButton.icon(
-                    onPressed: onGoConnect,
+                    onPressed: widget.onGoConnect,
                     icon: const Icon(Icons.cable_rounded, size: 18),
                     label: const Text('前往连接相机'),
                   ),
@@ -98,6 +124,7 @@ class GalleryScreen extends StatelessWidget {
 
     final items = controller.filteredMedia;
     final selectedCount = controller.selectedIds.length;
+    final isMultiSelectActive = _selectionMode || selectedCount > 0;
     final hasMultiStorage = controller.storages.length > 1;
     final isPickedOnly = controller.mediaFilter == MediaFilter.picked;
     final hasActiveFilter = controller.mediaFilter != MediaFilter.all ||
@@ -139,12 +166,50 @@ class GalleryScreen extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
+                const SizedBox(width: 6),
+                Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    key: const Key('btn_toggle_select_mode'),
+                    onTap: () => _toggleSelectionMode(isMultiSelectActive),
+                    borderRadius: BorderRadius.circular(9999),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 150),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isMultiSelectActive
+                            ? ShutterDropColors.ink
+                            : ShutterDropColors.surface,
+                        borderRadius: BorderRadius.circular(9999),
+                        border: Border.all(
+                          color: isMultiSelectActive
+                              ? ShutterDropColors.ink
+                              : ShutterDropColors.borderStrong,
+                        ),
+                      ),
+                      child: Text(
+                        isMultiSelectActive ? '完成' : '多选',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: isMultiSelectActive
+                              ? Colors.white
+                              : ShutterDropColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 2),
                 TextButton(
                   onPressed: controller.selectAllUntransferred,
                   style: TextButton.styleFrom(
                     foregroundColor: ShutterDropColors.textSecondary,
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
+                      horizontal: 8,
                       vertical: 6,
                     ),
                     minimumSize: Size.zero,
@@ -366,7 +431,11 @@ class GalleryScreen extends StatelessWidget {
                                 controller.selectedIds.contains(item.id),
                             isTransferred: controller.isTransferred(item),
                             isPicked: controller.isPicked(item),
-                            onTap: () => _openPreview(context, item),
+                            onTap: isMultiSelectActive
+                                ? () => controller.toggleSelection(item.id)
+                                : () => _openPreview(context, item),
+                            onToggleSelect: () =>
+                                controller.toggleSelection(item.id),
                             onLongPress: () =>
                                 controller.toggleSelection(item.id),
                             onTogglePick: () => controller.togglePick(item),
@@ -406,7 +475,7 @@ class GalleryScreen extends StatelessWidget {
                     ),
                     const SizedBox(width: 4),
                     TextButton(
-                      onPressed: controller.clearSelection,
+                      onPressed: _exitSelectionModeAndClear,
                       style: TextButton.styleFrom(
                         foregroundColor: ShutterDropColors.textSecondary,
                         padding: const EdgeInsets.symmetric(
@@ -421,7 +490,10 @@ class GalleryScreen extends StatelessWidget {
                     OutlinedButton(
                       onPressed: () {
                         controller.enqueueSelected();
-                        onGoTransfers();
+                        if (_selectionMode) {
+                          setState(() => _selectionMode = false);
+                        }
+                        widget.onGoTransfers();
                       },
                       style: OutlinedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(
@@ -452,9 +524,10 @@ class GalleryScreen extends StatelessWidget {
                                 cam: controller,
                                 filters: filterController,
                               );
+                              if (!mounted) return;
                               if (ok) {
-                                controller.clearSelection();
-                                onGoGuestDrop();
+                                _exitSelectionModeAndClear();
+                                widget.onGoGuestDrop();
                               } else {
                                 messenger?.showSnackBar(
                                   SnackBar(
@@ -480,6 +553,57 @@ class GalleryScreen extends StatelessWidget {
                   ],
                 ),
               ),
+            )
+          else if (_selectionMode)
+            SafeArea(
+              top: false,
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
+                decoration: const BoxDecoration(
+                  color: ShutterDropColors.surface,
+                  border: Border(
+                    top: BorderSide(color: ShutterDropColors.border),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.check_box_outlined,
+                      size: 16,
+                      color: ShutterDropColors.textSecondary,
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        '多选模式 · 点击照片即可勾选',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: ShutterDropColors.textSecondary,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: _exitSelectionModeAndClear,
+                      style: TextButton.styleFrom(
+                        foregroundColor: ShutterDropColors.ink,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: Size.zero,
+                      ),
+                      child: const Text(
+                        '完成',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
         ],
       ),
@@ -491,11 +615,11 @@ class GalleryScreen extends StatelessWidget {
       context: context,
       builder: (_) => MediaPreviewDialog(
         item: item,
-        controller: controller,
-        filterController: filterController,
-        guestDropController: guestDropController,
-        onQueuedDownload: onGoTransfers,
-        onLaunchGuestDrop: onGoGuestDrop,
+        controller: widget.controller,
+        filterController: widget.filterController,
+        guestDropController: widget.guestDropController,
+        onQueuedDownload: widget.onGoTransfers,
+        onLaunchGuestDrop: widget.onGoGuestDrop,
       ),
     );
   }
@@ -586,6 +710,7 @@ class _GalleryTile extends StatefulWidget {
     required this.isTransferred,
     required this.isPicked,
     required this.onTap,
+    required this.onToggleSelect,
     required this.onLongPress,
     required this.onTogglePick,
   });
@@ -596,6 +721,7 @@ class _GalleryTile extends StatefulWidget {
   final bool isTransferred;
   final bool isPicked;
   final VoidCallback onTap;
+  final VoidCallback onToggleSelect;
   final VoidCallback onLongPress;
   final VoidCallback onTogglePick;
 
@@ -652,26 +778,57 @@ class _GalleryTileState extends State<_GalleryTile> {
                 ),
               ),
 
-            // Top-left selection indicator (only when selected)
             if (widget.isSelected)
-              Positioned(
-                top: 6,
-                left: 6,
-                child: Container(
-                  width: 20,
-                  height: 20,
-                  decoration: BoxDecoration(
-                    color: ShutterDropColors.ink,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white, width: 1.5),
-                  ),
-                  child: const Icon(
-                    Icons.check_rounded,
-                    size: 12,
-                    color: Colors.white,
+              const Positioned.fill(
+                child: IgnorePointer(
+                  child: ColoredBox(color: Color(0x261E1D1B)),
+                ),
+              ),
+
+            // Always-visible top-left checkbox inside a generous 40x40 corner tap zone
+            Positioned(
+              top: 0,
+              left: 0,
+              child: GestureDetector(
+                key: Key('tile_select_${widget.item.id}'),
+                behavior: HitTestBehavior.opaque,
+                onTap: widget.onToggleSelect,
+                child: SizedBox(
+                  width: 40,
+                  height: 40,
+                  child: Align(
+                    alignment: Alignment.topLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 6, left: 6),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
+                        width: 22,
+                        height: 22,
+                        decoration: BoxDecoration(
+                          color: widget.isSelected
+                              ? ShutterDropColors.ink
+                              : const Color(0x521E1D1B),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: widget.isSelected
+                                ? Colors.white.withValues(alpha: 0.95)
+                                : Colors.white.withValues(alpha: 0.92),
+                            width: 1.6,
+                          ),
+                        ),
+                        child: widget.isSelected
+                            ? const Icon(
+                                Icons.check_rounded,
+                                size: 14,
+                                color: Colors.white,
+                              )
+                            : null,
+                      ),
+                    ),
                   ),
                 ),
               ),
+            ),
 
             // Top-right quiet star toggle
             Positioned(
