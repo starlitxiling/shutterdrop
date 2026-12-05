@@ -175,9 +175,9 @@ jobs:
             exit 1
           fi
 
-          CERT_SHA256_RAW="$(echo "$SIG_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1 | tr -d '[:space:]')"
+          CERT_SHA256_RAW="$(echo "$SIG_OUT" | sed -n 's/^.*certificate SHA-256 digest:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
           if [[ -z "$CERT_SHA256_RAW" ]]; then
-            echo "ERROR: Failed to extract Signer #1 certificate SHA-256 digest from apksigner output." >&2
+            echo "ERROR: Failed to extract certificate SHA-256 digest from apksigner output." >&2
             exit 1
           fi
           CERT_SHA256="$(python3 -c 'import sys; h=sys.argv[1].upper(); assert len(h)==64, h; print(":".join(h[i:i+2] for i in range(0, 64, 2)))' "$CERT_SHA256_RAW")"
