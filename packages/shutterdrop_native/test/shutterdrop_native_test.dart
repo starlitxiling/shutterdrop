@@ -197,4 +197,39 @@ void main() {
     expect(recordedCalls[4].arguments, isNull);
     expect(recordedCalls[5].arguments, isNull);
   });
+
+  test('ShutterDropNative getAppVersion and openExternalUrl validate and invoke channel', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('dev.shutterdrop.app/camera');
+    final recordedCalls = <MethodCall>[];
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      recordedCalls.add(call);
+      if (call.method == 'getAppVersion') return '0.2.1';
+      if (call.method == 'openExternalUrl') return true;
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    expect(await ShutterDropNative.instance.getAppVersion(), '0.2.1');
+    expect(
+      await ShutterDropNative.instance.openExternalUrl(
+        'https://github.com/starlitxiling/shutterdrop/releases/latest',
+      ),
+      isTrue,
+    );
+    expect(
+      await ShutterDropNative.instance.openExternalUrl('javascript:alert(1)'),
+      isFalse,
+    );
+
+    expect(recordedCalls.map((c) => c.method), [
+      'getAppVersion',
+      'openExternalUrl',
+    ]);
+  });
 }

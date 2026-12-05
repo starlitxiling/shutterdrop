@@ -10,10 +10,12 @@ import 'package:shutterdrop_app/main.dart';
 import 'package:shutterdrop_app/src/share/exif_watermark_renderer.dart';
 import 'package:shutterdrop_app/src/share/guest_drop_server.dart';
 import 'package:shutterdrop_app/src/share/photo_filter_engine.dart';
+import 'package:shutterdrop_app/src/state/app_update_service.dart';
 import 'package:shutterdrop_app/src/state/ble_gps_controller.dart';
 import 'package:shutterdrop_app/src/state/camera_session_controller.dart';
 import 'package:shutterdrop_app/src/state/filter_library_controller.dart';
 import 'package:shutterdrop_app/src/state/guest_drop_controller.dart';
+import 'package:shutterdrop_app/src/ui/app_update_sheet.dart';
 import 'package:shutterdrop_app/src/ui/ble_gps_screen.dart';
 import 'package:shutterdrop_app/src/theme/shutterdrop_theme.dart';
 
@@ -738,6 +740,57 @@ void main() {
       recordedNativeCalls.any((c) => c.method == 'unbindCameraWifi'),
       isTrue,
     );
+  });
+
+  testWidgets(
+      'Connect screen exposes Check Update row and AppUpdateSheet opens browser download URL',
+      (tester) async {
+    String? openedUrl;
+    final service = AppUpdateService(
+      versionLoader: () async => '0.2.0',
+      fetcher: (url, {required userAgent, timeout = const Duration(seconds: 10)}) async => {
+        'tag_name': 'v0.2.1',
+        'name': 'ShutterDrop v0.2.1',
+        'html_url': 'https://github.com/starlitxiling/shutterdrop/releases/tag/v0.2.1',
+        'body': '新增应用内检查更新并支持跳转浏览器下载 APK',
+        'assets': [
+          {
+            'name': 'ShutterDrop-v0.2.1-arm64.apk',
+            'size': 9350000,
+            'browser_download_url':
+                'https://github.com/starlitxiling/shutterdrop/releases/download/v0.2.1/ShutterDrop-v0.2.1-arm64.apk',
+          },
+        ],
+      },
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildShutterDropTheme(),
+        home: Scaffold(
+          body: AppUpdateSheet(
+            updateService: service,
+            openUrlHandler: (url) async {
+              openedUrl = url;
+              return true;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('发现新版本 v0.2.1'), findsOneWidget);
+    expect(find.byKey(const Key('btn_open_update_download')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('btn_open_update_download')));
+    await tester.pumpAndSettle();
+
+    expect(
+      openedUrl,
+      'https://github.com/starlitxiling/shutterdrop/releases/download/v0.2.1/ShutterDrop-v0.2.1-arm64.apk',
+    );
+    expect(find.text('已在浏览器中打开下载链接'), findsOneWidget);
   });
 }
 

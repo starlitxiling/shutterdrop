@@ -10,6 +10,7 @@ import '../state/camera_session_controller.dart';
 import '../state/platform_bridge.dart';
 import '../state/saved_camera_store.dart';
 import '../theme/shutterdrop_theme.dart';
+import 'app_update_sheet.dart';
 import 'camera_qr_scan_sheet.dart';
 
 class ConnectScreen extends StatefulWidget {
@@ -827,6 +828,17 @@ class _ConnectScreenState extends State<ConnectScreen> {
     );
   }
 
+  void _openUpdateSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: false,
+      backgroundColor: Colors.transparent,
+      builder: (_) => const AppUpdateSheet(),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cam = widget.controller;
@@ -900,6 +912,14 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     ? '手动 IP 协议、FTP 拍完即传与虚拟相机'
                     : '手动 IP 协议配置与 FTP 拍完即传',
                 onTap: _openMoreConnectOptionsSheet,
+              ),
+              const Divider(height: 1, indent: 56),
+              _HelperActionRow(
+                key: const Key('row_check_update'),
+                icon: Icons.system_update_alt_rounded,
+                title: '检查版本更新',
+                subtitle: '当前 v${AppBuildConfig.appVersion} · 检测 GitHub 新安装包',
+                onTap: _openUpdateSheet,
               ),
             ],
           ),

@@ -1,7 +1,7 @@
 name: shutterdrop_app
 description: ShutterDrop — High-speed multi-brand camera transfer, RAW instant preview, EXIF watermark frames & 1-tap sharing (Hasselblad, Sony, Nikon, Canon, Fujifilm).
 publish_to: none
-version: 0.2.0+1
+version: 0.2.1+2
 
 environment:
   sdk: ^3.5.0

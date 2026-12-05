@@ -360,6 +360,15 @@ class ShutterDropNativePlugin :
                 result.success(wifiBinder.openWifiSettingsPanel(activity))
             }
 
+            "openExternalUrl" -> {
+                val url = call.argument<String>("url")?.trim() ?: ""
+                result.success(openExternalUrl(url))
+            }
+
+            "getAppVersion" -> {
+                result.success(readAppVersionName())
+            }
+
             "cancelWifiBind" -> {
                 wifiBinder.cancelPendingBind()
                 result.success(null)
@@ -689,6 +698,42 @@ class ShutterDropNativePlugin :
                 }
             }
             bestIp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun openExternalUrl(url: String): Boolean {
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            return false
+        }
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                if (activity == null) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            val host = activity ?: context
+            host.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readAppVersionName(): String? {
+        return try {
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            pkgInfo.versionName
         } catch (_: Exception) {
             null
         }

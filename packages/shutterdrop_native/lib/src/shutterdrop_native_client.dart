@@ -325,4 +325,21 @@ class ShutterDropNative {
       'values': values,
     });
   }
+
+  // --- App Version & External Browser ---
+
+  Future<String?> getAppVersion() async {
+    final version = await _invokeSafe<String>('getAppVersion');
+    if (version == null || version.trim().isEmpty) return null;
+    return version.trim();
+  }
+
+  Future<bool> openExternalUrl(String url) async {
+    final trimmed = url.trim();
+    if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+      return false;
+    }
+    final ok = await _invokeSafe<bool>('openExternalUrl', {'url': trimmed});
+    return ok == true;
+  }
 }
