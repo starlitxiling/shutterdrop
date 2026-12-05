@@ -185,6 +185,10 @@ class ShutterDropNative {
     return _invokeSafe<String>('getLocalIpAddress');
   }
 
+  Future<String?> getSystemHttpProxy() async {
+    return _invokeSafe<String>('getSystemHttpProxy');
+  }
+
   Future<LocalNetworkInfo> getLocalNetworkInfo() async {
     final map = await _invokeSafe<Map<Object?, Object?>>('getLocalNetworkInfo');
     if (map == null) return LocalNetworkInfo.empty;

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -457,6 +458,10 @@ class ShutterDropNativePlugin :
 
             "getAppVersion" -> {
                 result.success(readAppVersionName())
+            }
+
+            "getSystemHttpProxy" -> {
+                result.success(readSystemHttpProxy())
             }
 
             "cancelWifiBind" -> {
@@ -950,6 +955,38 @@ class ShutterDropNativePlugin :
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun readSystemHttpProxy(): String? {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val proxy = cm?.defaultProxy
+            val host = proxy?.host?.trim().orEmpty()
+            val port = proxy?.port ?: -1
+            if (host.isNotEmpty() && port in 1..65535) {
+                return "$host:$port"
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val propHost = System.getProperty("http.proxyHost")?.trim().orEmpty()
+            val propPort = System.getProperty("http.proxyPort")?.trim()?.toIntOrNull() ?: -1
+            if (propHost.isNotEmpty() && propPort in 1..65535) {
+                return "$propHost:$propPort"
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val global = Settings.Global.getString(
+                context.contentResolver,
+                Settings.Global.HTTP_PROXY,
+            )?.trim().orEmpty()
+            if (global.isNotEmpty() && global != ":0" && global.contains(':')) {
+                return global
+            }
+        } catch (_: Exception) {
+        }
+        return null
     }
 
     private fun extractByteArray(raw: Any?): ByteArray = when (raw) {

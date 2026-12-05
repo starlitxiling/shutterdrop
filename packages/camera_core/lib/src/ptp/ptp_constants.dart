@@ -120,6 +120,8 @@ abstract final class PtpObjectPropCodes {
   static const int objectFileName = 0xDC07;
   static const int dateCreated = 0xDC08;
   static const int parentObject = 0xDC0B;
+  static const int imagePixWidth = 0xDC87;
+  static const int imagePixHeight = 0xDC88;
 }
 
 abstract final class PtpDataTypes {

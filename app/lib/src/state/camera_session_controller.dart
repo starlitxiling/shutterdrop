@@ -1619,7 +1619,10 @@ class CameraSessionController extends ChangeNotifier {
     _isLoadingMedia = true;
     notifyListeners();
     try {
-      _allMedia = await session.listMedia(limit: 120);
+      _allMedia = await session.listMedia(
+        storageId: _selectedStorageId,
+        limit: 120,
+      );
     } catch (e) {
       _statusError = '读取媒体列表失败: $e';
     } finally {
@@ -1629,8 +1632,13 @@ class CameraSessionController extends ChangeNotifier {
   }
 
   void setStorageFilter(String? storageId) {
+    if (_selectedStorageId == storageId) return;
     _selectedStorageId = storageId;
     notifyListeners();
+    final session = _session;
+    if (session != null && session.isConnected && _storages.length > 1) {
+      unawaited(reloadMedia());
+    }
   }
 
   void setMediaFilter(MediaFilter filter) {
@@ -1705,12 +1713,21 @@ class CameraSessionController extends ChangeNotifier {
         raw,
         filename: item.filename,
       );
+      var exif = ExifParser.merge(extracted?.exif, item.exif);
+      if ((exif == null || !exif.hasExposureInfo) &&
+          session is CameraExifHeaderProvider) {
+        try {
+          final headerExif = await (session as CameraExifHeaderProvider)
+              .fetchExifHeader(item.id);
+          exif = ExifParser.merge(exif, headerExif);
+        } catch (_) {}
+      }
       final data = InstantPreviewData(
         jpegBytes: extracted?.jpegBytes ?? raw,
         sourceLabel: item.isRaw
             ? '${item.formatTag} 内嵌高清预览'
             : (extracted?.sourceLabel ?? item.formatTag),
-        exif: ExifParser.merge(extracted?.exif, item.exif),
+        exif: exif,
       );
       _largePreviewCache[item.id] = data;
       return data;

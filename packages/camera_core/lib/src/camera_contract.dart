@@ -195,6 +195,12 @@ class CameraExifInfo {
     ];
     return parts.join(' · ');
   }
+
+  bool get hasExposureInfo =>
+      (focalLength != null && focalLength!.isNotEmpty) ||
+      (aperture != null && aperture!.isNotEmpty) ||
+      (shutterSpeed != null && shutterSpeed!.isNotEmpty) ||
+      (iso != null && iso! > 0);
 }
 
 class CameraMediaItem {
@@ -488,6 +494,13 @@ abstract class CameraSession {
   });
 
   Future<void> disconnect();
+}
+
+/// Optional capability for sessions whose preview thumbnails (e.g. Nikon Z5
+/// `0x90C4` large thumb) strip EXIF APP1, allowing fast partial header reads
+/// (`GetPartialObject 0x101B`) to recover full shooting metadata.
+abstract interface class CameraExifHeaderProvider {
+  Future<CameraExifInfo?> fetchExifHeader(String mediaId);
 }
 
 /// Optional BLE companion codec abstraction per camera brand.

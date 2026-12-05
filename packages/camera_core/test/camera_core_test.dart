@@ -811,6 +811,24 @@ LUT_1D_SIZE 3
         expect(transport.getObjectInfoCalls, 1);
       }
     });
+
+    test('probes GetObjectPropList optimistically when omitted from DeviceInfo (Nikon Z5 V1.50) and parses width/height + GetPartialObject header', () async {
+      final transport = _FakePropListFallbackTransport(mode: 'nikon_z5_unlisted_proplist');
+      final engine = PtpEngine(transport);
+      final info = await engine.connectAndOpenSession();
+      expect(info.supportsOperation(PtpOpcodes.getObjectPropList), isFalse);
+
+      final media = await engine.listMediaPage(limit: 10);
+      expect(media.length, 1);
+      expect(media.first.filename, 'DSC_2875.JPG');
+      expect(media.first.width, 6016);
+      expect(media.first.height, 4016);
+      expect(transport.getObjectInfoCalls, 0);
+
+      final header = await engine.getObjectHeaderBytes(0x00010001, maxBytes: 65536);
+      expect(header, isNotNull);
+      expect(header!.sublist(0, 4), [0xFF, 0xD8, 0xFF, 0xE1]);
+    });
   });
 
   group('Multi-brand real-world RAW classification, preview & EXIF', () {
@@ -1696,7 +1714,8 @@ class _FakePropListFallbackTransport implements PtpTransport {
           PtpOpcodes.getStorageInfo,
           PtpOpcodes.getObjectHandles,
           PtpOpcodes.getObjectInfo,
-          PtpOpcodes.getObjectPropList,
+          PtpOpcodes.getPartialObject,
+          if (mode != 'nikon_z5_unlisted_proplist') PtpOpcodes.getObjectPropList,
         ]);
         w.writeUint16Array(const []);
         w.writeUint16Array(const []);
@@ -1748,6 +1767,39 @@ class _FakePropListFallbackTransport implements PtpTransport {
           data: w.toBytes(),
         );
       case PtpOpcodes.getObjectPropList:
+        if (mode == 'nikon_z5_unlisted_proplist') {
+          final w = PtpWriter()
+            ..writeUint32(6)
+            ..writeUint32(0x00010001)
+            ..writeUint16(PtpObjectPropCodes.storageId)
+            ..writeUint16(PtpDataTypes.uint32)
+            ..writeUint32(CameraProtocolConstants.slot1StorageId)
+            ..writeUint32(0x00010001)
+            ..writeUint16(PtpObjectPropCodes.objectFormat)
+            ..writeUint16(PtpDataTypes.uint16)
+            ..writeUint16(PtpObjectFormats.jpeg)
+            ..writeUint32(0x00010001)
+            ..writeUint16(PtpObjectPropCodes.objectCompressedSize)
+            ..writeUint16(PtpDataTypes.uint64)
+            ..writeUint64(8675084)
+            ..writeUint32(0x00010001)
+            ..writeUint16(PtpObjectPropCodes.objectFileName)
+            ..writeUint16(PtpDataTypes.string)
+            ..writePtpString('DSC_2875.JPG')
+            ..writeUint32(0x00010001)
+            ..writeUint16(PtpObjectPropCodes.imagePixWidth)
+            ..writeUint16(PtpDataTypes.uint32)
+            ..writeUint32(6016)
+            ..writeUint32(0x00010001)
+            ..writeUint16(PtpObjectPropCodes.imagePixHeight)
+            ..writeUint16(PtpDataTypes.uint32)
+            ..writeUint32(4016);
+          return PtpCommandResult(
+            responseCode: PtpResponseCodes.ok,
+            params: const [],
+            data: w.toBytes(),
+          );
+        }
         if (mode == 'non_ok') {
           return PtpCommandResult(
             responseCode: PtpResponseCodes.generalError,
@@ -1765,6 +1817,12 @@ class _FakePropListFallbackTransport implements PtpTransport {
           responseCode: PtpResponseCodes.ok,
           params: const [],
           data: w.toBytes(),
+        );
+      case PtpOpcodes.getPartialObject:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x10]),
         );
       case PtpOpcodes.getObjectInfo:
         getObjectInfoCalls++;

@@ -7,7 +7,7 @@ import 'virtual_camera_catalog.dart';
 
 /// Wraps [PtpEngine] (over TCP PTP/IP, Fujifilm 55740, or in-memory transport)
 /// into the unified brand-agnostic [CameraSession] contract.
-class PtpCameraSession implements CameraSession {
+class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
   PtpCameraSession({
     required this.engine,
     required CameraBrand brand,
@@ -35,6 +35,7 @@ class PtpCameraSession implements CameraSession {
       StreamController<CameraSessionEvent>.broadcast();
   StreamSubscription<PtpEvent>? _ptpEventSub;
   final Map<String, CameraMediaItem> _itemCache = {};
+  final Map<String, CameraExifInfo?> _exifHeaderCache = {};
 
   @override
   CameraBrand get brand =>
@@ -65,8 +66,11 @@ class PtpCameraSession implements CameraSession {
 
     _ptpEventSub ??= engine.events.listen((ev) {
       if (ev.eventCode == PtpEventCodes.objectAdded && ev.firstParam != null) {
+        engine.invalidateCatalogCache();
         final id = PtpEngine.formatHandleId(ev.firstParam!);
         _events.add(MediaAddedEvent(mediaId: id));
+      } else if (ev.eventCode == PtpEventCodes.objectRemoved) {
+        engine.invalidateCatalogCache();
       }
     });
   }
@@ -137,6 +141,22 @@ class PtpCameraSession implements CameraSession {
       filename: _itemCache[mediaId]?.filename,
     );
     return extracted?.jpegBytes ?? raw;
+  }
+
+  @override
+  Future<CameraExifInfo?> fetchExifHeader(String mediaId) async {
+    if (_exifHeaderCache.containsKey(mediaId)) {
+      return _exifHeaderCache[mediaId];
+    }
+    final handle = PtpEngine.parseHandleId(mediaId);
+    final header = await engine.getObjectHeaderBytes(handle, maxBytes: 131072);
+    if (header == null || header.isEmpty) {
+      _exifHeaderCache[mediaId] = null;
+      return null;
+    }
+    final parsed = ExifParser.parse(header) ?? ExifParser.parseTiff(header);
+    _exifHeaderCache[mediaId] = parsed;
+    return parsed;
   }
 
   @override

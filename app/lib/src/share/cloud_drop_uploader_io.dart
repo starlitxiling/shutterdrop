@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:camera_core/camera_core.dart';
+import 'package:shutterdrop_native/shutterdrop_native.dart';
 
 import 'guest_drop_types.dart';
 
@@ -10,6 +11,44 @@ const String _builtInTmpfilesUploadUrl = 'https://tmpfiles.org/api/v1/upload';
 const String _shutterDropUserAgent = 'ShutterDrop/0.2.1';
 const String _noInternetErrorMessage =
     '当前网络无法访问公网，如仍连着相机 Wi-Fi 请先切回 5G/蜂窝网络后重试';
+
+bool _isPrivateOrLocalHost(String host) {
+  final h = host.trim().toLowerCase();
+  if (h.isEmpty || h == 'localhost' || h == '::1' || h.endsWith('.local')) {
+    return true;
+  }
+  if (h.startsWith('127.') || h.startsWith('10.') || h.startsWith('192.168.')) {
+    return true;
+  }
+  if (h.startsWith('172.')) {
+    final parts = h.split('.');
+    final second = parts.length >= 2 ? int.tryParse(parts[1]) : null;
+    if (second != null && second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+Future<HttpClient> _createPublicHttpClient(Duration connectionTimeout) async {
+  final client = HttpClient()..connectionTimeout = connectionTimeout;
+  String? systemProxy;
+  try {
+    systemProxy = await ShutterDropNative.instance.getSystemHttpProxy();
+  } catch (_) {
+    systemProxy = null;
+  }
+  final normalizedProxy = systemProxy?.trim();
+  if (normalizedProxy != null &&
+      normalizedProxy.isNotEmpty &&
+      normalizedProxy.contains(':')) {
+    client.findProxy = (uri) {
+      if (_isPrivateOrLocalHost(uri.host)) {
+        return 'DIRECT';
+      }
+      return 'PROXY $normalizedProxy; DIRECT';
+    };
+  }
+  return client;
+}
 
 Future<CloudDropUploadResult> uploadGuestDropToRelay({
   required String relayBaseUrl,
@@ -31,7 +70,7 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
     throw const FormatException('请先填写有效的 5G 云快传中转服务器地址（http/https）');
   }
 
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+  final client = await _createPublicHttpClient(const Duration(seconds: 12));
   try {
     final req = await client.postUrl(uri);
     req.headers.set(HttpHeaders.userAgentHeader, _shutterDropUserAgent);
@@ -95,7 +134,7 @@ Future<CloudDropUploadResult> _uploadViaBuiltInTmpfiles(
   List<GuestDropPhoto> photos,
 ) async {
   final uploadUri = Uri.parse(_builtInTmpfilesUploadUrl);
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  final client = await _createPublicHttpClient(const Duration(seconds: 15));
   final photoLinks = <GuestDropShareLink>[];
 
   try {
@@ -208,7 +247,7 @@ Future<void> deleteGuestDropFromRelay({
   final uri = Uri.tryParse('$normalized/api/drops/$token');
   if (uri == null) return;
 
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+  final client = await _createPublicHttpClient(const Duration(seconds: 6));
   try {
     final req = await client.deleteUrl(uri);
     final res = await req.close().timeout(const Duration(seconds: 6));

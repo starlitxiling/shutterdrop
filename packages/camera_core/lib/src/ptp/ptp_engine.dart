@@ -22,6 +22,12 @@ class PtpEngine {
   bool _sessionOpen = false;
   PtpDeviceInfo? _cachedDeviceInfo;
   Map<int, String> _storageLabelCache = {};
+  bool? _bulkPropListSupported;
+  Map<int, CameraMediaItem>? _bulkPropListCache;
+
+  void invalidateCatalogCache() {
+    _bulkPropListCache = null;
+  }
 
   bool get isSessionOpen => _sessionOpen;
   PtpDeviceInfo? get deviceInfo => _cachedDeviceInfo;
@@ -55,6 +61,8 @@ class PtpEngine {
       } catch (_) {}
     }
     _sessionOpen = false;
+    _bulkPropListSupported = null;
+    _bulkPropListCache = null;
     await transport.disconnect();
   }
 
@@ -68,6 +76,8 @@ class PtpEngine {
 
   Future<void> openSession({int sessionId = 1}) async {
     _sessionId = sessionId;
+    _bulkPropListSupported = null;
+    _bulkPropListCache = null;
     final res = await transport.sendCommand(
       PtpOpcodes.openSession,
       params: [_sessionId],
@@ -161,12 +171,10 @@ class PtpEngine {
     final end = (offset + limit).clamp(0, handles.length);
     final pageHandles = handles.sublist(offset, end);
 
-    final supportsPropList = _cachedDeviceInfo?.supportsOperation(
-          PtpOpcodes.getObjectPropList,
-        ) ??
-        true;
-
-    if (supportsPropList) {
+    // Real Nikon Z bodies (e.g. Z 5 V1.50) omit 0x9805 from GetDeviceInfo
+    // operationsSupported yet still serve the full catalog in one 0x9805 call.
+    // Probe optimistically once per session and remember if unsupported.
+    if (_bulkPropListSupported != false) {
       final bulk = await _tryBulkPropList(
         storageId: storageId,
         targetHandles: pageHandles,
@@ -231,43 +239,56 @@ class PtpEngine {
   Future<List<CameraMediaItem>?> _tryBulkPropList({
     required int storageId,
     required List<int> targetHandles,
+    bool forceRefresh = false,
   }) async {
     try {
-      final res = await transport.sendCommand(
-        PtpOpcodes.getObjectPropList,
-        params: [
-          0xFFFFFFFF,
-          0x00000000,
-          0xFFFFFFFF,
-          0x00000000,
-          0xFFFFFFFF,
-        ],
-      );
+      var cached = _bulkPropListCache;
+      if (cached == null || forceRefresh) {
+        final res = await transport.sendCommand(
+          PtpOpcodes.getObjectPropList,
+          params: [
+            0xFFFFFFFF,
+            0x00000000,
+            0xFFFFFFFF,
+            0x00000000,
+            0xFFFFFFFF,
+          ],
+        );
 
-      if (res.responseCode != PtpResponseCodes.ok) {
-        return null;
+        if (res.responseCode != PtpResponseCodes.ok) {
+          if (res.responseCode == PtpResponseCodes.operationNotSupported ||
+              res.responseCode == PtpResponseCodes.parameterNotSupported) {
+            _bulkPropListSupported = false;
+          }
+          return null;
+        }
+
+        final parsed = parseObjectPropList(
+          res.data,
+          storageLabels: _storageLabelCache,
+        );
+        cached = <int, CameraMediaItem>{
+          for (final item in parsed) parseHandleId(item.id): item,
+        };
+        _bulkPropListCache = cached;
+        _bulkPropListSupported = true;
       }
 
-      final parsed = parseObjectPropList(
-        res.data,
-        storageLabels: _storageLabelCache,
-      );
-      final byHandle = <int, CameraMediaItem>{
-        for (final item in parsed)
-          if (storageId == CameraProtocolConstants.allStorages ||
-              item.storageId == formatStorageId(storageId))
-            parseHandleId(item.id): item,
-      };
-
+      final filterSid = storageId == CameraProtocolConstants.allStorages
+          ? null
+          : formatStorageId(storageId);
       final ordered = <CameraMediaItem>[];
       for (final h in targetHandles) {
-        final item = byHandle[h];
-        if (item != null) {
+        final item = cached[h];
+        if (item != null &&
+            (filterSid == null || item.storageId == filterSid)) {
           ordered.add(item);
         }
       }
       return ordered;
     } catch (_) {
+      _bulkPropListSupported = false;
+      _bulkPropListCache = null;
       return null;
     }
   }
@@ -303,6 +324,10 @@ class PtpEngine {
           if (value is String) {
             entry.captureDate = CameraMediaItem.parsePtpDateTime(value);
           }
+        case PtpObjectPropCodes.imagePixWidth:
+          if (value is int) entry.width = value;
+        case PtpObjectPropCodes.imagePixHeight:
+          if (value is int) entry.height = value;
       }
     }
 
@@ -327,6 +352,8 @@ class PtpEngine {
             mediaKind: kind,
             formatTag: CameraMediaItem.extractFormatTag(e.value.filename, kind),
             sizeBytes: e.value.sizeBytes,
+            width: e.value.width,
+            height: e.value.height,
             captureDate: e.value.captureDate,
             isProtected: e.value.isProtected,
           );
@@ -407,6 +434,29 @@ class PtpEngine {
       }
     }
     return getThumbnail(handle);
+  }
+
+  /// Reads the leading [maxBytes] of an object via `GetPartialObject (0x101B)`
+  /// so EXIF/TIFF headers can be parsed without downloading the full file.
+  Future<Uint8List?> getObjectHeaderBytes(
+    int handle, {
+    int maxBytes = 65536,
+  }) async {
+    final supports = _cachedDeviceInfo?.supportsOperation(
+          PtpOpcodes.getPartialObject,
+        ) ??
+        true;
+    if (!supports || maxBytes <= 0) return null;
+    try {
+      final res = await transport.sendCommand(
+        PtpOpcodes.getPartialObject,
+        params: [handle, 0, maxBytes],
+      );
+      if (res.responseCode == PtpResponseCodes.ok && res.data.isNotEmpty) {
+        return res.data;
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<Uint8List> downloadObjectBytes(
@@ -521,6 +571,8 @@ class _MutableObjectProps {
   int storageId = CameraProtocolConstants.slot1StorageId;
   int formatCode = 0;
   int sizeBytes = 0;
+  int width = 0;
+  int height = 0;
   String filename = '';
   DateTime? captureDate;
   bool isProtected = false;
