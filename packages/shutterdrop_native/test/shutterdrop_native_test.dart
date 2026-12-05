@@ -333,4 +333,64 @@ void main() {
       'openHotspotSettings',
     ]);
   });
+
+  test('PickedLocalFile.fromMap parses file path, filename, and large RAW size safely', () {
+    final raw = PickedLocalFile.fromMap({
+      'filePath': '/data/user/0/dev.shutterdrop.app/cache/picked_raw/1733400000_B000101.3FR',
+      'filename': 'B000101.3FR',
+      'sizeBytes': 214748364,
+    });
+    expect(
+      raw.filePath,
+      '/data/user/0/dev.shutterdrop.app/cache/picked_raw/1733400000_B000101.3FR',
+    );
+    expect(raw.filename, 'B000101.3FR');
+    expect(raw.sizeBytes, 214748364);
+
+    final inferredName = PickedLocalFile.fromMap({
+      'filePath': '/tmp/picked_raw/DSC_0042.NEF',
+      'filename': '   ',
+      'sizeBytes': -5,
+    });
+    expect(inferredName.filePath, '/tmp/picked_raw/DSC_0042.NEF');
+    expect(inferredName.filename, 'DSC_0042.NEF');
+    expect(inferredName.sizeBytes, 0);
+  });
+
+  test('ShutterDropNative pickLocalMediaFile falls back safely without plugin and honors MethodChannel contract', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+
+    final fallback = await ShutterDropNative.instance.pickLocalMediaFile();
+    expect(fallback, isNull);
+
+    const channel = MethodChannel('dev.shutterdrop.app/camera');
+    final recordedCalls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      recordedCalls.add(call);
+      if (call.method == 'pickLocalMediaFile') {
+        return <String, Object?>{
+          'filePath': '/data/user/0/dev.shutterdrop.app/cache/picked_raw/1733400000_DSC_8899.NEF',
+          'filename': 'DSC_8899.NEF',
+          'sizeBytes': 64250120,
+        };
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final picked = await ShutterDropNative.instance.pickLocalMediaFile();
+    expect(picked, isNotNull);
+    expect(
+      picked!.filePath,
+      '/data/user/0/dev.shutterdrop.app/cache/picked_raw/1733400000_DSC_8899.NEF',
+    );
+    expect(picked.filename, 'DSC_8899.NEF');
+    expect(picked.sizeBytes, 64250120);
+    expect(recordedCalls.map((c) => c.method), ['pickLocalMediaFile']);
+    expect(recordedCalls.single.arguments, isNull);
+  });
 }

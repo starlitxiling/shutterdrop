@@ -31,8 +31,10 @@ import io.flutter.plugin.common.PluginRegistry
 import org.json.JSONArray
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.UUID
 import java.util.concurrent.Executors
 
 class ShutterDropNativePlugin :
@@ -47,8 +49,75 @@ class ShutterDropNativePlugin :
         private const val FILE_PICK_REQ_CODE = 42091
         private const val BLE_PERMISSION_REQ_CODE = 42092
         private const val LOCATION_PERMISSION_REQ_CODE = 42093
+        private const val LOCAL_MEDIA_PICK_REQ_CODE = 42094
         private const val MAX_TEXT_FILE_BYTES = 8 * 1024 * 1024
+        internal const val MAX_LOCAL_MEDIA_FILE_BYTES = 512L * 1024L * 1024L
+        internal const val FILE_COPY_BUFFER_BYTES = 256 * 1024
         private const val PREFS_NAME = "shutterdrop_prefs"
+
+        internal fun sanitizePickedFilename(rawName: String?): String {
+            val base = rawName
+                ?.substringAfterLast('/')
+                ?.substringAfterLast('\\')
+                ?.substringAfterLast(':')
+                ?.trim()
+                .orEmpty()
+            if (base.isEmpty()) return "picked_media.bin"
+
+            val cleaned = buildString(base.length) {
+                for (ch in base) {
+                    val unsafe = ch < ' ' ||
+                        ch == '/' ||
+                        ch == '\\' ||
+                        ch == ':' ||
+                        ch == '*' ||
+                        ch == '?' ||
+                        ch == '"' ||
+                        ch == '<' ||
+                        ch == '>' ||
+                        ch == '|'
+                    append(if (unsafe) '_' else ch)
+                }
+            }.trim().trimStart('.')
+
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+                return "picked_media.bin"
+            }
+            return cleaned
+        }
+
+        internal fun copyStreamWithLimit(
+            input: InputStream,
+            outputFile: File,
+            maxBytes: Long = MAX_LOCAL_MEDIA_FILE_BYTES,
+            bufferSize: Int = FILE_COPY_BUFFER_BYTES,
+        ): Long? {
+            outputFile.parentFile?.mkdirs()
+            val buffer = ByteArray(bufferSize)
+            var total = 0L
+            var exceeded = false
+            FileOutputStream(outputFile).use { output ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    total += read.toLong()
+                    if (total > maxBytes) {
+                        exceeded = true
+                        break
+                    }
+                    output.write(buffer, 0, read)
+                }
+                if (!exceeded) {
+                    output.flush()
+                }
+            }
+            if (exceeded) {
+                outputFile.delete()
+                return null
+            }
+            return total
+        }
 
         internal fun rankInterfaceScore(interfaceName: String, isSiteLocal: Boolean): Int {
             val lower = interfaceName.lowercase()
@@ -107,6 +176,7 @@ class ShutterDropNativePlugin :
     private var activityBinding: ActivityPluginBinding? = null
     private var pendingFilePickResult: MethodChannel.Result? = null
     private var pendingFilePickBinary: Boolean = false
+    private var pendingLocalMediaPickResult: MethodChannel.Result? = null
     private val pendingPermissionResults = mutableMapOf<Int, MutableList<MethodChannel.Result>>()
 
     private var eventSink: EventChannel.EventSink? = null
@@ -486,7 +556,10 @@ class ShutterDropNativePlugin :
 
             "pickTextFile", "pickBinaryFile" -> {
                 val currentActivity = activity
-                if (currentActivity == null || pendingFilePickResult != null) {
+                if (currentActivity == null ||
+                    pendingFilePickResult != null ||
+                    pendingLocalMediaPickResult != null
+                ) {
                     result.success(null)
                     return
                 }
@@ -496,7 +569,35 @@ class ShutterDropNativePlugin :
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
                 }
-                currentActivity.startActivityForResult(intent, FILE_PICK_REQ_CODE)
+                try {
+                    currentActivity.startActivityForResult(intent, FILE_PICK_REQ_CODE)
+                } catch (_: Exception) {
+                    pendingFilePickResult = null
+                    pendingFilePickBinary = false
+                    result.success(null)
+                }
+            }
+
+            "pickLocalMediaFile" -> {
+                val currentActivity = activity
+                if (currentActivity == null ||
+                    pendingFilePickResult != null ||
+                    pendingLocalMediaPickResult != null
+                ) {
+                    result.success(null)
+                    return
+                }
+                pendingLocalMediaPickResult = result
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                try {
+                    currentActivity.startActivityForResult(intent, LOCAL_MEDIA_PICK_REQ_CODE)
+                } catch (_: Exception) {
+                    pendingLocalMediaPickResult = null
+                    result.success(null)
+                }
             }
 
             "getTempDirectory" -> {
@@ -567,6 +668,56 @@ class ShutterDropNativePlugin :
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode == LOCAL_MEDIA_PICK_REQ_CODE) {
+            val pending = pendingLocalMediaPickResult
+            pendingLocalMediaPickResult = null
+            if (pending == null) return true
+
+            val uri: Uri? = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (uri == null) {
+                pending.success(null)
+                return true
+            }
+
+            ioExecutor.execute {
+                var outFile: File? = null
+                try {
+                    val filename = sanitizePickedFilename(resolveDisplayName(uri))
+                    val cacheDir = File(context.cacheDir, "picked_raw").apply { mkdirs() }
+                    val uniquePrefix = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+                    val targetFile = File(cacheDir, "${uniquePrefix}_$filename")
+                    outFile = targetFile
+
+                    val writtenBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                        copyStreamWithLimit(
+                            input = input,
+                            outputFile = targetFile,
+                            maxBytes = MAX_LOCAL_MEDIA_FILE_BYTES,
+                            bufferSize = FILE_COPY_BUFFER_BYTES,
+                        )
+                    }
+
+                    if (writtenBytes == null || writtenBytes <= 0L) {
+                        targetFile.delete()
+                        replyMain(pending, null)
+                    } else {
+                        replyMain(
+                            pending,
+                            mapOf(
+                                "filePath" to targetFile.absolutePath,
+                                "filename" to filename,
+                                "sizeBytes" to writtenBytes,
+                            ),
+                        )
+                    }
+                } catch (_: Exception) {
+                    outFile?.delete()
+                    replyMain(pending, null)
+                }
+            }
+            return true
+        }
+
         if (requestCode != FILE_PICK_REQ_CODE) return false
         val pending = pendingFilePickResult
         val isBinary = pendingFilePickBinary

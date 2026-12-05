@@ -320,6 +320,14 @@ class ShutterDropNative {
     return PickedBinaryFile.fromMap(map);
   }
 
+  Future<PickedLocalFile?> pickLocalMediaFile() async {
+    final map = await _invokeSafe<Map<Object?, Object?>>('pickLocalMediaFile');
+    if (map == null) return null;
+    final picked = PickedLocalFile.fromMap(map);
+    if (picked.filePath.isEmpty) return null;
+    return picked;
+  }
+
   Future<String?> getTempDirectory() async {
     return _invokeSafe<String>('getTempDirectory');
   }

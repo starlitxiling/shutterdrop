@@ -187,6 +187,9 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
                 ])
             }
 
+        case "pickLocalMediaFile":
+            documentPicker.pickLocalMediaFile(completion: result)
+
         case "getTempDirectory":
             result(NSTemporaryDirectory())
 

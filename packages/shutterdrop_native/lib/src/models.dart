@@ -229,6 +229,39 @@ class PickedBinaryFile {
   }
 }
 
+class PickedLocalFile {
+  const PickedLocalFile({
+    required this.filePath,
+    required this.filename,
+    required this.sizeBytes,
+  });
+
+  final String filePath;
+  final String filename;
+  final int sizeBytes;
+
+  factory PickedLocalFile.fromMap(Map<Object?, Object?> map) {
+    final filePath = (map['filePath'] ?? '').toString().trim();
+    final rawFilename = (map['filename'] ?? '').toString().trim();
+    final filename = rawFilename.isNotEmpty
+        ? rawFilename
+        : _basenameFromPath(filePath);
+    final rawSize = (map['sizeBytes'] as num?)?.toInt() ?? 0;
+    return PickedLocalFile(
+      filePath: filePath,
+      filename: filename,
+      sizeBytes: rawSize < 0 ? 0 : rawSize,
+    );
+  }
+
+  static String _basenameFromPath(String path) {
+    if (path.isEmpty) return '';
+    final normalized = path.replaceAll('\\', '/');
+    final slash = normalized.lastIndexOf('/');
+    return slash >= 0 ? normalized.substring(slash + 1) : normalized;
+  }
+}
+
 class WifiBindResult {
   const WifiBindResult({
     required this.bound,
