@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,13 +6,26 @@ import 'package:camera_core/camera_core.dart';
 
 import 'guest_drop_types.dart';
 
+const String _builtInTmpfilesUploadUrl = 'https://tmpfiles.org/api/v1/upload';
+const String _shutterDropUserAgent = 'ShutterDrop/0.2.1';
+const String _noInternetErrorMessage =
+    '当前网络无法访问公网，如仍连着相机 Wi-Fi 请先切回 5G/蜂窝网络后重试';
+
 Future<CloudDropUploadResult> uploadGuestDropToRelay({
   required String relayBaseUrl,
   required List<GuestDropPhoto> photos,
   required PhotographerCard photographerCard,
   required int ttlMinutes,
 }) async {
+  if (photos.isEmpty) {
+    throw const CloudDropUploadException('请先选择至少 1 张照片');
+  }
+
   final normalized = relayBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  if (normalized.isEmpty) {
+    return _uploadViaBuiltInTmpfiles(photos);
+  }
+
   final uri = Uri.tryParse('$normalized/api/drops');
   if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
     throw const FormatException('请先填写有效的 5G 云快传中转服务器地址（http/https）');
@@ -20,6 +34,7 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
   try {
     final req = await client.postUrl(uri);
+    req.headers.set(HttpHeaders.userAgentHeader, _shutterDropUserAgent);
     req.headers.contentType = ContentType.json;
     req.write(
       jsonEncode(<String, Object?>{
@@ -41,8 +56,8 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
       }),
     );
 
-    final res = await req.close();
-    final body = await utf8.decodeStream(res);
+    final res = await req.close().timeout(const Duration(seconds: 45));
+    final body = await utf8.decodeStream(res).timeout(const Duration(seconds: 15));
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw HttpException('中转服务器返回 HTTP ${res.statusCode}: $body');
     }
@@ -51,7 +66,8 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
       throw const FormatException('中转服务器响应格式异常');
     }
     final token = (decoded['token'] ?? '').toString();
-    final shareUrl = (decoded['shareUrl'] ?? '$normalized/drop/$token').toString();
+    final shareUrl =
+        (decoded['shareUrl'] ?? '$normalized/drop/$token').toString();
     final expiresIso = decoded['expiresAt']?.toString();
     final expiresAt = expiresIso != null
         ? (DateTime.tryParse(expiresIso) ??
@@ -62,10 +78,125 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
       token: token,
       shareUrl: shareUrl,
       expiresAt: expiresAt,
+      providerLabel: '自定义 5G 中转服务',
     );
+  } on SocketException {
+    throw const CloudDropUploadException(_noInternetErrorMessage);
+  } on HandshakeException {
+    throw const CloudDropUploadException(_noInternetErrorMessage);
+  } on TimeoutException {
+    throw const CloudDropUploadException(_noInternetErrorMessage);
   } finally {
     client.close();
   }
+}
+
+Future<CloudDropUploadResult> _uploadViaBuiltInTmpfiles(
+  List<GuestDropPhoto> photos,
+) async {
+  final uploadUri = Uri.parse(_builtInTmpfilesUploadUrl);
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  final photoLinks = <GuestDropShareLink>[];
+
+  try {
+    for (var i = 0; i < photos.length; i++) {
+      final photo = photos[i];
+      final safeFilename = _sanitizeMultipartFilename(photo.filename, i);
+      final mimeType =
+          photo.mimeType.trim().isEmpty ? 'image/jpeg' : photo.mimeType.trim();
+      final boundary =
+          '----ShutterDropBoundary${DateTime.now().microsecondsSinceEpoch}_$i';
+      final headerBytes = utf8.encode(
+        '--$boundary\r\n'
+        'Content-Disposition: form-data; name="file"; filename="$safeFilename"\r\n'
+        'Content-Type: $mimeType\r\n'
+        '\r\n',
+      );
+      final footerBytes = utf8.encode('\r\n--$boundary--\r\n');
+
+      final req = await client.postUrl(uploadUri);
+      req.headers.set(HttpHeaders.userAgentHeader, _shutterDropUserAgent);
+      req.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'multipart/form-data; boundary=$boundary',
+      );
+      req.headers.contentLength =
+          headerBytes.length + photo.bytes.length + footerBytes.length;
+
+      req.add(headerBytes);
+      req.add(photo.bytes);
+      req.add(footerBytes);
+
+      final res = await req.close().timeout(const Duration(seconds: 45));
+      final body =
+          await utf8.decodeStream(res).timeout(const Duration(seconds: 15));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw CloudDropUploadException(
+          '5G 临时快传上传失败（HTTP ${res.statusCode}），请稍后重试',
+        );
+      }
+
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) {
+        throw const CloudDropUploadException('5G 临时快传返回格式异常');
+      }
+      final data = decoded['data'];
+      final rawUrl =
+          (data is Map ? data['url'] : null)?.toString().trim() ?? '';
+      if (rawUrl.isEmpty) {
+        throw const CloudDropUploadException('5G 临时快传未返回有效取图链接');
+      }
+
+      final normalizedUrl = rawUrl.startsWith('http://')
+          ? 'https://${rawUrl.substring('http://'.length)}'
+          : rawUrl;
+      final parsedUrl = Uri.tryParse(normalizedUrl);
+      if (parsedUrl == null ||
+          (!parsedUrl.isScheme('https') && !parsedUrl.isScheme('http'))) {
+        throw const CloudDropUploadException('5G 临时快传返回了无效的取图链接');
+      }
+
+      photoLinks.add(
+        GuestDropShareLink(
+          filename: photo.filename,
+          url: normalizedUrl,
+        ),
+      );
+    }
+
+    final firstUri = Uri.parse(photoLinks.first.url);
+    final token = firstUri.pathSegments.isNotEmpty
+        ? firstUri.pathSegments.first
+        : 'tmp_${DateTime.now().millisecondsSinceEpoch % 100000}';
+
+    return CloudDropUploadResult(
+      token: token,
+      shareUrl: photoLinks.first.url,
+      expiresAt: DateTime.now().add(const Duration(minutes: 60)),
+      photoLinks: List<GuestDropShareLink>.unmodifiable(photoLinks),
+      providerLabel: '内置 5G 临时快传 (60分钟自动销毁)',
+    );
+  } on SocketException {
+    throw const CloudDropUploadException(_noInternetErrorMessage);
+  } on HandshakeException {
+    throw const CloudDropUploadException(_noInternetErrorMessage);
+  } on TimeoutException {
+    throw const CloudDropUploadException(_noInternetErrorMessage);
+  } on FormatException {
+    throw const CloudDropUploadException('5G 临时快传响应解析失败，请稍后重试');
+  } finally {
+    client.close();
+  }
+}
+
+String _sanitizeMultipartFilename(String filename, int index) {
+  final cleaned = filename
+      .replaceAll(RegExp(r'[\r\n"\\/]'), '_')
+      .trim();
+  if (cleaned.isEmpty) {
+    return 'photo_${index + 1}.jpg';
+  }
+  return cleaned;
 }
 
 Future<void> deleteGuestDropFromRelay({
@@ -73,16 +204,17 @@ Future<void> deleteGuestDropFromRelay({
   required String token,
 }) async {
   final normalized = relayBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  if (normalized.isEmpty || token.isEmpty) return;
   final uri = Uri.tryParse('$normalized/api/drops/$token');
-  if (uri == null || token.isEmpty) return;
+  if (uri == null) return;
 
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
   try {
     final req = await client.deleteUrl(uri);
-    final res = await req.close();
+    final res = await req.close().timeout(const Duration(seconds: 6));
     await res.drain<void>();
-  } catch (_) {
-    // Best-effort cleanup.
+  } on Object {
+    // Best-effort remote cleanup; local session state is already cleared.
   } finally {
     client.close();
   }

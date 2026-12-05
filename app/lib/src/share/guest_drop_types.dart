@@ -27,14 +27,37 @@ abstract class GuestDropServerHandle {
   Future<void> close();
 }
 
+class GuestDropShareLink {
+  const GuestDropShareLink({
+    required this.filename,
+    required this.url,
+  });
+
+  final String filename;
+  final String url;
+}
+
+class CloudDropUploadException implements Exception {
+  const CloudDropUploadException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class CloudDropUploadResult {
   const CloudDropUploadResult({
     required this.token,
     required this.shareUrl,
     required this.expiresAt,
+    this.photoLinks = const <GuestDropShareLink>[],
+    this.providerLabel = '5G 云快传',
   });
 
   final String token;
   final String shareUrl;
   final DateTime expiresAt;
+  final List<GuestDropShareLink> photoLinks;
+  final String providerLabel;
 }

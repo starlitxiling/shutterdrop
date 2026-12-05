@@ -53,6 +53,12 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
     _cardHandleController =
         TextEditingController(text: gd.photographerCard.handle);
     _cardBioController = TextEditingController(text: gd.photographerCard.bio);
+    if (gd.mode == GuestDropMode.lanHotspot) {
+      gd.refreshNetworkHealth(
+        isOnCameraWifi:
+            widget.cameraController.connectionKind == CameraConnectionKind.wifiPtpIp,
+      );
+    }
   }
 
   @override
@@ -66,19 +72,31 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
     super.dispose();
   }
 
-  Future<void> _launchFromAlbum() async {
+  List<CameraMediaItem> _resolveChosenItems() {
     final cam = widget.cameraController;
     final picked = cam.filteredMedia.where(cam.isPicked).toList(growable: false);
     final selected = cam.filteredMedia
         .where((m) => cam.selectedIds.contains(m.id))
         .toList(growable: false);
-    final chosen = selected.isNotEmpty
+    return selected.isNotEmpty
         ? selected
         : (picked.isNotEmpty ? picked : cam.filteredMedia.take(2).toList());
+  }
 
+  Future<void> _launchFromAlbum() async {
+    final chosen = _resolveChosenItems();
     await widget.guestDropController.startDropFromMedia(
       items: chosen,
-      cam: cam,
+      cam: widget.cameraController,
+      filters: widget.filterController,
+    );
+  }
+
+  Future<void> _shareViaSystemNearby() async {
+    final chosen = _resolveChosenItems();
+    await widget.guestDropController.shareViaSystemNearby(
+      items: chosen,
+      cam: widget.cameraController,
       filters: widget.filterController,
     );
   }
@@ -331,7 +349,7 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
                       ),
                     ),
                     subtitle: Text(
-                      '${gd.mode == GuestDropMode.lanHotspot ? "离线热点直传" : "5G 公网快传"} · ${gd.ttlMinutes} 分钟 · ${gd.watermarkStyle.label}',
+                      '${gd.mode == GuestDropMode.lanHotspot ? "离线热点直传" : "5G 扫码快传"} · ${gd.mode == GuestDropMode.cloudRelay && gd.cloudRelayUrl.trim().isEmpty ? "60 分钟" : "${gd.ttlMinutes} 分钟"} · ${gd.watermarkStyle.label}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -459,7 +477,109 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
               ),
             ),
 
-            const SizedBox(height: 16),
+            if (!gd.showWifiQr && gd.activePhotoLinks.length > 1) ...[
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: ShutterDropColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: ShutterDropColors.border),
+                ),
+                child: Row(
+                  children: [
+                    TextButton(
+                      key: const Key('btn_prev_photo_link'),
+                      onPressed: gd.activePhotoLinkIndex > 0
+                          ? () => gd.selectActivePhotoLink(
+                                gd.activePhotoLinkIndex - 1,
+                              )
+                          : null,
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text('上一张'),
+                    ),
+                    Expanded(
+                      child: Text(
+                        '第 ${gd.activePhotoLinkIndex + 1}/${gd.activePhotoLinks.length} 张 · ${gd.activePhotoLinks[gd.activePhotoLinkIndex].filename}',
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: ShutterDropColors.textPrimary,
+                          fontFeatures: _tabularStyle,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      key: const Key('btn_next_photo_link'),
+                      onPressed: gd.activePhotoLinkIndex <
+                              gd.activePhotoLinks.length - 1
+                          ? () => gd.selectActivePhotoLink(
+                                gd.activePhotoLinkIndex + 1,
+                              )
+                          : null,
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text('下一张'),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerRight,
+                child: OutlinedButton.icon(
+                  key: const Key('btn_copy_all_photo_links'),
+                  onPressed: () {
+                    final allText = gd.activePhotoLinks
+                        .map((link) => '${link.filename}: ${link.url}')
+                        .join('\n');
+                    Clipboard.setData(ClipboardData(text: allText));
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          '已复制全部 ${gd.activePhotoLinks.length} 条取图链接',
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.copy_all_rounded, size: 15),
+                  label: const Text('复制全部链接'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    textStyle: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+
+            const SizedBox(height: 14),
             Container(
               padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
               decoration: BoxDecoration(
@@ -696,7 +816,7 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
             const SizedBox(height: 16),
           ],
 
-            // 2-way segmented selector
+            // 2-way segmented selector (5G zero-config default first, LAN fallback second)
             Container(
               padding: const EdgeInsets.all(4),
               decoration: BoxDecoration(
@@ -708,21 +828,27 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
                 children: [
                   Expanded(
                     child: _ModeSegmentOption(
-                      key: const Key('mode_lan_hotspot'),
-                      title: '离线热点直传',
-                      caption: '免流量',
-                      selected: gd.mode == GuestDropMode.lanHotspot,
-                      onTap: () => gd.setMode(GuestDropMode.lanHotspot),
+                      key: const Key('mode_cloud_relay'),
+                      title: '5G 扫码快传',
+                      caption: '免连热点 · 推荐',
+                      selected: gd.mode == GuestDropMode.cloudRelay,
+                      onTap: () => gd.setMode(GuestDropMode.cloudRelay),
                     ),
                   ),
                   const SizedBox(width: 4),
                   Expanded(
                     child: _ModeSegmentOption(
-                      key: const Key('mode_cloud_relay'),
-                      title: '5G 公网快传',
-                      caption: '免连热点',
-                      selected: gd.mode == GuestDropMode.cloudRelay,
-                      onTap: () => gd.setMode(GuestDropMode.cloudRelay),
+                      key: const Key('mode_lan_hotspot'),
+                      title: '离线热点直传',
+                      caption: '局域网',
+                      selected: gd.mode == GuestDropMode.lanHotspot,
+                      onTap: () {
+                        gd.setMode(GuestDropMode.lanHotspot);
+                        gd.refreshNetworkHealth(
+                          isOnCameraWifi: cam.connectionKind ==
+                              CameraConnectionKind.wifiPtpIp,
+                        );
+                      },
                     ),
                   ),
                 ],
@@ -731,13 +857,156 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
 
             if (gd.mode == GuestDropMode.cloudRelay) ...[
               const SizedBox(height: 12),
-              TextField(
-                key: const Key('input_cloud_relay_url'),
-                controller: _relayController,
-                onChanged: gd.updateCloudRelayUrl,
-                decoration: const InputDecoration(
-                  labelText: '5G 中转服务地址（自部署 cloud/guest_drop_worker）',
-                  hintText: 'https://drop.yourdomain.workers.dev',
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: ShutterDropColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: ShutterDropColors.border),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: const BoxDecoration(
+                        color: ShutterDropColors.success,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        gd.cloudRelayUrl.trim().isEmpty
+                            ? '内置 5G 临时快传 · 免配服务器 · 扫完即开网页'
+                            : '已启用自定义私有 5G 中转服务',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: ShutterDropColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 4),
+              Theme(
+                data: Theme.of(context).copyWith(
+                  dividerColor: Colors.transparent,
+                ),
+                child: ExpansionTile(
+                  initiallyExpanded: false,
+                  tilePadding: EdgeInsets.zero,
+                  childrenPadding: const EdgeInsets.only(top: 6, bottom: 4),
+                  visualDensity: VisualDensity.compact,
+                  iconColor: ShutterDropColors.textSecondary,
+                  collapsedIconColor: ShutterDropColors.textSecondary,
+                  title: const Text(
+                    '自定义私有中转地址（可选）',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: ShutterDropColors.textSecondary,
+                    ),
+                  ),
+                  children: [
+                    TextField(
+                      key: const Key('input_cloud_relay_url'),
+                      controller: _relayController,
+                      onChanged: gd.updateCloudRelayUrl,
+                      decoration: const InputDecoration(
+                        labelText: '自建 Cloudflare Worker 地址（留空即用内置 5G）',
+                        hintText: 'https://drop.yourdomain.workers.dev',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ] else if (gd.localNetworkWarning != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFDF6E9),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: ShutterDropColors.gold.withValues(alpha: 0.30),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Padding(
+                          padding: EdgeInsets.only(top: 1),
+                          child: Icon(
+                            Icons.info_outline_rounded,
+                            size: 16,
+                            color: ShutterDropColors.gold,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            gd.localNetworkWarning!,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              height: 1.45,
+                              color: ShutterDropColors.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton(
+                          onPressed: () async {
+                            await gd.openHotspotSettings();
+                          },
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            textStyle: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          child: const Text('打开热点设置'),
+                        ),
+                        TextButton(
+                          onPressed: () => gd.setMode(GuestDropMode.cloudRelay),
+                          style: TextButton.styleFrom(
+                            foregroundColor: ShutterDropColors.accent,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            textStyle: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          child: const Text('改用 5G 快传'),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -918,6 +1187,42 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
               ),
             ],
 
+            if (!gd.hasActiveSession && gd.statusNote != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: ShutterDropColors.successSoft,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: ShutterDropColors.success.withValues(alpha: 0.24),
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.check_circle_outline_rounded,
+                      size: 16,
+                      color: ShutterDropColors.success,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        gd.statusNote!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          height: 1.45,
+                          color: ShutterDropColors.success,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+
             if (gd.lastError != null) ...[
               const SizedBox(height: 12),
               Container(
@@ -965,7 +1270,7 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
                       : '前往连接相机选片',
                 ),
               )
-            else
+            else ...[
               Row(
                 children: [
                   Expanded(
@@ -1005,6 +1310,14 @@ class _GuestDropScreenState extends State<GuestDropScreen> {
                   ),
                 ],
               ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                key: const Key('btn_guest_native_share'),
+                onPressed: gd.isBusy ? null : _shareViaSystemNearby,
+                icon: const Icon(Icons.share_rounded, size: 17),
+                label: const Text('附近互传 / 系统分享'),
+              ),
+            ],
         ],
       ),
     );

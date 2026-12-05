@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -102,21 +103,40 @@ class _IoGuestDropServerHandle implements GuestDropServerHandle {
 
   Future<void> _handleRequest(HttpRequest req) async {
     final res = req.response;
+    final isHead = req.method.toUpperCase() == 'HEAD';
     try {
       res.headers.set('Cache-Control', 'no-store, max-age=0');
       res.headers.set('X-Robots-Tag', 'noindex, nofollow');
 
       if (_closed || DateTime.now().isAfter(expiresAt)) {
+        final expiredBytes = utf8.encode(
+          '<!doctype html><meta charset="utf-8"><title>已失效</title>'
+          '<body style="background:#0d0f13;color:#f4f6fa;font-family:sans-serif;padding:24px;">'
+          '<h3>取图链接已过期或被摄影师关闭</h3></body>',
+        );
         res.statusCode = HttpStatus.gone;
         res.headers.contentType = ContentType.html;
-        res.write('<!doctype html><meta charset="utf-8"><title>已失效</title>'
-            '<body style="background:#0d0f13;color:#f4f6fa;font-family:sans-serif;padding:24px;">'
-            '<h3>取图链接已过期或被摄影师关闭</h3></body>');
+        res.headers.set(
+          HttpHeaders.contentLengthHeader,
+          expiredBytes.length.toString(),
+        );
+        if (!isHead) {
+          res.add(expiredBytes);
+        }
         await res.close();
         return;
       }
 
-      final segments = req.uri.pathSegments;
+      final segments =
+          req.uri.pathSegments.where((s) => s.isNotEmpty).toList(growable: false);
+
+      if (segments.isEmpty) {
+        res.statusCode = HttpStatus.found;
+        res.headers.set(HttpHeaders.locationHeader, '/drop/$token');
+        await res.close();
+        return;
+      }
+
       if (segments.length == 2 &&
           segments[0] == 'drop' &&
           segments[1] == token) {
@@ -126,15 +146,22 @@ class _IoGuestDropServerHandle implements GuestDropServerHandle {
           expiresAt: expiresAt,
           photographerCard: _photographerCard,
         );
+        final htmlBytes = utf8.encode(html);
         res.statusCode = HttpStatus.ok;
         res.headers.contentType = ContentType.html;
-        res.write(html);
-        if (!_events.isClosed) {
-          _events.add(
-            const GuestDropServerEvent(
-              type: GuestDropServerEventType.pageVisited,
-            ),
-          );
+        res.headers.set(
+          HttpHeaders.contentLengthHeader,
+          htmlBytes.length.toString(),
+        );
+        if (!isHead) {
+          res.add(htmlBytes);
+          if (!_events.isClosed) {
+            _events.add(
+              const GuestDropServerEvent(
+                type: GuestDropServerEventType.pageVisited,
+              ),
+            );
+          }
         }
         await res.close();
         return;
@@ -147,7 +174,9 @@ class _IoGuestDropServerHandle implements GuestDropServerHandle {
         final photo = _photosById[segments[3]];
         if (photo == null) {
           res.statusCode = HttpStatus.notFound;
-          res.write('Not found');
+          if (!isHead) {
+            res.write('Not found');
+          }
           await res.close();
           return;
         }
@@ -160,7 +189,7 @@ class _IoGuestDropServerHandle implements GuestDropServerHandle {
             'Content-Disposition',
             'attachment; filename*=UTF-8\'\'$safeName',
           );
-          if (!_events.isClosed) {
+          if (!isHead && !_events.isClosed) {
             _events.add(
               GuestDropServerEvent(
                 type: GuestDropServerEventType.photoDownloaded,
@@ -169,13 +198,17 @@ class _IoGuestDropServerHandle implements GuestDropServerHandle {
             );
           }
         }
-        res.add(photo.bytes);
+        if (!isHead) {
+          res.add(photo.bytes);
+        }
         await res.close();
         return;
       }
 
       res.statusCode = HttpStatus.notFound;
-      res.write('Not found');
+      if (!isHead) {
+        res.write('Not found');
+      }
       await res.close();
     } catch (_) {
       try {
