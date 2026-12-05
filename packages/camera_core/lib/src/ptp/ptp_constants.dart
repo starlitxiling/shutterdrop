@@ -104,8 +104,11 @@ abstract final class PtpObjectFormats {
   static const int mov = 0x300D;
   static const int tiffEp = 0x3800; // NEF / ARW / 3FR commonly reported as 0x3800 or 0x3000
   static const int jpeg = 0x3801;
-  static const int cr3 = 0xB108;
+  static const int dng = 0x3811;
+  static const int heif = 0x3812;
   static const int raf = 0xB101;
+  static const int rw2 = 0xB102;
+  static const int cr3 = 0xB108;
   static const int mp4 = 0xB982;
 }
 

@@ -79,7 +79,21 @@ enum CameraBrand {
     if (lower.contains('sony') || lower.contains('ilce') || lower.contains('a7')) {
       return CameraBrand.sony;
     }
-    if (lower.contains('nikon') || lower.contains('z 5') || lower.contains('z5') || lower.contains('z 8') || lower.contains('z8')) {
+    if (lower.contains('nikon') ||
+        lower.contains('z 5') ||
+        lower.contains('z5') ||
+        lower.contains('z 6') ||
+        lower.contains('z6') ||
+        lower.contains('z 7') ||
+        lower.contains('z7') ||
+        lower.contains('z 8') ||
+        lower.contains('z8') ||
+        lower.contains('z 9') ||
+        lower.contains('z9') ||
+        lower.contains('z f') ||
+        lower.contains('z fc') ||
+        lower.contains('d850') ||
+        lower.contains('d780')) {
       return CameraBrand.nikon;
     }
     if (lower.contains('canon') || lower.contains('eos')) {
@@ -233,35 +247,56 @@ class CameraMediaItem {
     };
   }
 
+  static const Set<String> _rawExtensions = <String>{
+    'nef',
+    'nrw',
+    'arw',
+    'srf',
+    'sr2',
+    'cr3',
+    'cr2',
+    'crw',
+    'raf',
+    '3fr',
+    'fff',
+    'dng',
+    'rw2',
+    'orf',
+    'pef',
+    'rwl',
+    'srw',
+    'x3f',
+    'iiq',
+    'gpr',
+  };
+
   static MediaKind classifyMediaKind(String filename, [int formatCode = 0]) {
     final lower = filename.toLowerCase();
-    if (lower.endsWith('.jpg') ||
-        lower.endsWith('.jpeg') ||
-        lower.endsWith('.hif') ||
-        lower.endsWith('.heif') ||
-        formatCode == 0x3801) {
+    final dot = lower.lastIndexOf('.');
+    final ext = (dot >= 0 && dot < lower.length - 1) ? lower.substring(dot + 1) : '';
+
+    if (ext == 'jpg' || ext == 'jpeg' || ext == 'hif' || ext == 'heif') {
       return MediaKind.jpeg;
     }
-    if (lower.endsWith('.3fr') ||
-        lower.endsWith('.fff') ||
-        lower.endsWith('.arw') ||
-        lower.endsWith('.srf') ||
-        lower.endsWith('.sr2') ||
-        lower.endsWith('.nef') ||
-        lower.endsWith('.nrw') ||
-        lower.endsWith('.cr3') ||
-        lower.endsWith('.cr2') ||
-        lower.endsWith('.raf') ||
-        lower.endsWith('.dng') ||
-        formatCode == 0x3800 ||
-        formatCode == 0x3000 ||
-        formatCode == 0xB101) {
+    if (_rawExtensions.contains(ext)) {
       return MediaKind.raw;
     }
-    if (lower.endsWith('.mov') ||
-        lower.endsWith('.mp4') ||
-        formatCode == 0x300D ||
-        formatCode == 0xB982) {
+    if (ext == 'mov' || ext == 'mp4') {
+      return MediaKind.video;
+    }
+
+    if (formatCode == 0x3801 || formatCode == 0x3812) {
+      return MediaKind.jpeg;
+    }
+    if (formatCode == 0x3800 ||
+        formatCode == 0x3000 ||
+        formatCode == 0xB101 ||
+        formatCode == 0xB102 ||
+        formatCode == 0xB108 ||
+        formatCode == 0x3811) {
+      return MediaKind.raw;
+    }
+    if (formatCode == 0x300D || formatCode == 0xB982) {
       return MediaKind.video;
     }
     return MediaKind.other;
@@ -275,13 +310,65 @@ class CameraMediaItem {
       'PNG' => 'image/png',
       '3FR' || 'FFF' => 'image/x-hasselblad-3fr',
       'ARW' => 'image/x-sony-arw',
+      'SRF' => 'image/x-sony-srf',
+      'SR2' => 'image/x-sony-sr2',
       'NEF' || 'NRW' => 'image/x-nikon-nef',
       'CR3' || 'CR2' => 'image/x-canon-cr3',
+      'CRW' => 'image/x-canon-crw',
       'RAF' => 'image/x-fuji-raf',
       'DNG' => 'image/x-adobe-dng',
+      'RW2' => 'image/x-panasonic-rw2',
+      'ORF' => 'image/x-olympus-orf',
+      'PEF' => 'image/x-pentax-pef',
+      'RWL' => 'image/x-leica-rwl',
+      'SRW' => 'image/x-samsung-srw',
+      'X3F' => 'image/x-sigma-x3f',
+      'IIQ' => 'image/x-phaseone-iiq',
+      'GPR' => 'image/x-gopro-gpr',
       'MOV' => 'video/quicktime',
       'MP4' => 'video/mp4',
       _ => 'application/octet-stream',
+    };
+  }
+
+  static String describeRawFormat(String filename) {
+    final ext = extractFormatTag(filename, MediaKind.raw);
+    return switch (ext) {
+      'NEF' => 'Nikon NEF',
+      'NRW' => 'Nikon NRW',
+      'ARW' => 'Sony ARW',
+      'SRF' => 'Sony SRF',
+      'SR2' => 'Sony SR2',
+      'CR3' => 'Canon CR3',
+      'CR2' => 'Canon CR2',
+      'CRW' => 'Canon CRW',
+      'RAF' => 'Fujifilm RAF',
+      '3FR' => 'Hasselblad 3FR',
+      'FFF' => 'Hasselblad FFF',
+      'RW2' => 'Lumix RW2',
+      'ORF' => 'OM System ORF',
+      'RWL' => 'Leica RWL',
+      'PEF' => 'Pentax PEF',
+      'DNG' => 'DNG RAW',
+      'SRW' => 'Samsung SRW',
+      'X3F' => 'Sigma X3F',
+      'IIQ' => 'Phase One IIQ',
+      'GPR' => 'GoPro GPR',
+      _ => '$ext RAW',
+    };
+  }
+
+  static CameraBrand? inferBrandFromRawExtension(String filename) {
+    final dot = filename.lastIndexOf('.');
+    if (dot < 0 || dot >= filename.length - 1) return null;
+    final ext = filename.substring(dot + 1).toLowerCase();
+    return switch (ext) {
+      'nef' || 'nrw' => CameraBrand.nikon,
+      'arw' || 'srf' || 'sr2' => CameraBrand.sony,
+      'cr3' || 'cr2' || 'crw' => CameraBrand.canon,
+      'raf' => CameraBrand.fujifilm,
+      '3fr' || 'fff' => CameraBrand.hasselblad,
+      _ => null,
     };
   }
 
