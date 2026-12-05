@@ -137,12 +137,35 @@ class ShutterDropNative {
   Future<bool> bindToCameraWifi({
     required String ssid,
     required String passphrase,
+    String? bssid,
   }) async {
+    final normalizedBssid = bssid?.trim();
     final ok = await _invokeSafe<bool>('bindToCameraWifi', {
       'ssid': ssid,
       'passphrase': passphrase,
+      if (normalizedBssid != null && normalizedBssid.isNotEmpty)
+        'bssid': normalizedBssid,
     });
     return ok == true;
+  }
+
+  Future<WifiBindResult> bindToCameraWifiDetailed({
+    required String ssid,
+    required String passphrase,
+    String? bssid,
+  }) async {
+    final normalizedBssid = bssid?.trim();
+    final map = await _invokeSafe<Map<Object?, Object?>>(
+      'bindToCameraWifiDetailed',
+      {
+        'ssid': ssid,
+        'passphrase': passphrase,
+        if (normalizedBssid != null && normalizedBssid.isNotEmpty)
+          'bssid': normalizedBssid,
+      },
+    );
+    if (map == null) return WifiBindResult.failed;
+    return WifiBindResult.fromMap(map);
   }
 
   Future<WifiBindResult> bindToCameraWifiByPrefix({
@@ -166,6 +189,25 @@ class ShutterDropNative {
     );
     if (map == null) return WifiBindResult.failed;
     return WifiBindResult.fromMap(map);
+  }
+
+  Future<bool> isVpnActive() async {
+    final active = await _invokeSafe<bool>('isVpnActive');
+    return active == true;
+  }
+
+  Future<bool> openVpnSettings() async {
+    final ok = await _invokeSafe<bool>('openVpnSettings');
+    return ok == true;
+  }
+
+  Future<bool> bindToCellularInternet() async {
+    final ok = await _invokeSafe<bool>('bindToCellularInternet');
+    return ok == true;
+  }
+
+  Future<void> unbindCellularInternet() async {
+    await _invokeSafe<void>('unbindCellularInternet');
   }
 
   Future<bool> openWifiSettingsPanel() async {
@@ -300,6 +342,24 @@ class ShutterDropNative {
     return ok == true;
   }
 
+  Future<bool> bleEnableSubscription({
+    required String characteristicUuid,
+    bool indication = false,
+  }) async {
+    final ok = await _invokeSafe<bool>('bleEnableSubscription', {
+      'characteristicUuid': characteristicUuid,
+      'indication': indication,
+    });
+    return ok == true;
+  }
+
+  Future<bool> bleCreateBond(String deviceId) async {
+    final ok = await _invokeSafe<bool>('bleCreateBond', {
+      'deviceId': deviceId,
+    });
+    return ok == true;
+  }
+
   // --- Lightweight Cache & Ledger Persistence ---
 
   Future<PickedTextFile?> pickTextFile({
@@ -324,8 +384,13 @@ class ShutterDropNative {
     return PickedBinaryFile.fromMap(map);
   }
 
-  Future<PickedLocalFile?> pickLocalMediaFile() async {
-    final map = await _invokeSafe<Map<Object?, Object?>>('pickLocalMediaFile');
+  Future<PickedLocalFile?> pickLocalMediaFile({
+    bool preferGallery = true,
+  }) async {
+    final map = await _invokeSafe<Map<Object?, Object?>>(
+      'pickLocalMediaFile',
+      {'preferGallery': preferGallery},
+    );
     if (map == null) return null;
     final picked = PickedLocalFile.fromMap(map);
     if (picked.filePath.isEmpty) return null;

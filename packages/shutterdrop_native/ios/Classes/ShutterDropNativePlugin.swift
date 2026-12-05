@@ -101,6 +101,24 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
             let passphrase = args["passphrase"] as? String ?? ""
             wifiHelper.joinCameraWifi(ssid: ssid, passphrase: passphrase, completion: result)
 
+        case "bindToCameraWifiDetailed":
+            let ssid = args["ssid"] as? String ?? ""
+            let passphrase = args["passphrase"] as? String ?? ""
+            wifiHelper.joinCameraWifi(ssid: ssid, passphrase: passphrase) { bound in
+                if bound {
+                    var payload: [String: Any] = [
+                        "bound": true,
+                        "ssid": ssid,
+                    ]
+                    if let localIp = Self.findLocalIpv4Address() {
+                        payload["localIp"] = localIp
+                    }
+                    result(payload)
+                } else {
+                    result(["bound": false])
+                }
+            }
+
         case "unbindCameraWifi":
             wifiHelper.leaveCameraWifi()
             result(nil)
@@ -170,7 +188,25 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
 
         case "bleTriggerWifiWakeup":
             let charUuid = args["characteristicUuid"] as? String
-            bleManager.triggerWifiWakeup(characteristicUuid: charUuid, completion: result)
+            let typed = args["bytes"] as? FlutterStandardTypedData
+            bleManager.triggerWifiWakeup(
+                characteristicUuid: charUuid,
+                data: typed?.data,
+                completion: result
+            )
+
+        case "bleEnableSubscription":
+            let charUuid = args["characteristicUuid"] as? String ?? ""
+            let indication = args["indication"] as? Bool ?? false
+            bleManager.enableSubscription(
+                characteristicUuid: charUuid,
+                indication: indication,
+                completion: result
+            )
+
+        case "bleCreateBond":
+            // CoreBluetooth manages pairing/bonding automatically on encrypted GATT access.
+            result(false)
 
         case "pickTextFile":
             documentPicker.pickTextFile(completion: result)
@@ -188,7 +224,8 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
             }
 
         case "pickLocalMediaFile":
-            documentPicker.pickLocalMediaFile(completion: result)
+            let preferGallery = args["preferGallery"] as? Bool ?? true
+            documentPicker.pickLocalMediaFile(preferGallery: preferGallery, completion: result)
 
         case "getTempDirectory":
             result(NSTemporaryDirectory())

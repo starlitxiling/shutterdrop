@@ -50,39 +50,51 @@ void main() {
     expect(pickedBin.bytes, [0x4E, 0x50, 0x33, 0x00]);
   });
 
-  test('WifiBindResult.fromMap parses bound metadata and normalizes blanks', () {
+  test('WifiBindResult.fromMap parses bound metadata, bssid, and normalizes blanks', () {
     final full = WifiBindResult.fromMap({
       'bound': true,
       'gatewayIp': '192.168.1.1',
       'localIp': '192.168.1.2',
       'ssid': 'Nikon_Z8_1234',
+      'bssid': 'aa:bb:cc:dd:ee:ff',
     });
     expect(full.bound, isTrue);
     expect(full.gatewayIp, '192.168.1.1');
     expect(full.localIp, '192.168.1.2');
     expect(full.ssid, 'Nikon_Z8_1234');
+    expect(full.bssid, 'aa:bb:cc:dd:ee:ff');
 
     final blankStrings = WifiBindResult.fromMap({
       'bound': true,
       'gatewayIp': '   ',
       'localIp': '',
       'ssid': null,
+      'bssid': '02:00:00:00:00:00',
     });
     expect(blankStrings.bound, isTrue);
     expect(blankStrings.gatewayIp, isNull);
     expect(blankStrings.localIp, isNull);
     expect(blankStrings.ssid, isNull);
+    expect(blankStrings.bssid, isNull);
+
+    final zeroBssid = WifiBindResult.fromMap({
+      'bound': true,
+      'bssid': '00:00:00:00:00:00',
+    });
+    expect(zeroBssid.bssid, isNull);
 
     final failed = WifiBindResult.fromMap({'bound': false});
     expect(failed.bound, isFalse);
     expect(failed.gatewayIp, isNull);
     expect(failed.localIp, isNull);
     expect(failed.ssid, isNull);
+    expect(failed.bssid, isNull);
 
     expect(WifiBindResult.failed.bound, isFalse);
     expect(WifiBindResult.failed.gatewayIp, isNull);
     expect(WifiBindResult.failed.localIp, isNull);
     expect(WifiBindResult.failed.ssid, isNull);
+    expect(WifiBindResult.failed.bssid, isNull);
   });
 
   test('ShutterDropNative Wi-Fi prefix/current/panel methods fall back safely without plugin', () async {
@@ -277,9 +289,15 @@ void main() {
       'rssi': -52,
       'bonded': true,
       'isCamera': true,
+      'fromLiveScan': true,
+      'manufacturerCompanyId': 0x0399,
+      'manufacturerData': [0x01, 0x02, 0xFF, 0x104],
     });
     expect(bondedCamera.bonded, isTrue);
     expect(bondedCamera.isCamera, isTrue);
+    expect(bondedCamera.fromLiveScan, isTrue);
+    expect(bondedCamera.manufacturerCompanyId, 0x0399);
+    expect(bondedCamera.manufacturerData, [0x01, 0x02, 0xFF, 0x04]);
 
     final plainBle = NativeBleDevice.fromMap({
       'deviceId': '11:22:33:44:55:66',
@@ -288,6 +306,9 @@ void main() {
     });
     expect(plainBle.bonded, isFalse);
     expect(plainBle.isCamera, isFalse);
+    expect(plainBle.fromLiveScan, isFalse);
+    expect(plainBle.manufacturerCompanyId, isNull);
+    expect(plainBle.manufacturerData, isEmpty);
   });
 
   test('ShutterDropNative getLocalNetworkInfo and openHotspotSettings fall back safely and invoke channel', () async {
@@ -390,7 +411,160 @@ void main() {
     );
     expect(picked.filename, 'DSC_8899.NEF');
     expect(picked.sizeBytes, 64250120);
-    expect(recordedCalls.map((c) => c.method), ['pickLocalMediaFile']);
-    expect(recordedCalls.single.arguments, isNull);
+
+    final pickedDocs = await ShutterDropNative.instance.pickLocalMediaFile(
+      preferGallery: false,
+    );
+    expect(pickedDocs, isNotNull);
+
+    expect(recordedCalls.map((c) => c.method), [
+      'pickLocalMediaFile',
+      'pickLocalMediaFile',
+    ]);
+    expect(recordedCalls[0].arguments, {'preferGallery': true});
+    expect(recordedCalls[1].arguments, {'preferGallery': false});
+  });
+
+  test('ShutterDropNative BSSID Wi-Fi, VPN, cellular upload, and BLE subscription/bond contracts', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+
+    // Safe fallbacks without plugin handler registered.
+    final detailedFallback =
+        await ShutterDropNative.instance.bindToCameraWifiDetailed(
+      ssid: 'Nikon_Z5_001',
+      passphrase: 'password',
+      bssid: 'aa:bb:cc:dd:ee:ff',
+    );
+    expect(detailedFallback.bound, isFalse);
+    expect(detailedFallback.bssid, isNull);
+    expect(await ShutterDropNative.instance.isVpnActive(), isFalse);
+    expect(await ShutterDropNative.instance.openVpnSettings(), isFalse);
+    expect(await ShutterDropNative.instance.bindToCellularInternet(), isFalse);
+    await ShutterDropNative.instance.unbindCellularInternet();
+    expect(
+      await ShutterDropNative.instance.bleEnableSubscription(
+        characteristicUuid: '00002000-3dd4-4255-8d62-6dc7b9bd5561',
+        indication: true,
+      ),
+      isFalse,
+    );
+    expect(
+      await ShutterDropNative.instance.bleCreateBond('AA:BB:CC:DD:EE:FF'),
+      isFalse,
+    );
+
+    const channel = MethodChannel('dev.shutterdrop.app/camera');
+    final recordedCalls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      recordedCalls.add(call);
+      switch (call.method) {
+        case 'bindToCameraWifi':
+          return true;
+        case 'bindToCameraWifiDetailed':
+          return <String, Object?>{
+            'bound': true,
+            'gatewayIp': '192.168.1.1',
+            'localIp': '192.168.1.2',
+            'ssid': 'Nikon_Z5_001',
+            'bssid': 'aa:bb:cc:dd:ee:ff',
+          };
+        case 'isVpnActive':
+          return true;
+        case 'openVpnSettings':
+          return true;
+        case 'bindToCellularInternet':
+          return true;
+        case 'unbindCellularInternet':
+          return null;
+        case 'bleEnableSubscription':
+          return true;
+        case 'bleCreateBond':
+          return true;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    expect(
+      await ShutterDropNative.instance.bindToCameraWifi(
+        ssid: 'Nikon_Z5_001',
+        passphrase: 'secret',
+        bssid: 'aa:bb:cc:dd:ee:ff',
+      ),
+      isTrue,
+    );
+
+    final detailed = await ShutterDropNative.instance.bindToCameraWifiDetailed(
+      ssid: 'Nikon_Z5_001',
+      passphrase: 'secret',
+      bssid: 'aa:bb:cc:dd:ee:ff',
+    );
+    expect(detailed.bound, isTrue);
+    expect(detailed.gatewayIp, '192.168.1.1');
+    expect(detailed.localIp, '192.168.1.2');
+    expect(detailed.ssid, 'Nikon_Z5_001');
+    expect(detailed.bssid, 'aa:bb:cc:dd:ee:ff');
+
+    expect(await ShutterDropNative.instance.isVpnActive(), isTrue);
+    expect(await ShutterDropNative.instance.openVpnSettings(), isTrue);
+    expect(await ShutterDropNative.instance.bindToCellularInternet(), isTrue);
+    await ShutterDropNative.instance.unbindCellularInternet();
+    expect(
+      await ShutterDropNative.instance.bleEnableSubscription(
+        characteristicUuid: '00002000-3dd4-4255-8d62-6dc7b9bd5561',
+        indication: true,
+      ),
+      isTrue,
+    );
+    expect(
+      await ShutterDropNative.instance.bleEnableSubscription(
+        characteristicUuid: '00002005-3dd4-4255-8d62-6dc7b9bd5561',
+      ),
+      isTrue,
+    );
+    expect(
+      await ShutterDropNative.instance.bleCreateBond('AA:BB:CC:DD:EE:FF'),
+      isTrue,
+    );
+
+    expect(recordedCalls.map((c) => c.method), [
+      'bindToCameraWifi',
+      'bindToCameraWifiDetailed',
+      'isVpnActive',
+      'openVpnSettings',
+      'bindToCellularInternet',
+      'unbindCellularInternet',
+      'bleEnableSubscription',
+      'bleEnableSubscription',
+      'bleCreateBond',
+    ]);
+    expect(recordedCalls[0].arguments, {
+      'ssid': 'Nikon_Z5_001',
+      'passphrase': 'secret',
+      'bssid': 'aa:bb:cc:dd:ee:ff',
+    });
+    expect(recordedCalls[1].arguments, {
+      'ssid': 'Nikon_Z5_001',
+      'passphrase': 'secret',
+      'bssid': 'aa:bb:cc:dd:ee:ff',
+    });
+    expect(recordedCalls[2].arguments, isNull);
+    expect(recordedCalls[3].arguments, isNull);
+    expect(recordedCalls[4].arguments, isNull);
+    expect(recordedCalls[5].arguments, isNull);
+    expect(recordedCalls[6].arguments, {
+      'characteristicUuid': '00002000-3dd4-4255-8d62-6dc7b9bd5561',
+      'indication': true,
+    });
+    expect(recordedCalls[7].arguments, {
+      'characteristicUuid': '00002005-3dd4-4255-8d62-6dc7b9bd5561',
+      'indication': false,
+    });
+    expect(recordedCalls[8].arguments, {'deviceId': 'AA:BB:CC:DD:EE:FF'});
   });
 }

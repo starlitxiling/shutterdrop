@@ -2,18 +2,22 @@ package dev.shutterdrop.native_bridge
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.webkit.MimeTypeMap
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import dev.shutterdrop.native_bridge.ble.BleGattManager
@@ -54,6 +58,7 @@ class ShutterDropNativePlugin :
         private const val MAX_TEXT_FILE_BYTES = 8 * 1024 * 1024
         internal const val MAX_LOCAL_MEDIA_FILE_BYTES = 512L * 1024L * 1024L
         internal const val FILE_COPY_BUFFER_BYTES = 256 * 1024
+        private const val STALE_PICKED_FILE_AGE_MS = 60L * 60L * 1000L
         private const val PREFS_NAME = "shutterdrop_prefs"
 
         internal fun sanitizePickedFilename(rawName: String?): String {
@@ -213,6 +218,7 @@ class ShutterDropNativePlugin :
         pendingPermissionResults.clear()
         closeUsb()
         wifiBinder.unbind()
+        wifiBinder.unbindCellularInternet()
         bleManager.disconnect()
         ioExecutor.shutdownNow()
     }
@@ -430,8 +436,18 @@ class ShutterDropNativePlugin :
             "bindToCameraWifi" -> {
                 val ssid = call.argument<String>("ssid") ?: ""
                 val passphrase = call.argument<String>("passphrase") ?: ""
-                wifiBinder.bindToCameraWifi(ssid, passphrase) { ok ->
+                val bssid = call.argument<String>("bssid")
+                wifiBinder.bindToCameraWifi(ssid, passphrase, bssid) { ok ->
                     replyMain(result, ok)
+                }
+            }
+
+            "bindToCameraWifiDetailed" -> {
+                val ssid = call.argument<String>("ssid") ?: ""
+                val passphrase = call.argument<String>("passphrase") ?: ""
+                val bssid = call.argument<String>("bssid")
+                wifiBinder.bindToCameraWifiDetailed(ssid, passphrase, bssid) { payload ->
+                    replyMain(result, payload)
                 }
             }
 
@@ -445,6 +461,25 @@ class ShutterDropNativePlugin :
 
             "bindToCurrentCameraWifi" -> {
                 result.success(wifiBinder.bindToCurrentCameraWifi())
+            }
+
+            "isVpnActive" -> {
+                result.success(wifiBinder.isVpnActive())
+            }
+
+            "openVpnSettings" -> {
+                result.success(wifiBinder.openVpnSettings(activity))
+            }
+
+            "bindToCellularInternet" -> {
+                wifiBinder.bindToCellularInternet { ok ->
+                    replyMain(result, ok)
+                }
+            }
+
+            "unbindCellularInternet" -> {
+                wifiBinder.unbindCellularInternet()
+                result.success(null)
             }
 
             "openWifiSettingsPanel" -> {
@@ -559,6 +594,19 @@ class ShutterDropNativePlugin :
                 }
             }
 
+            "bleEnableSubscription" -> {
+                val charUuid = call.argument<String>("characteristicUuid") ?: ""
+                val indication = call.argument<Boolean>("indication") ?: false
+                bleManager.enableSubscription(charUuid, indication) { ok ->
+                    replyMain(result, ok)
+                }
+            }
+
+            "bleCreateBond" -> {
+                val deviceId = call.argument<String>("deviceId") ?: ""
+                result.success(bleManager.createBond(deviceId))
+            }
+
             "pickTextFile", "pickBinaryFile" -> {
                 val currentActivity = activity
                 if (currentActivity == null ||
@@ -592,14 +640,10 @@ class ShutterDropNativePlugin :
                     result.success(null)
                     return
                 }
+                val preferGallery = call.argument<Boolean>("preferGallery") ?: true
                 pendingLocalMediaPickResult = result
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                }
-                try {
-                    currentActivity.startActivityForResult(intent, LOCAL_MEDIA_PICK_REQ_CODE)
-                } catch (_: Exception) {
+                val launched = launchLocalMediaPicker(currentActivity, preferGallery)
+                if (!launched) {
                     pendingLocalMediaPickResult = null
                     result.success(null)
                 }
@@ -687,8 +731,9 @@ class ShutterDropNativePlugin :
             ioExecutor.execute {
                 var outFile: File? = null
                 try {
-                    val filename = sanitizePickedFilename(resolveDisplayName(uri))
+                    val filename = resolvePickedMediaFilename(uri)
                     val cacheDir = File(context.cacheDir, "picked_raw").apply { mkdirs() }
+                    pruneStalePickedFiles(cacheDir)
                     val uniquePrefix = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
                     val targetFile = File(cacheDir, "${uniquePrefix}_$filename")
                     outFile = targetFile
@@ -833,6 +878,87 @@ class ShutterDropNativePlugin :
         prefs.edit().putString(key, array.toString()).apply()
     }
 
+    private fun launchLocalMediaPicker(
+        currentActivity: Activity,
+        preferGallery: Boolean,
+    ): Boolean {
+        if (preferGallery) {
+            val galleryIntent = Intent(Intent.ACTION_PICK).apply {
+                setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+            }
+            try {
+                currentActivity.startActivityForResult(galleryIntent, LOCAL_MEDIA_PICK_REQ_CODE)
+                return true
+            } catch (_: ActivityNotFoundException) {
+                // Fall back to ACTION_GET_CONTENT image/* below.
+            } catch (_: Exception) {
+                // Fall back to ACTION_GET_CONTENT image/* below.
+            }
+
+            val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+            }
+            return try {
+                currentActivity.startActivityForResult(fallbackIntent, LOCAL_MEDIA_PICK_REQ_CODE)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val documentIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        return try {
+            currentActivity.startActivityForResult(documentIntent, LOCAL_MEDIA_PICK_REQ_CODE)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolvePickedMediaFilename(uri: Uri): String {
+        val rawDisplayName = resolveDisplayName(uri)
+        val mimeType = try {
+            context.contentResolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
+        val inferredExt = if (!mimeType.isNullOrBlank()) {
+            MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)?.trim()?.lowercase()
+        } else {
+            null
+        }
+        if (rawDisplayName.isNullOrBlank()) {
+            return if (!inferredExt.isNullOrBlank()) {
+                "picked_media.$inferredExt"
+            } else {
+                "picked_media.bin"
+            }
+        }
+        val sanitized = sanitizePickedFilename(rawDisplayName)
+        return if (!sanitized.contains('.') && !inferredExt.isNullOrBlank()) {
+            "$sanitized.$inferredExt"
+        } else {
+            sanitized
+        }
+    }
+
+    private fun pruneStalePickedFiles(cacheDir: File) {
+        try {
+            val cutoffMs = System.currentTimeMillis() - STALE_PICKED_FILE_AGE_MS
+            val files = cacheDir.listFiles() ?: return
+            for (file in files) {
+                if (file.isFile && file.lastModified() < cutoffMs) {
+                    file.delete()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun resolveDisplayName(uri: Uri): String? {
         return try {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
@@ -965,6 +1091,25 @@ class ShutterDropNativePlugin :
             val port = proxy?.port ?: -1
             if (host.isNotEmpty() && port in 1..65535) {
                 return "$host:$port"
+            }
+            if (cm != null) {
+                @Suppress("DEPRECATION")
+                val candidates = cm.allNetworks.toMutableList()
+                cm.activeNetwork?.let { active ->
+                    if (!candidates.contains(active)) {
+                        candidates.add(active)
+                    }
+                }
+                for (network in candidates) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    val vpnProxy = cm.getLinkProperties(network)?.httpProxy ?: continue
+                    val vpnHost = vpnProxy.host?.trim().orEmpty()
+                    val vpnPort = vpnProxy.port
+                    if (vpnHost.isNotEmpty() && vpnPort in 1..65535) {
+                        return "$vpnHost:$vpnPort"
+                    }
+                }
             }
         } catch (_: Exception) {
         }

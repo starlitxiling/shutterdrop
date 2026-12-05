@@ -94,6 +94,9 @@ class NativeBleDevice {
     required this.rssi,
     this.bonded = false,
     this.isCamera = false,
+    this.fromLiveScan = false,
+    this.manufacturerCompanyId,
+    this.manufacturerData = const [],
   });
 
   final String deviceId;
@@ -101,14 +104,30 @@ class NativeBleDevice {
   final int rssi;
   final bool bonded;
   final bool isCamera;
+  final bool fromLiveScan;
+  final int? manufacturerCompanyId;
+  final List<int> manufacturerData;
 
   factory NativeBleDevice.fromMap(Map<Object?, Object?> map) {
+    final rawMfg = map['manufacturerData'];
+    final List<int> manufacturerData;
+    if (rawMfg is List) {
+      manufacturerData = rawMfg
+          .whereType<num>()
+          .map((e) => e.toInt() & 0xFF)
+          .toList(growable: false);
+    } else {
+      manufacturerData = const [];
+    }
     return NativeBleDevice(
       deviceId: (map['deviceId'] ?? '').toString(),
       name: (map['name'] ?? 'Camera BLE').toString(),
       rssi: (map['rssi'] as num?)?.toInt() ?? -60,
       bonded: map['bonded'] == true,
       isCamera: map['isCamera'] == true,
+      fromLiveScan: map['fromLiveScan'] == true,
+      manufacturerCompanyId: (map['manufacturerCompanyId'] as num?)?.toInt(),
+      manufacturerData: manufacturerData,
     );
   }
 }
@@ -268,12 +287,14 @@ class WifiBindResult {
     this.gatewayIp,
     this.localIp,
     this.ssid,
+    this.bssid,
   });
 
   final bool bound;
   final String? gatewayIp;
   final String? localIp;
   final String? ssid;
+  final String? bssid;
 
   static const WifiBindResult failed = WifiBindResult(bound: false);
 
@@ -282,12 +303,24 @@ class WifiBindResult {
     return value.trim().isEmpty ? null : value;
   }
 
+  static String? _normalizeBssid(Object? value) {
+    if (value is! String) return null;
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return null;
+    final lower = trimmed.toLowerCase();
+    if (lower == '02:00:00:00:00:00' || lower == '00:00:00:00:00:00') {
+      return null;
+    }
+    return trimmed;
+  }
+
   factory WifiBindResult.fromMap(Map<Object?, Object?> map) {
     return WifiBindResult(
       bound: map['bound'] == true,
       gatewayIp: _nonEmptyString(map['gatewayIp']),
       localIp: _nonEmptyString(map['localIp']),
       ssid: _nonEmptyString(map['ssid']),
+      bssid: _normalizeBssid(map['bssid']),
     );
   }
 }
