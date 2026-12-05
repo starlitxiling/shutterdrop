@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import dev.shutterdrop.native_bridge.ble.BleGattManager
@@ -73,6 +74,25 @@ class ShutterDropNativePlugin :
             }
             if (base == 0) return 0
             return base + if (isSiteLocal) 5 else 0
+        }
+
+        internal fun classifyInterfaceKind(interfaceName: String?): String {
+            val lower = interfaceName?.trim()?.lowercase() ?: return "other"
+            if (lower.isEmpty()) return "other"
+            return when {
+                lower.startsWith("ap") ||
+                    lower.startsWith("softap") ||
+                    lower.startsWith("swlan") -> "hotspot"
+                lower.startsWith("wlan") ||
+                    lower.startsWith("p2p") -> "wifi"
+                lower.startsWith("rmnet") ||
+                    lower.startsWith("ccmni") ||
+                    lower.startsWith("wwan") ||
+                    lower.startsWith("pdp") ||
+                    lower.startsWith("seth_lte") ||
+                    lower.startsWith("clat") -> "cellular"
+                else -> "other"
+            }
         }
     }
 
@@ -383,6 +403,14 @@ class ShutterDropNativePlugin :
                 result.success(findLocalIpv4Address())
             }
 
+            "getLocalNetworkInfo" -> {
+                result.success(findLocalNetworkInfo())
+            }
+
+            "openHotspotSettings" -> {
+                result.success(openHotspotSettings())
+            }
+
             "saveToGallery" -> {
                 val filePath = call.argument<String>("filePath") ?: ""
                 val filename = call.argument<String>("filename") ?: ""
@@ -678,9 +706,15 @@ class ShutterDropNativePlugin :
     }
 
     private fun findLocalIpv4Address(): String? {
+        return findLocalNetworkInfo()["ip"] as? String
+    }
+
+    private fun findLocalNetworkInfo(): Map<String, Any?> {
         return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+                ?: return mapOf("ip" to null, "interfaceName" to null, "kind" to "other")
             var bestIp: String? = null
+            var bestInterfaceName: String? = null
             var bestScore = 0
             for (intf in interfaces) {
                 if (!intf.isUp || intf.isLoopback) continue
@@ -694,13 +728,41 @@ class ShutterDropNativePlugin :
                     if (score > bestScore) {
                         bestScore = score
                         bestIp = host
+                        bestInterfaceName = intfName
                     }
                 }
             }
-            bestIp
+            mapOf(
+                "ip" to bestIp,
+                "interfaceName" to bestInterfaceName,
+                "kind" to classifyInterfaceKind(bestInterfaceName),
+            )
         } catch (_: Exception) {
-            null
+            mapOf("ip" to null, "interfaceName" to null, "kind" to "other")
         }
+    }
+
+    private fun openHotspotSettings(): Boolean {
+        val host: Context = activity ?: context
+        val intents = listOf(
+            Intent(Intent.ACTION_MAIN).apply {
+                setClassName("com.android.settings", "com.android.settings.TetherSettings")
+            },
+            Intent(Settings.ACTION_WIRELESS_SETTINGS),
+            Intent(Settings.ACTION_WIFI_SETTINGS),
+        )
+        for (intent in intents) {
+            try {
+                if (activity == null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                host.startActivity(intent)
+                return true
+            } catch (_: Exception) {
+                // Fall back to next settings destination.
+            }
+        }
+        return false
     }
 
     private fun openExternalUrl(url: String): Boolean {

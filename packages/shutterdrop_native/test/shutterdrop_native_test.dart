@@ -232,4 +232,105 @@ void main() {
       'openExternalUrl',
     ]);
   });
+
+  test('LocalNetworkInfo and NativeBleDevice parse platform maps cleanly', () {
+    final hotspot = LocalNetworkInfo.fromMap({
+      'ip': '192.168.43.1',
+      'interfaceName': 'swlan0',
+      'kind': 'hotspot',
+    });
+    expect(hotspot.ip, '192.168.43.1');
+    expect(hotspot.interfaceName, 'swlan0');
+    expect(hotspot.kind, 'hotspot');
+    expect(hotspot.isHotspot, isTrue);
+    expect(hotspot.isWifi, isFalse);
+    expect(hotspot.hasIp, isTrue);
+
+    final wifi = LocalNetworkInfo.fromMap({
+      'ip': '192.168.1.24',
+      'interfaceName': 'wlan0',
+      'kind': 'wifi',
+    });
+    expect(wifi.isWifi, isTrue);
+    expect(wifi.isCellular, isFalse);
+
+    final cellular = LocalNetworkInfo.fromMap({
+      'ip': '10.12.34.56',
+      'interfaceName': 'rmnet_data0',
+      'kind': 'cellular',
+    });
+    expect(cellular.isCellular, isTrue);
+
+    final unknown = LocalNetworkInfo.fromMap({
+      'ip': '  ',
+      'interfaceName': '',
+      'kind': 'weird_type',
+    });
+    expect(unknown.ip, isNull);
+    expect(unknown.interfaceName, isNull);
+    expect(unknown.kind, 'other');
+    expect(unknown.hasIp, isFalse);
+
+    final bondedCamera = NativeBleDevice.fromMap({
+      'deviceId': 'AA:BB:CC:DD:EE:FF',
+      'name': 'Z 5',
+      'rssi': -52,
+      'bonded': true,
+      'isCamera': true,
+    });
+    expect(bondedCamera.bonded, isTrue);
+    expect(bondedCamera.isCamera, isTrue);
+
+    final plainBle = NativeBleDevice.fromMap({
+      'deviceId': '11:22:33:44:55:66',
+      'name': 'Headphones',
+      'rssi': -70,
+    });
+    expect(plainBle.bonded, isFalse);
+    expect(plainBle.isCamera, isFalse);
+  });
+
+  test('ShutterDropNative getLocalNetworkInfo and openHotspotSettings fall back safely and invoke channel', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+
+    final emptyInfo = await ShutterDropNative.instance.getLocalNetworkInfo();
+    expect(emptyInfo.ip, isNull);
+    expect(emptyInfo.interfaceName, isNull);
+    expect(emptyInfo.kind, 'other');
+    expect(await ShutterDropNative.instance.openHotspotSettings(), isFalse);
+
+    const channel = MethodChannel('dev.shutterdrop.app/camera');
+    final recordedCalls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      recordedCalls.add(call);
+      if (call.method == 'getLocalNetworkInfo') {
+        return <String, Object?>{
+          'ip': '192.168.43.1',
+          'interfaceName': 'ap0',
+          'kind': 'hotspot',
+        };
+      }
+      if (call.method == 'openHotspotSettings') {
+        return true;
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final info = await ShutterDropNative.instance.getLocalNetworkInfo();
+    expect(info.ip, '192.168.43.1');
+    expect(info.interfaceName, 'ap0');
+    expect(info.kind, 'hotspot');
+    expect(info.isHotspot, isTrue);
+
+    expect(await ShutterDropNative.instance.openHotspotSettings(), isTrue);
+    expect(recordedCalls.map((c) => c.method), [
+      'getLocalNetworkInfo',
+      'openHotspotSettings',
+    ]);
+  });
 }

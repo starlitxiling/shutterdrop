@@ -26,6 +26,27 @@ class WifiNetworkBinder(private val context: Context) {
     companion object {
         private const val REQUEST_TIMEOUT_MS = 25_000L
         private const val LINK_PROPERTIES_WAIT_MS = 600L
+        private const val EXACT_LINK_PROPERTIES_WAIT_MS = 1_200L
+
+        private val KNOWN_CAMERA_SSID_PREFIXES = listOf(
+            "Z_",
+            "Nikon_",
+            "NIKON_",
+            "DIRECT-",
+            "EOS",
+            "FUJIFILM-",
+            "X2D",
+            "Canon",
+            "Hasselblad",
+        )
+
+        internal fun isKnownCameraSsid(ssid: String?): Boolean {
+            val trimmed = ssid?.trim() ?: return false
+            if (trimmed.isEmpty()) return false
+            return KNOWN_CAMERA_SSID_PREFIXES.any { prefix ->
+                trimmed.startsWith(prefix, ignoreCase = true)
+            }
+        }
     }
 
     private data class LinkIpInfo(
@@ -70,6 +91,7 @@ class WifiNetworkBinder(private val context: Context) {
         val token = Any()
         fun finish(bound: Boolean) {
             if (completed.compareAndSet(false, true)) {
+                cancelPendingLinkWait()
                 synchronized(stateLock) {
                     if (pendingAbortToken === token) {
                         pendingAbortToken = null
@@ -80,10 +102,38 @@ class WifiNetworkBinder(private val context: Context) {
             }
         }
 
+        val availableNetwork = AtomicReference<Network?>(null)
+
+        fun tryFinishIfIpReady(linkProps: LinkProperties?) {
+            if (completed.get()) return
+            val ipInfo = extractLinkIpInfo(linkProps)
+            if (ipInfo.gatewayIp == null && ipInfo.localIp == null) return
+            finish(true)
+        }
+
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                availableNetwork.set(network)
                 connectivityManager.bindProcessToNetwork(network)
-                finish(true)
+                val linkProps = connectivityManager.getLinkProperties(network)
+                tryFinishIfIpReady(linkProps)
+                if (completed.get()) return
+
+                val waitRunnable = Runnable {
+                    finish(true)
+                }
+                synchronized(stateLock) {
+                    if (completed.get()) return
+                    pendingLinkWaitRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pendingLinkWaitRunnable = waitRunnable
+                    mainHandler.postDelayed(waitRunnable, EXACT_LINK_PROPERTIES_WAIT_MS)
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                if (availableNetwork.get() == network && !completed.get()) {
+                    tryFinishIfIpReady(linkProperties)
+                }
             }
 
             override fun onUnavailable() {
@@ -92,7 +142,10 @@ class WifiNetworkBinder(private val context: Context) {
             }
 
             override fun onLost(network: Network) {
-                finish(false)
+                val currentNet = availableNetwork.get()
+                if (currentNet == null || currentNet == network) {
+                    finish(false)
+                }
             }
         }
 
@@ -255,17 +308,22 @@ class WifiNetworkBinder(private val context: Context) {
             var bestNetwork: Network? = null
             var bestScore = 0
             var bestIpInfo = LinkIpInfo(gatewayIp = null, localIp = null, isPrivateGateway = false)
+            var bestSsid: String? = null
 
             for (network in candidates) {
                 val caps = connectivityManager.getNetworkCapabilities(network) ?: continue
                 if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
 
+                val ssid = extractSsid(network, caps)
+                val isCameraSsid = isKnownCameraSsid(ssid)
                 val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (hasInternet && isValidated) continue
+                if (hasInternet && isValidated && !isCameraSsid) continue
 
                 val ipInfo = extractLinkIpInfo(connectivityManager.getLinkProperties(network))
                 val score = when {
+                    isCameraSsid && !isValidated -> 5
+                    isCameraSsid -> 4
                     !hasInternet && !isValidated -> 3
                     !hasInternet -> 2
                     !isValidated -> 1
@@ -278,6 +336,7 @@ class WifiNetworkBinder(private val context: Context) {
                     bestScore = score
                     bestNetwork = network
                     bestIpInfo = ipInfo
+                    bestSsid = ssid
                 }
             }
 
@@ -288,7 +347,7 @@ class WifiNetworkBinder(private val context: Context) {
             boundMap(
                 gatewayIp = bestIpInfo.gatewayIp,
                 localIp = bestIpInfo.localIp,
-                ssid = extractSsid(target),
+                ssid = bestSsid ?: extractSsid(target),
             )
         } catch (_: Exception) {
             failedBindMap()

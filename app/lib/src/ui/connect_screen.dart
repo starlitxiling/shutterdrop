@@ -62,6 +62,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
     );
     _syncFieldsFromSaved(_selectedBrand);
     widget.controller.savedCameras.addListener(_onSavedCamerasChanged);
+    widget.bleController?.addListener(_onBleChanged);
   }
 
   @override
@@ -74,17 +75,39 @@ class _ConnectScreenState extends State<ConnectScreen> {
         _syncFieldsFromSaved(_selectedBrand);
       }
     }
+    if (oldWidget.bleController != widget.bleController) {
+      oldWidget.bleController?.removeListener(_onBleChanged);
+      widget.bleController?.addListener(_onBleChanged);
+    }
   }
 
   @override
   void dispose() {
     widget.controller.savedCameras.removeListener(_onSavedCamerasChanged);
+    widget.bleController?.removeListener(_onBleChanged);
     _hostController.dispose();
     _portController.dispose();
     _ssidController.dispose();
     _passController.dispose();
     _fallbackBle?.dispose();
     super.dispose();
+  }
+
+  void _onBleChanged() {
+    final ble = widget.bleController;
+    if (ble == null || !ble.isConnected || ble.isSimulatedBle) return;
+    final deviceId = ble.connectedDeviceId;
+    if (deviceId == null || deviceId.trim().isEmpty) return;
+    final deviceName = ble.connectedDeviceName ?? deviceId;
+    final inferredBrand =
+        CameraWifiQrParser.inferBrandFromSsid(deviceName) ?? _selectedBrand;
+    unawaited(
+      widget.controller.rememberBleCompanion(
+        brand: inferredBrand,
+        deviceId: deviceId,
+        deviceName: deviceName,
+      ),
+    );
   }
 
   void _onSavedCamerasChanged() {
@@ -1305,7 +1328,65 @@ class _ConnectScreenState extends State<ConnectScreen> {
                 ],
               ),
             ),
-            const SizedBox(height: 18),
+            const SizedBox(height: 10),
+
+            // Compact 1-tap hotspot config row right above 下载照片
+            Material(
+              color: ShutterDropColors.surfaceElevated,
+              borderRadius: BorderRadius.circular(10),
+              child: InkWell(
+                key: const Key('row_hero_hotspot_config'),
+                borderRadius: BorderRadius.circular(10),
+                onTap: cam.isConnecting ? null : _openCameraQrSheet,
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: ShutterDropColors.border),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        (saved != null && saved.hasWifiCredentials)
+                            ? Icons.wifi_lock_rounded
+                            : Icons.wifi_find_rounded,
+                        size: 16,
+                        color: (saved != null && saved.hasWifiCredentials)
+                            ? ShutterDropColors.success
+                            : ShutterDropColors.textSecondary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          (saved != null && saved.hasWifiCredentials)
+                              ? '相机热点：${saved.wifiSsid} · 修改'
+                              : '填写相机热点与密码（免扫二维码）',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: ShutterDropColors.textPrimary,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      const Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: ShutterDropColors.textMuted,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
 
             // ONE big deep-charcoal primary CTA: 下载照片
             SizedBox(

@@ -92,17 +92,23 @@ class NativeBleDevice {
     required this.deviceId,
     required this.name,
     required this.rssi,
+    this.bonded = false,
+    this.isCamera = false,
   });
 
   final String deviceId;
   final String name;
   final int rssi;
+  final bool bonded;
+  final bool isCamera;
 
   factory NativeBleDevice.fromMap(Map<Object?, Object?> map) {
     return NativeBleDevice(
       deviceId: (map['deviceId'] ?? '').toString(),
       name: (map['name'] ?? 'Camera BLE').toString(),
       rssi: (map['rssi'] as num?)?.toInt() ?? -60,
+      bonded: map['bonded'] == true,
+      isCamera: map['isCamera'] == true,
     );
   }
 }
@@ -249,6 +255,47 @@ class WifiBindResult {
       gatewayIp: _nonEmptyString(map['gatewayIp']),
       localIp: _nonEmptyString(map['localIp']),
       ssid: _nonEmptyString(map['ssid']),
+    );
+  }
+}
+
+class LocalNetworkInfo {
+  const LocalNetworkInfo({
+    this.ip,
+    this.interfaceName,
+    this.kind = 'other',
+  });
+
+  final String? ip;
+  final String? interfaceName;
+  final String kind;
+
+  bool get isHotspot => kind == 'hotspot';
+  bool get isWifi => kind == 'wifi';
+  bool get isCellular => kind == 'cellular';
+  bool get hasIp => ip != null && ip!.trim().isNotEmpty;
+
+  static const LocalNetworkInfo empty = LocalNetworkInfo();
+
+  static String? _nonEmptyString(Object? value) {
+    if (value is! String) return null;
+    final trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  static String _normalizeKind(Object? value) {
+    final raw = (value ?? '').toString().trim().toLowerCase();
+    return switch (raw) {
+      'hotspot' || 'wifi' || 'cellular' || 'other' => raw,
+      _ => 'other',
+    };
+  }
+
+  factory LocalNetworkInfo.fromMap(Map<Object?, Object?> map) {
+    return LocalNetworkInfo(
+      ip: _nonEmptyString(map['ip']),
+      interfaceName: _nonEmptyString(map['interfaceName']),
+      kind: _normalizeKind(map['kind']),
     );
   }
 }

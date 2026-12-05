@@ -232,42 +232,44 @@ class PtpEngine {
     required int storageId,
     required List<int> targetHandles,
   }) async {
-    final res = await transport.sendCommand(
-      PtpOpcodes.getObjectPropList,
-      params: [
-        0xFFFFFFFF,
-        0x00000000,
-        0xFFFFFFFF,
-        0x00000000,
-        0xFFFFFFFF,
-      ],
-    );
+    try {
+      final res = await transport.sendCommand(
+        PtpOpcodes.getObjectPropList,
+        params: [
+          0xFFFFFFFF,
+          0x00000000,
+          0xFFFFFFFF,
+          0x00000000,
+          0xFFFFFFFF,
+        ],
+      );
 
-    if (res.responseCode == PtpResponseCodes.operationNotSupported ||
-        res.responseCode == PtpResponseCodes.parameterNotSupported) {
+      if (res.responseCode != PtpResponseCodes.ok) {
+        return null;
+      }
+
+      final parsed = parseObjectPropList(
+        res.data,
+        storageLabels: _storageLabelCache,
+      );
+      final byHandle = <int, CameraMediaItem>{
+        for (final item in parsed)
+          if (storageId == CameraProtocolConstants.allStorages ||
+              item.storageId == formatStorageId(storageId))
+            parseHandleId(item.id): item,
+      };
+
+      final ordered = <CameraMediaItem>[];
+      for (final h in targetHandles) {
+        final item = byHandle[h];
+        if (item != null) {
+          ordered.add(item);
+        }
+      }
+      return ordered;
+    } catch (_) {
       return null;
     }
-    _assertOk(res, PtpOpcodes.getObjectPropList);
-
-    final parsed = parseObjectPropList(
-      res.data,
-      storageLabels: _storageLabelCache,
-    );
-    final byHandle = <int, CameraMediaItem>{
-      for (final item in parsed)
-        if (storageId == CameraProtocolConstants.allStorages ||
-            item.storageId == formatStorageId(storageId))
-          parseHandleId(item.id): item,
-    };
-
-    final ordered = <CameraMediaItem>[];
-    for (final h in targetHandles) {
-      final item = byHandle[h];
-      if (item != null) {
-        ordered.add(item);
-      }
-    }
-    return ordered;
   }
 
   static List<CameraMediaItem> parseObjectPropList(
@@ -288,17 +290,19 @@ class PtpEngine {
       final entry = propsByHandle.putIfAbsent(handle, _MutableObjectProps.new);
       switch (propCode) {
         case PtpObjectPropCodes.storageId:
-          entry.storageId = value as int;
+          if (value is int) entry.storageId = value;
         case PtpObjectPropCodes.objectFormat:
-          entry.formatCode = value as int;
+          if (value is int) entry.formatCode = value;
         case PtpObjectPropCodes.protectionStatus:
-          entry.isProtected = (value as int) != 0;
+          if (value is int) entry.isProtected = value != 0;
         case PtpObjectPropCodes.objectCompressedSize:
-          entry.sizeBytes = value as int;
+          if (value is int) entry.sizeBytes = value;
         case PtpObjectPropCodes.objectFileName:
-          entry.filename = value as String;
+          if (value is String) entry.filename = value;
         case PtpObjectPropCodes.dateCreated:
-          entry.captureDate = CameraMediaItem.parsePtpDateTime(value as String);
+          if (value is String) {
+            entry.captureDate = CameraMediaItem.parsePtpDateTime(value);
+          }
       }
     }
 
@@ -337,12 +341,37 @@ class PtpEngine {
       PtpDataTypes.uint16 => r.readUint16(),
       0x0005 => r.readInt32(),
       PtpDataTypes.uint32 => r.readUint32(),
+      0x0007 => _readInt64(r),
       PtpDataTypes.uint64 => r.readUint64(),
+      0x0009 || 0x000A => r.readBytes(16),
+      0x4001 || 0x4002 => _skipMtpArray(r, 1),
+      0x4003 || 0x4004 => _skipMtpArray(r, 2),
+      0x4005 || 0x4006 => _skipMtpArray(r, 4),
+      0x4007 || 0x4008 => _skipMtpArray(r, 8),
+      0x4009 || 0x400A => _skipMtpArray(r, 16),
       PtpDataTypes.string => r.readPtpString(),
       _ => throw PtpProtocolException(
           'Unsupported MTP property dataType 0x${dataType.toRadixString(16)}',
         ),
     };
+  }
+
+  static int _readInt64(PtpReader r) {
+    final low = r.readUint32();
+    final high = r.readInt32();
+    return low + high * 0x100000000;
+  }
+
+  static int _skipMtpArray(PtpReader r, int elemSize) {
+    final count = r.readUint32();
+    final maxCount = r.remaining ~/ elemSize;
+    if (count > maxCount) {
+      throw PtpProtocolException(
+        'MTP array count $count (elemSize=$elemSize) exceeds remaining ${r.remaining} bytes',
+      );
+    }
+    r.skip(count * elemSize);
+    return count;
   }
 
   Future<PtpObjectInfo> getObjectInfo(int handle) async {

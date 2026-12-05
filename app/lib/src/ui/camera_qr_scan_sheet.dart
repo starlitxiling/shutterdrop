@@ -383,9 +383,9 @@ class _CameraQrScanSheetState extends State<CameraQrScanSheet> {
                               Text(
                                 _passController.text.isNotEmpty
                                     ? (_parsedFromQr != null
-                                        ? '已自动识别密码，连上后将自动记住此相机'
-                                        : '已填密码，连上后将自动记住此相机')
-                                    : '无密码热点（开放网络），连上后将自动记住此相机',
+                                        ? '已自动识别密码，点击连接即刻记住此相机'
+                                        : '已填密码，点击连接即刻记住此相机')
+                                    : '无密码热点（开放网络），点击连接即刻记住此相机',
                                 style: const TextStyle(
                                   fontSize: 11.5,
                                   color: ShutterDropColors.textSecondary,
@@ -420,7 +420,7 @@ class _CameraQrScanSheetState extends State<CameraQrScanSheet> {
                   ),
                   decoration: const InputDecoration(
                     labelText: '相机 Wi-Fi 名称 (SSID)',
-                    hintText: '如 Nikon_Z5_XXXX / DIRECT-XXXX',
+                    hintText: '如 Z_5_8002847 / Nikon_Z5_XXXX / DIRECT-XXXX',
                   ),
                 ),
                 const SizedBox(height: 10),

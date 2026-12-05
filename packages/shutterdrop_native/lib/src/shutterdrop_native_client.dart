@@ -185,6 +185,17 @@ class ShutterDropNative {
     return _invokeSafe<String>('getLocalIpAddress');
   }
 
+  Future<LocalNetworkInfo> getLocalNetworkInfo() async {
+    final map = await _invokeSafe<Map<Object?, Object?>>('getLocalNetworkInfo');
+    if (map == null) return LocalNetworkInfo.empty;
+    return LocalNetworkInfo.fromMap(map);
+  }
+
+  Future<bool> openHotspotSettings() async {
+    final ok = await _invokeSafe<bool>('openHotspotSettings');
+    return ok == true;
+  }
+
   Future<bool> saveToGallery({
     required String filePath,
     required String filename,

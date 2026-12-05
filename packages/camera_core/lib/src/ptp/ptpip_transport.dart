@@ -1,6 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 
 import '../camera_contract.dart';
@@ -18,7 +18,7 @@ class PtpIpTransport implements PtpTransport {
     this.clientName = 'ShutterDrop',
     Uint8List? clientGuid,
     this.connectTimeout = const Duration(seconds: 8),
-  }) : clientGuid = clientGuid ?? _defaultGuid();
+  }) : clientGuid = clientGuid ?? defaultGuidForClient(clientName);
 
   final String host;
   final int port;
@@ -56,12 +56,41 @@ class PtpIpTransport implements PtpTransport {
   @override
   Stream<PtpEvent> get events => _eventController.stream;
 
-  static Uint8List _defaultGuid() {
-    final rng = Random.secure();
+  static int _mul32(int a, int b) {
+    final aLo = a & 0xFFFF;
+    final aHi = (a >> 16) & 0xFFFF;
+    final bLo = b & 0xFFFF;
+    final bHi = (b >> 16) & 0xFFFF;
+    final low = aLo * bLo;
+    final mid = ((aHi * bLo) + (aLo * bHi)) & 0xFFFF;
+    return (low + (mid << 16)) & 0xFFFFFFFF;
+  }
+
+  /// Derives a stable deterministic 16-byte RFC 4122 GUID from [clientName]
+  /// so cameras recognize repeat connections from the same ShutterDrop client.
+  static Uint8List defaultGuidForClient(String clientName) {
+    final seed = utf8.encode('shutterdrop:ptpip:${clientName.trim()}');
     final bytes = Uint8List(16);
-    for (var i = 0; i < bytes.length; i++) {
-      bytes[i] = rng.nextInt(256);
+    const salts = <int>[0x811C9DC5, 0x9E3779B9, 0x85EBCA6B, 0xC2B2AE35];
+    for (var lane = 0; lane < 4; lane++) {
+      var h = salts[lane];
+      for (var i = 0; i < seed.length; i++) {
+        h ^= (seed[i] ^ (((lane + 1) * 31 + i) & 0xFF));
+        h = _mul32(h, 0x01000193);
+      }
+      h ^= h >> 16;
+      h = _mul32(h, 0x7FEB352D);
+      h ^= h >> 15;
+      h = _mul32(h, 0x846CA68B);
+      h ^= h >> 16;
+      final base = lane * 4;
+      bytes[base] = h & 0xFF;
+      bytes[base + 1] = (h >> 8) & 0xFF;
+      bytes[base + 2] = (h >> 16) & 0xFF;
+      bytes[base + 3] = (h >> 24) & 0xFF;
     }
+    bytes[6] = (bytes[6] & 0x0F) | 0x50;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
     return bytes;
   }
 
@@ -168,6 +197,15 @@ class PtpIpTransport implements PtpTransport {
         onError: (Object err, StackTrace st) {
           if (!eventAckCompleter.isCompleted) {
             eventAckCompleter.completeError(err, st);
+          }
+        },
+        onDone: () {
+          if (!eventAckCompleter.isCompleted) {
+            eventAckCompleter.completeError(
+              PtpException(
+                'PTP/IP event socket closed by camera before InitEventAck',
+              ),
+            );
           }
         },
       );

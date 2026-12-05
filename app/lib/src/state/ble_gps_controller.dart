@@ -6,10 +6,13 @@ import 'package:flutter/foundation.dart';
 import 'package:shutterdrop_native/shutterdrop_native.dart';
 
 class BleGpsController extends ChangeNotifier {
-  BleGpsController({ShutterDropNative? native})
-      : _native = native ?? ShutterDropNative.instance;
+  BleGpsController({
+    ShutterDropNative? native,
+    this.onDeviceConnected,
+  }) : _native = native ?? ShutterDropNative.instance;
 
   final ShutterDropNative _native;
+  void Function(String deviceId, String deviceName)? onDeviceConnected;
   StreamSubscription<NativeEvent>? _sub;
 
   bool _scanning = false;
@@ -76,11 +79,86 @@ class BleGpsController extends ChangeNotifier {
     _sub ??= _native.nativeEvents.listen(_onNativeEvent);
   }
 
+  static bool _looksLikeCameraName(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return false;
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('z_') || lower.startsWith('z ')) return true;
+    return lower.contains('nikon') ||
+        lower.contains('eos') ||
+        lower.contains('ilce') ||
+        lower.contains('fuji') ||
+        lower.contains('x2d');
+  }
+
+  static int _devicePriority(NativeBleDevice d) {
+    if (d.bonded && d.isCamera) return 3;
+    if (d.isCamera) return 2;
+    if (d.bonded) return 1;
+    return 0;
+  }
+
+  static String _formatBleError({
+    int? status,
+    required String operation,
+    required String rawMessage,
+  }) {
+    if (status == 5) {
+      return '蓝牙鉴权被相机拒绝（GATT status=5）：请在系统蓝牙或 SnapBridge 完成配对鉴权后重试';
+    }
+    if (status == 15) {
+      return '蓝牙通道需要加密配对（GATT status=15）：请先在系统蓝牙中配对相机';
+    }
+    if (status == 133) {
+      return '蓝牙底层连接异常（GATT_ERROR 133）：请关闭再开启手机蓝牙或重启相机后重试';
+    }
+    if (rawMessage.isNotEmpty) {
+      return '蓝牙操作失败：$rawMessage';
+    }
+    return '蓝牙操作 ($operation) 失败${status != null ? '（status=$status）' : ''}';
+  }
+
+  void _sortDiscovered() {
+    _discovered.sort((a, b) {
+      final pCmp = _devicePriority(b).compareTo(_devicePriority(a));
+      if (pCmp != 0) return pCmp;
+      final rssiCmp = b.rssi.compareTo(a.rssi);
+      if (rssiCmp != 0) return rssiCmp;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+  }
+
   void _onNativeEvent(NativeEvent event) {
     if (event.type == 'ble_device_found') {
-      final dev = NativeBleDevice.fromMap(event.payload);
-      _discovered.removeWhere((d) => d.deviceId == dev.deviceId);
-      _discovered.add(dev);
+      final incoming = NativeBleDevice.fromMap(event.payload);
+      final existingIdx =
+          _discovered.indexWhere((d) => d.deviceId == incoming.deviceId);
+      final existing = existingIdx >= 0 ? _discovered[existingIdx] : null;
+      final merged = NativeBleDevice(
+        deviceId: incoming.deviceId,
+        name: incoming.name,
+        rssi: incoming.rssi,
+        bonded: incoming.bonded || (existing?.bonded ?? false),
+        isCamera: incoming.isCamera ||
+            (existing?.isCamera ?? false) ||
+            _looksLikeCameraName(incoming.name),
+      );
+      if (existingIdx >= 0) {
+        _discovered[existingIdx] = merged;
+      } else {
+        _discovered.add(merged);
+      }
+      _sortDiscovered();
+      notifyListeners();
+    } else if (event.type == 'ble_error') {
+      final status = (event.payload['status'] as num?)?.toInt();
+      final operation = (event.payload['operation'] ?? 'BLE').toString();
+      final message = (event.payload['message'] ?? '').toString().trim();
+      _lastError = _formatBleError(
+        status: status,
+        operation: operation,
+        rawMessage: message,
+      );
       notifyListeners();
     } else if (event.type == 'ble_gatt_log') {
       final rawBytes = (event.payload['bytes'] as List<Object?>?)
@@ -190,6 +268,10 @@ class BleGpsController extends ChangeNotifier {
         characteristicUuid: NikonBleUuids.deviceIdCharacteristic,
         bytes: idBytes,
       );
+      onDeviceConnected?.call(device.deviceId, device.name);
+      notifyListeners();
+    } else {
+      _lastError ??= '未能连接蓝牙设备「${device.name}」，请确认相机蓝牙已开启并处于可配对状态';
       notifyListeners();
     }
     return ok;
@@ -218,10 +300,15 @@ class BleGpsController extends ChangeNotifier {
       _simulatedBle = false;
       _connected = true;
       _connectedDeviceId = trimmed;
-      _connectedDeviceName =
+      final resolvedName =
           (deviceName != null && deviceName.trim().isNotEmpty)
               ? deviceName.trim()
               : trimmed;
+      _connectedDeviceName = resolvedName;
+      onDeviceConnected?.call(trimmed, resolvedName);
+      notifyListeners();
+    } else {
+      _lastError ??= '未能重连已保存的蓝牙相机，请确认相机蓝牙已开启且在附近';
       notifyListeners();
     }
     return ok;

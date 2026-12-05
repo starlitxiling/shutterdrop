@@ -1,6 +1,8 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:camera_core/camera_core.dart';
+import 'package:camera_core/io.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -646,4 +648,334 @@ LUT_1D_SIZE 3
       }
     });
   });
+
+  group('PtpIpTransport deterministic GUID & eventSocket onDone', () {
+    test('derives stable 16-byte deterministic GUID per clientName and honors explicit clientGuid', () {
+      final t1 = PtpIpTransport(host: '192.168.1.1', clientName: 'ShutterDrop');
+      final t2 = PtpIpTransport(host: '192.168.1.1', clientName: 'ShutterDrop');
+      final tOther = PtpIpTransport(host: '192.168.1.1', clientName: 'NikonZ5Client');
+
+      expect(t1.clientGuid.length, 16);
+      expect(t1.clientGuid, orderedEquals(t2.clientGuid));
+      expect(t1.clientGuid, isNot(orderedEquals(tOther.clientGuid)));
+      expect(t1.clientGuid[6] & 0xF0, 0x50);
+      expect(t1.clientGuid[8] & 0xC0, 0x80);
+
+      final customGuid = Uint8List.fromList(List<int>.generate(16, (i) => 0xA0 + i));
+      final tCustom = PtpIpTransport(
+        host: '192.168.1.1',
+        clientGuid: customGuid,
+      );
+      expect(tCustom.clientGuid, orderedEquals(customGuid));
+    });
+
+    test('fails fast with PtpException when eventSocket closes before InitEventAck', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      var socketIndex = 0;
+      final serverSub = server.listen((socket) {
+        final idx = socketIndex++;
+        if (idx == 0) {
+          socket.listen((_) {
+            final ack = InitCommandAckPacket(
+              connectionNumber: 7,
+              cameraGuid: Uint8List(16),
+              cameraName: 'NIKON Z 5',
+            );
+            socket.add(ack.encode());
+          });
+        } else {
+          // Camera closes event socket immediately without InitEventAck.
+          socket.destroy();
+        }
+      });
+      addTearDown(() async {
+        await serverSub.cancel();
+        await server.close();
+      });
+
+      final transport = PtpIpTransport(
+        host: InternetAddress.loopbackIPv4.address,
+        port: server.port,
+        connectTimeout: const Duration(seconds: 5),
+      );
+      final sw = Stopwatch()..start();
+      await expectLater(
+        transport.connect(),
+        throwsA(isA<PtpException>()),
+      );
+      sw.stop();
+      expect(sw.elapsedMilliseconds, lessThan(2000));
+    });
+  });
+
+  group('PtpEngine GetObjectPropList resilience & MTP array/64/128-bit parsing', () {
+    test('parseObjectPropList safely skips Int64, 128-bit, and MTP arrays 0x4001..0x400A', () {
+      final w = PtpWriter();
+      const handle = 0x00010042;
+      // 11 property entries for one object handle.
+      w.writeUint32(11);
+
+      // 1) storageId (UINT32)
+      w.writeUint32(handle);
+      w.writeUint16(PtpObjectPropCodes.storageId);
+      w.writeUint16(PtpDataTypes.uint32);
+      w.writeUint32(CameraProtocolConstants.slot1StorageId);
+
+      // 2) objectFormat (UINT16)
+      w.writeUint32(handle);
+      w.writeUint16(PtpObjectPropCodes.objectFormat);
+      w.writeUint16(PtpDataTypes.uint16);
+      w.writeUint16(PtpObjectFormats.jpeg);
+
+      // 3) unknown Int64 prop (0x0007, 8B)
+      w.writeUint32(handle);
+      w.writeUint16(0xDC99);
+      w.writeUint16(0x0007);
+      w.writeUint32(0x11223344);
+      w.writeInt32(-1);
+
+      // 4) unknown Int128 prop (0x0009, 16B)
+      w.writeUint32(handle);
+      w.writeUint16(0xDC9A);
+      w.writeUint16(0x0009);
+      w.writeBytes(List<int>.filled(16, 0x5A));
+
+      // 5) unknown Uint128 prop (0x000A, 16B)
+      w.writeUint32(handle);
+      w.writeUint16(0xDC9B);
+      w.writeUint16(0x000A);
+      w.writeBytes(List<int>.filled(16, 0xA5));
+
+      // 6) AUINT8 array (0x4002): 3 elements * 1B
+      w.writeUint32(handle);
+      w.writeUint16(0xDC9C);
+      w.writeUint16(0x4002);
+      w.writeUint32(3);
+      w.writeBytes([1, 2, 3]);
+
+      // 7) AUINT16 array (0x4004): 2 elements * 2B
+      w.writeUint32(handle);
+      w.writeUint16(0xDC9D);
+      w.writeUint16(0x4004);
+      w.writeUint32(2);
+      w.writeUint16(0x1234);
+      w.writeUint16(0x5678);
+
+      // 8) AUINT32 array (0x4006): 2 elements * 4B
+      w.writeUint32(handle);
+      w.writeUint16(0xDC9E);
+      w.writeUint16(0x4006);
+      w.writeUint32(2);
+      w.writeUint32(10);
+      w.writeUint32(20);
+
+      // 9) AUINT128 array (0x400A): 1 element * 16B
+      w.writeUint32(handle);
+      w.writeUint16(0xDC9F);
+      w.writeUint16(0x400A);
+      w.writeUint32(1);
+      w.writeBytes(List<int>.filled(16, 0xCC));
+
+      // 10) objectCompressedSize (UINT64)
+      w.writeUint32(handle);
+      w.writeUint16(PtpObjectPropCodes.objectCompressedSize);
+      w.writeUint16(PtpDataTypes.uint64);
+      w.writeUint64(12345678);
+
+      // 11) objectFileName (STRING) — proves cursor alignment remained exact!
+      w.writeUint32(handle);
+      w.writeUint16(PtpObjectPropCodes.objectFileName);
+      w.writeUint16(PtpDataTypes.string);
+      w.writePtpString('DSC_8002.JPG');
+
+      final items = PtpEngine.parseObjectPropList(
+        w.toBytes(),
+        storageLabels: const {CameraProtocolConstants.slot1StorageId: 'SD Slot 1'},
+      );
+      expect(items.length, 1);
+      expect(items.first.filename, 'DSC_8002.JPG');
+      expect(items.first.sizeBytes, 12345678);
+      expect(items.first.storageLabel, 'SD Slot 1');
+    });
+
+    test('listMediaPage falls back cleanly to getObjectInfo on non-OK or corrupted GetObjectPropList', () async {
+      for (final mode in ['non_ok', 'corrupt_payload']) {
+        final transport = _FakePropListFallbackTransport(mode: mode);
+        final engine = PtpEngine(transport);
+        await engine.connectAndOpenSession();
+        final media = await engine.listMediaPage(limit: 10);
+        expect(media.length, 1, reason: 'Fallback failed for mode=$mode');
+        expect(media.first.filename, 'DSC_0001.NEF');
+        expect(media.first.sizeBytes, 31457280);
+        expect(transport.getObjectInfoCalls, 1);
+      }
+    });
+  });
+}
+
+class _FakePropListFallbackTransport implements PtpTransport {
+  _FakePropListFallbackTransport({required this.mode});
+
+  final String mode;
+  bool _connected = false;
+  int getObjectInfoCalls = 0;
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  String get transportLabel => 'FakePTP';
+
+  @override
+  Stream<PtpEvent> get events => const Stream<PtpEvent>.empty();
+
+  @override
+  Future<void> connect() async {
+    _connected = true;
+  }
+
+  @override
+  Future<void> disconnect() async {
+    _connected = false;
+  }
+
+  @override
+  Future<PtpCommandResult> sendCommand(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    switch (opcode) {
+      case PtpOpcodes.getDeviceInfo:
+        final w = PtpWriter();
+        w.writeUint16(100);
+        w.writeUint32(0);
+        w.writeUint16(100);
+        w.writePtpString('');
+        w.writeUint16(0);
+        w.writeUint16Array([
+          PtpOpcodes.getDeviceInfo,
+          PtpOpcodes.openSession,
+          PtpOpcodes.getStorageIds,
+          PtpOpcodes.getStorageInfo,
+          PtpOpcodes.getObjectHandles,
+          PtpOpcodes.getObjectInfo,
+          PtpOpcodes.getObjectPropList,
+        ]);
+        w.writeUint16Array(const []);
+        w.writeUint16Array(const []);
+        w.writeUint16Array(const []);
+        w.writeUint16Array(const []);
+        w.writePtpString('Nikon');
+        w.writePtpString('Z 5');
+        w.writePtpString('1.42');
+        w.writePtpString('8002847');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.openSession:
+      case PtpOpcodes.closeSession:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: Uint8List(0),
+        );
+      case PtpOpcodes.getStorageIds:
+        final w = PtpWriter()..writeUint32Array([CameraProtocolConstants.slot1StorageId]);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getStorageInfo:
+        final w = PtpWriter()
+          ..writeUint16(4)
+          ..writeUint16(2)
+          ..writeUint16(0)
+          ..writeUint64(64 * 1024 * 1024 * 1024)
+          ..writeUint64(32 * 1024 * 1024 * 1024)
+          ..writeUint32(1000)
+          ..writePtpString('SD Card 1')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectHandles:
+        final w = PtpWriter()..writeUint32Array([0x00010001]);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectPropList:
+        if (mode == 'non_ok') {
+          return PtpCommandResult(
+            responseCode: PtpResponseCodes.generalError,
+            params: const [],
+            data: Uint8List(0),
+          );
+        }
+        // Corrupted payload with unknown MTP dataType 0x7777 that throws during parse.
+        final w = PtpWriter()
+          ..writeUint32(1)
+          ..writeUint32(0x00010001)
+          ..writeUint16(0xDC01)
+          ..writeUint16(0x7777);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectInfo:
+        getObjectInfoCalls++;
+        final w = PtpWriter()
+          ..writeUint32(CameraProtocolConstants.slot1StorageId)
+          ..writeUint16(PtpObjectFormats.tiffEp)
+          ..writeUint16(0)
+          ..writeUint32(31457280)
+          ..writeUint16(PtpObjectFormats.jpeg)
+          ..writeUint32(0)
+          ..writeUint32(160)
+          ..writeUint32(120)
+          ..writeUint32(6016)
+          ..writeUint32(4016)
+          ..writeUint32(24)
+          ..writeUint32(0)
+          ..writeUint16(0)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writePtpString('DSC_0001.NEF')
+          ..writePtpString('20261205T102600')
+          ..writePtpString('')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      default:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.operationNotSupported,
+          params: const [],
+          data: Uint8List(0),
+        );
+    }
+  }
+
+  @override
+  Future<PtpCommandResult> sendCommandStreaming(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    required DataChunkHandler onDataChunk,
+    CancelToken? cancelToken,
+    Duration timeout = const Duration(seconds: 120),
+  }) async {
+    return sendCommand(opcode, params: params, dataOut: dataOut, timeout: timeout);
+  }
 }
