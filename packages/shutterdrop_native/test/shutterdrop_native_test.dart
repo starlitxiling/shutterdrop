@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shutterdrop_native/shutterdrop_native.dart';
@@ -566,5 +568,176 @@ void main() {
       'indication': false,
     });
     expect(recordedCalls[8].arguments, {'deviceId': 'AA:BB:CC:DD:EE:FF'});
+  });
+
+  group('ShutterDropNative.nativeEvents single EventChannel broadcast stream', () {
+    const cameraChannel = MethodChannel('dev.shutterdrop.app/camera');
+    const eventsChannelName = 'dev.shutterdrop.app/events';
+    const codec = StandardMethodCodec();
+
+    late int listenCount;
+    late int cancelCount;
+    Completer<Map<String, Object?>?>? pendingCapabilities;
+
+    Future<void> emitPlatformEvent(Map<String, Object?> payload) async {
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+        eventsChannelName,
+        codec.encodeSuccessEnvelope(payload),
+        (_) {},
+      );
+    }
+
+    setUp(() async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await ShutterDropNative.instance.resetEventStreamForTesting();
+      listenCount = 0;
+      cancelCount = 0;
+      pendingCapabilities = null;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        if (call.method == 'getCapabilities') {
+          if (pendingCapabilities != null) {
+            return pendingCapabilities!.future;
+          }
+          return <String, Object?>{
+            'platform': 'android',
+            'supportsUsbHostPtp': true,
+            'supportsWifiNetworkBinding': true,
+            'supportsBleGatt': true,
+            'supportsNativeGallerySave': true,
+            'supportsNativeShare': true,
+          };
+        }
+        return null;
+      });
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMessageHandler(eventsChannelName, (ByteData? message) async {
+        if (message == null) return null;
+        final call = codec.decodeMethodCall(message);
+        if (call.method == 'listen') {
+          listenCount++;
+          return codec.encodeSuccessEnvelope(null);
+        }
+        if (call.method == 'cancel') {
+          cancelCount++;
+          return codec.encodeSuccessEnvelope(null);
+        }
+        return null;
+      });
+    });
+
+    tearDown(() async {
+      await ShutterDropNative.instance.resetEventStreamForTesting();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMessageHandler(eventsChannelName, null);
+    });
+
+    test('staggered subscribers share a single platform listen and both receive events', () async {
+      final events1 = <NativeEvent>[];
+      final events2 = <NativeEvent>[];
+
+      final sub1 = ShutterDropNative.instance.nativeEvents.listen(events1.add);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final sub2 = ShutterDropNative.instance.nativeEvents.listen(events2.add);
+      await pumpEventQueue();
+
+      expect(listenCount, 1);
+      expect(cancelCount, 0);
+
+      await emitPlatformEvent({
+        'type': 'ble_device_found',
+        'deviceId': 'AA:BB:CC:DD:EE:FF',
+        'name': 'Z_5_8002847',
+      });
+      await emitPlatformEvent({
+        'type': 'ble_characteristic_changed',
+        'characteristicUuid': '00002000-3dd4-4255-8d62-6dc7b9bd5561',
+        'value': [0x01, 0x02],
+      });
+      await pumpEventQueue();
+
+      expect(events1.map((e) => e.type), [
+        'ble_device_found',
+        'ble_characteristic_changed',
+      ]);
+      expect(events2.map((e) => e.type), [
+        'ble_device_found',
+        'ble_characteristic_changed',
+      ]);
+      expect(events1[0].payload['deviceId'], 'AA:BB:CC:DD:EE:FF');
+      expect(events2[1].payload['characteristicUuid'],
+          '00002000-3dd4-4255-8d62-6dc7b9bd5561');
+      expect(listenCount, 1);
+
+      await sub1.cancel();
+      await sub2.cancel();
+    });
+
+    test('cancelling 2->1 keeps platform stream alive; 1->0 cancels and 0->1 re-subscribes', () async {
+      final events1 = <NativeEvent>[];
+      final events2 = <NativeEvent>[];
+
+      final sub1 = ShutterDropNative.instance.nativeEvents.listen(events1.add);
+      await pumpEventQueue();
+      final sub2 = ShutterDropNative.instance.nativeEvents.listen(events2.add);
+      await pumpEventQueue();
+
+      expect(listenCount, 1);
+      expect(cancelCount, 0);
+
+      await sub1.cancel();
+      await pumpEventQueue();
+      expect(cancelCount, 0);
+      expect(listenCount, 1);
+
+      await emitPlatformEvent({
+        'type': 'ble_device_found',
+        'deviceId': '11:22:33:44:55:66',
+      });
+      await pumpEventQueue();
+      expect(events1, isEmpty);
+      expect(events2.map((e) => e.type), ['ble_device_found']);
+
+      await sub2.cancel();
+      await pumpEventQueue();
+      expect(cancelCount, 1);
+
+      final events3 = <NativeEvent>[];
+      final sub3 = ShutterDropNative.instance.nativeEvents.listen(events3.add);
+      await pumpEventQueue();
+      expect(listenCount, 2);
+      expect(cancelCount, 1);
+
+      await emitPlatformEvent({
+        'type': 'ble_characteristic_changed',
+        'characteristicUuid': '00002005-3dd4-4255-8d62-6dc7b9bd5561',
+      });
+      await pumpEventQueue();
+      expect(events3.map((e) => e.type), ['ble_characteristic_changed']);
+
+      await sub3.cancel();
+    });
+
+    test('cancelling before getCapabilities completes does not leak a platform listen', () async {
+      pendingCapabilities = Completer<Map<String, Object?>?>();
+
+      final sub = ShutterDropNative.instance.nativeEvents.listen((_) {});
+      await sub.cancel();
+
+      pendingCapabilities!.complete(<String, Object?>{
+        'platform': 'android',
+        'supportsBleGatt': true,
+      });
+      await pumpEventQueue();
+
+      expect(listenCount, 0);
+      expect(cancelCount, 0);
+    });
   });
 }

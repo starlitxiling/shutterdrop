@@ -13,30 +13,70 @@ class ShutterDropNative {
   static const MethodChannel _method = MethodChannel('dev.shutterdrop.app/camera');
   static const EventChannel _events = EventChannel('dev.shutterdrop.app/events');
 
-  Stream<NativeEvent>? _eventStream;
+  StreamController<NativeEvent>? _eventController;
+  StreamSubscription<Object?>? _platformEventSub;
+  int _listenGeneration = 0;
 
   Stream<NativeEvent> get nativeEvents {
     if (kIsWeb) {
       return const Stream<NativeEvent>.empty();
     }
-    _eventStream ??= Stream<NativeEvent>.multi((controller) async {
-      final caps = await _invokeSafe<Map<Object?, Object?>>('getCapabilities');
-      if (caps == null) {
-        await controller.close();
-        return;
-      }
-      final sub = _events
-          .receiveBroadcastStream()
-          .where((event) => event is Map<Object?, Object?>)
-          .map((event) => NativeEvent.fromMap(event as Map<Object?, Object?>))
-          .listen(
-            controller.add,
-            onError: (_) {},
-            onDone: controller.close,
-          );
-      controller.onCancel = sub.cancel;
-    }, isBroadcast: true);
-    return _eventStream!;
+    _eventController ??= StreamController<NativeEvent>.broadcast(
+      onListen: _startPlatformEvents,
+      onCancel: _stopPlatformEvents,
+    );
+    return _eventController!.stream;
+  }
+
+  Future<void> _startPlatformEvents() async {
+    final gen = ++_listenGeneration;
+    final caps = await _invokeSafe<Map<Object?, Object?>>('getCapabilities');
+    final controller = _eventController;
+    if (caps == null ||
+        gen != _listenGeneration ||
+        controller == null ||
+        !controller.hasListener ||
+        controller.isClosed) {
+      return;
+    }
+    _platformEventSub = _events.receiveBroadcastStream().listen(
+      (event) {
+        if (event is Map<Object?, Object?>) {
+          final activeController = _eventController;
+          if (activeController != null && !activeController.isClosed) {
+            activeController.add(NativeEvent.fromMap(event));
+          }
+        }
+      },
+      onError: (_) {},
+      onDone: () {
+        _platformEventSub = null;
+      },
+    );
+  }
+
+  void _stopPlatformEvents() {
+    ++_listenGeneration;
+    final sub = _platformEventSub;
+    _platformEventSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+  }
+
+  @visibleForTesting
+  Future<void> resetEventStreamForTesting() async {
+    ++_listenGeneration;
+    final sub = _platformEventSub;
+    _platformEventSub = null;
+    if (sub != null) {
+      await sub.cancel();
+    }
+    final controller = _eventController;
+    _eventController = null;
+    if (controller != null && !controller.isClosed) {
+      await controller.close();
+    }
   }
 
   Future<T?> _invokeSafe<T>(
