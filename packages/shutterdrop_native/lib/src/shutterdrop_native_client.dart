@@ -427,6 +427,19 @@ class ShutterDropNative {
     return ok == true;
   }
 
+  Future<bool> blePairClassicCamera({
+    required String cameraName,
+    String? serverDeviceName,
+    Duration timeout = const Duration(seconds: 45),
+  }) async {
+    final ok = await _invokeSafe<bool>('blePairClassicCamera', {
+      'cameraName': cameraName,
+      if (serverDeviceName != null) 'serverDeviceName': serverDeviceName,
+      'timeoutMs': timeout.inMilliseconds,
+    });
+    return ok == true;
+  }
+
   // --- Lightweight Cache & Ledger Persistence ---
 
   Future<PickedTextFile?> pickTextFile({

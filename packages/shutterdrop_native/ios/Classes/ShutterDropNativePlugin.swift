@@ -208,6 +208,10 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
             // CoreBluetooth manages pairing/bonding automatically on encrypted GATT access.
             result(false)
 
+        case "blePairClassicCamera":
+            // iOS CoreBluetooth manages Classic/LE pairing automatically at OS level.
+            result(false)
+
         case "pickTextFile":
             documentPicker.pickTextFile(completion: result)
 

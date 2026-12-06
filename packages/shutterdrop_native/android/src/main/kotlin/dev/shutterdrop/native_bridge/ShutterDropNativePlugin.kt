@@ -221,6 +221,7 @@ class ShutterDropNativePlugin :
         wifiBinder.unbind()
         wifiBinder.unbindCellularInternet()
         bleManager.disconnect()
+        bleManager.cleanupClassicPairing()
         ioExecutor.shutdownNow()
     }
 
@@ -606,6 +607,19 @@ class ShutterDropNativePlugin :
             "bleCreateBond" -> {
                 val deviceId = call.argument<String>("deviceId") ?: ""
                 result.success(bleManager.createBond(deviceId))
+            }
+
+            "blePairClassicCamera" -> {
+                val cameraName = call.argument<String>("cameraName") ?: ""
+                val serverDeviceName = call.argument<String>("serverDeviceName")
+                val timeoutMs = call.argument<Number>("timeoutMs")?.toLong() ?: 45_000L
+                bleManager.pairClassicCamera(
+                    cameraName = cameraName,
+                    serverDeviceName = serverDeviceName,
+                    timeoutMs = timeoutMs,
+                ) { ok ->
+                    replyMain(result, ok)
+                }
             }
 
             "pickTextFile", "pickBinaryFile" -> {

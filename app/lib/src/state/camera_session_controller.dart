@@ -848,11 +848,26 @@ class CameraSessionController extends ChangeNotifier {
         _safeNotify();
 
         if (!ble.isConnected && saved?.bleDeviceId != null) {
-          await ble.connectByDeviceId(
-            saved!.bleDeviceId!,
-            deviceName: saved.bleDeviceName,
-            serviceUuid: profile.bleServiceUuid,
+          final freshDevice = await ble.scanForSavedCamera(
+            brand: brand,
+            saved: saved,
+            timeout: const Duration(seconds: 4),
           );
+          if (_isConnectCancelled(gen)) return false;
+
+          final targetDeviceId = freshDevice?.deviceId ?? saved!.bleDeviceId!;
+          final targetDeviceName = freshDevice?.name ?? saved!.bleDeviceName;
+          try {
+            await ble
+                .connectByDeviceId(
+                  targetDeviceId,
+                  deviceName: targetDeviceName,
+                  serviceUuid: profile.bleServiceUuid,
+                )
+                .timeout(const Duration(seconds: 12));
+          } catch (_) {
+            unawaited(ble.disconnect());
+          }
           if (_isConnectCancelled(gen)) return false;
         }
 

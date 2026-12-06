@@ -454,6 +454,13 @@ void main() {
       await ShutterDropNative.instance.bleCreateBond('AA:BB:CC:DD:EE:FF'),
       isFalse,
     );
+    expect(
+      await ShutterDropNative.instance.blePairClassicCamera(
+        cameraName: 'Z 5_8002847',
+        serverDeviceName: 'Z_5_8002847',
+      ),
+      isFalse,
+    );
 
     const channel = MethodChannel('dev.shutterdrop.app/camera');
     final recordedCalls = <MethodCall>[];
@@ -482,6 +489,8 @@ void main() {
         case 'bleEnableSubscription':
           return true;
         case 'bleCreateBond':
+          return true;
+        case 'blePairClassicCamera':
           return true;
         default:
           return null;
@@ -533,6 +542,14 @@ void main() {
       await ShutterDropNative.instance.bleCreateBond('AA:BB:CC:DD:EE:FF'),
       isTrue,
     );
+    expect(
+      await ShutterDropNative.instance.blePairClassicCamera(
+        cameraName: 'Z 5_8002847',
+        serverDeviceName: 'Z_5_8002847',
+        timeout: const Duration(seconds: 30),
+      ),
+      isTrue,
+    );
 
     expect(recordedCalls.map((c) => c.method), [
       'bindToCameraWifi',
@@ -544,6 +561,7 @@ void main() {
       'bleEnableSubscription',
       'bleEnableSubscription',
       'bleCreateBond',
+      'blePairClassicCamera',
     ]);
     expect(recordedCalls[0].arguments, {
       'ssid': 'Nikon_Z5_001',
@@ -568,6 +586,11 @@ void main() {
       'indication': false,
     });
     expect(recordedCalls[8].arguments, {'deviceId': 'AA:BB:CC:DD:EE:FF'});
+    expect(recordedCalls[9].arguments, {
+      'cameraName': 'Z 5_8002847',
+      'serverDeviceName': 'Z_5_8002847',
+      'timeoutMs': 30000,
+    });
   });
 
   group('ShutterDropNative.nativeEvents single EventChannel broadcast stream', () {

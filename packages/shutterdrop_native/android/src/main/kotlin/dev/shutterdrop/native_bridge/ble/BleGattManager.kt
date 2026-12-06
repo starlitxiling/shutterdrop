@@ -13,7 +13,10 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
@@ -24,6 +27,7 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 @SuppressLint("MissingPermission")
 class BleGattManager(
@@ -68,6 +72,7 @@ class BleGattManager(
         context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gattLock = Any()
+    private val classicLock = Any()
 
     private val discovered = ConcurrentHashMap<String, BluetoothDevice>()
     private val characteristics = ConcurrentHashMap<String, BluetoothGattCharacteristic>()
@@ -86,6 +91,12 @@ class BleGattManager(
 
     @Volatile
     private var activeScanServiceUuid: String? = null
+
+    private var classicPairReceiver: BroadcastReceiver? = null
+    private var classicPairTimeout: Runnable? = null
+    private var classicPairCallback: ((Boolean) -> Unit)? = null
+    private var classicPairDone: AtomicBoolean? = null
+    private var bondingClassicAddress: String? = null
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -658,6 +669,7 @@ class BleGattManager(
     }
 
     fun disconnect() {
+        cleanupClassicPairing()
         val gattToClose: BluetoothGatt?
         val pendingConnect: ((Boolean) -> Unit)?
         val cancelledOps: List<GattOp>
@@ -712,6 +724,404 @@ class BleGattManager(
             false
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun pairClassicCamera(
+        cameraName: String,
+        serverDeviceName: String?,
+        timeoutMs: Long = 45_000L,
+        onResult: (Boolean) -> Unit,
+    ) {
+        val btAdapter = adapter
+        if (btAdapter == null || !hasBleConnectPermission() || !hasBleScanPermission()) {
+            onResult(false)
+            return
+        }
+        val enabled = try {
+            btAdapter.isEnabled
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+        if (!enabled) {
+            onResult(false)
+            return
+        }
+        if (cameraName.isBlank() && serverDeviceName.isNullOrBlank()) {
+            onResult(false)
+            return
+        }
+
+        val localAdapterName = try {
+            btAdapter.name?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+
+        // 1. Short-circuit if an already-bonded Classic/Dual device matches the camera.
+        val bonded = try {
+            btAdapter.bondedDevices.orEmpty()
+        } catch (_: SecurityException) {
+            emptySet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+        for (dev in bonded) {
+            val devType = try {
+                dev.type
+            } catch (_: SecurityException) {
+                BluetoothDevice.DEVICE_TYPE_UNKNOWN
+            }
+            if (devType != BluetoothDevice.DEVICE_TYPE_CLASSIC &&
+                devType != BluetoothDevice.DEVICE_TYPE_DUAL
+            ) {
+                continue
+            }
+            val devName = try {
+                dev.name?.trim()
+            } catch (_: SecurityException) {
+                null
+            } ?: continue
+            if (devName.isEmpty() ||
+                (localAdapterName != null && devName.equals(localAdapterName, ignoreCase = true))
+            ) {
+                continue
+            }
+            if (classicNamesMatch(devName, cameraName, serverDeviceName)) {
+                emitGattLog(
+                    "INFO",
+                    "",
+                    ByteArray(0),
+                    "Classic BT already bonded with $devName (${dev.address})",
+                )
+                onResult(true)
+                return
+            }
+        }
+
+        // 2. Clean up any prior classic pairing attempt and stop LE scanning so BR/EDR inquiry succeeds.
+        cleanupClassicPairing()
+        stopScan()
+        try {
+            if (btAdapter.isDiscovering) {
+                btAdapter.cancelDiscovery()
+            }
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
+        }
+
+        val done = AtomicBoolean(false)
+
+        fun completeClassic(success: Boolean) {
+            if (!done.compareAndSet(false, true)) return
+            val receiverToUnregister: BroadcastReceiver?
+            val timeoutToCancel: Runnable?
+            val callbackToInvoke: ((Boolean) -> Unit)?
+            synchronized(classicLock) {
+                receiverToUnregister = classicPairReceiver
+                classicPairReceiver = null
+                timeoutToCancel = classicPairTimeout
+                classicPairTimeout = null
+                callbackToInvoke = classicPairCallback
+                classicPairCallback = null
+                if (classicPairDone === done) {
+                    classicPairDone = null
+                }
+                bondingClassicAddress = null
+            }
+            timeoutToCancel?.let { mainHandler.removeCallbacks(it) }
+            if (receiverToUnregister != null) {
+                try {
+                    context.unregisterReceiver(receiverToUnregister)
+                } catch (_: IllegalArgumentException) {
+                } catch (_: Exception) {
+                }
+            }
+            if (hasBleScanPermission()) {
+                try {
+                    if (btAdapter.isDiscovering) {
+                        btAdapter.cancelDiscovery()
+                    }
+                } catch (_: SecurityException) {
+                } catch (_: Exception) {
+                }
+            }
+            callbackToInvoke?.invoke(success)
+        }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent == null || done.get()) return
+                when (intent.action) {
+                    BluetoothDevice.ACTION_FOUND -> {
+                        val alreadyBonding = synchronized(classicLock) {
+                            bondingClassicAddress != null
+                        }
+                        if (alreadyBonding) return
+                        val found = extractBluetoothDevice(intent) ?: return
+                        val foundType = try {
+                            found.type
+                        } catch (_: SecurityException) {
+                            BluetoothDevice.DEVICE_TYPE_UNKNOWN
+                        }
+                        if (foundType == BluetoothDevice.DEVICE_TYPE_LE) {
+                            return
+                        }
+                        val foundName = try {
+                            found.name?.trim()?.takeIf { it.isNotEmpty() }
+                        } catch (_: SecurityException) {
+                            null
+                        } ?: intent.getStringExtra(BluetoothDevice.EXTRA_NAME)
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: return
+                        if (localAdapterName != null &&
+                            foundName.equals(localAdapterName, ignoreCase = true)
+                        ) {
+                            return
+                        }
+                        if (!classicNamesMatch(foundName, cameraName, serverDeviceName)) {
+                            return
+                        }
+
+                        if (hasBleScanPermission()) {
+                            try {
+                                btAdapter.cancelDiscovery()
+                            } catch (_: SecurityException) {
+                            } catch (_: Exception) {
+                            }
+                        }
+
+                        val currentBondState = try {
+                            found.bondState
+                        } catch (_: SecurityException) {
+                            BluetoothDevice.BOND_NONE
+                        }
+                        if (currentBondState == BluetoothDevice.BOND_BONDED) {
+                            emitGattLog(
+                                "INFO",
+                                "",
+                                ByteArray(0),
+                                "Classic BT found already-bonded $foundName (${found.address})",
+                            )
+                            completeClassic(true)
+                            return
+                        }
+
+                        val addr = found.address?.uppercase()
+                        synchronized(classicLock) {
+                            bondingClassicAddress = addr
+                        }
+                        emitGattLog(
+                            "INFO",
+                            "",
+                            ByteArray(0),
+                            "Classic BT found $foundName (${found.address}); initiating createBond()",
+                        )
+                        if (currentBondState != BluetoothDevice.BOND_BONDING) {
+                            val bondStarted = try {
+                                found.createBond()
+                            } catch (_: SecurityException) {
+                                false
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (!bondStarted) {
+                                emitGattLog(
+                                    "ERR",
+                                    "",
+                                    ByteArray(0),
+                                    "Classic BT createBond() returned false for ${found.address}",
+                                )
+                                completeClassic(false)
+                            }
+                        }
+                    }
+
+                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                        val shouldRestart = synchronized(classicLock) {
+                            !done.get() && bondingClassicAddress == null
+                        }
+                        if (!shouldRestart) return
+                        val adapterStillOn = try {
+                            btAdapter.isEnabled
+                        } catch (_: SecurityException) {
+                            false
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!adapterStillOn) {
+                            completeClassic(false)
+                            return
+                        }
+                        emitGattLog(
+                            "INFO",
+                            "",
+                            ByteArray(0),
+                            "Classic BT discovery finished without match; restarting discovery",
+                        )
+                        val restarted = try {
+                            btAdapter.startDiscovery()
+                        } catch (_: SecurityException) {
+                            false
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!restarted) {
+                            completeClassic(false)
+                        }
+                    }
+
+                    BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                        val targetAddr = synchronized(classicLock) { bondingClassicAddress } ?: return
+                        val device = extractBluetoothDevice(intent) ?: return
+                        if (!device.address.equals(targetAddr, ignoreCase = true)) {
+                            return
+                        }
+                        val bondState = intent.getIntExtra(
+                            BluetoothDevice.EXTRA_BOND_STATE,
+                            BluetoothDevice.ERROR,
+                        )
+                        val prevState = intent.getIntExtra(
+                            BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE,
+                            BluetoothDevice.ERROR,
+                        )
+                        when (bondState) {
+                            BluetoothDevice.BOND_BONDED -> {
+                                emitGattLog(
+                                    "INFO",
+                                    "",
+                                    ByteArray(0),
+                                    "Classic BT bonded with ${device.address}",
+                                )
+                                completeClassic(true)
+                            }
+                            BluetoothDevice.BOND_NONE -> {
+                                if (prevState == BluetoothDevice.BOND_BONDING) {
+                                    emitGattLog(
+                                        "ERR",
+                                        "",
+                                        ByteArray(0),
+                                        "Classic BT bond failed/rejected for ${device.address}",
+                                    )
+                                    completeClassic(false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val clampedTimeoutMs = timeoutMs.coerceAtLeast(1_000L)
+        val timeoutRunnable = Runnable {
+            emitGattLog(
+                "ERR",
+                "",
+                ByteArray(0),
+                "Classic BT pairing timed out after ${clampedTimeoutMs}ms",
+            )
+            completeClassic(false)
+        }
+
+        synchronized(classicLock) {
+            classicPairReceiver = receiver
+            classicPairTimeout = timeoutRunnable
+            classicPairCallback = onResult
+            classicPairDone = done
+            bondingClassicAddress = null
+        }
+
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        }
+        try {
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+        } catch (_: Exception) {
+            completeClassic(false)
+            return
+        }
+
+        mainHandler.postDelayed(timeoutRunnable, clampedTimeoutMs)
+
+        emitGattLog(
+            "INFO",
+            "",
+            ByteArray(0),
+            "Starting Classic BT discovery for $cameraName" +
+                if (!serverDeviceName.isNullOrBlank()) " / $serverDeviceName" else "",
+        )
+        val discoveryStarted = try {
+            btAdapter.startDiscovery()
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+        if (!discoveryStarted) {
+            emitGattLog(
+                "ERR",
+                "",
+                ByteArray(0),
+                "Classic BT startDiscovery() failed",
+            )
+            completeClassic(false)
+        }
+    }
+
+    fun cleanupClassicPairing() {
+        val receiverToUnregister: BroadcastReceiver?
+        val timeoutToCancel: Runnable?
+        val callbackToFail: ((Boolean) -> Unit)?
+        synchronized(classicLock) {
+            val done = classicPairDone
+            val shouldFailCallback = done?.compareAndSet(false, true) ?: false
+            receiverToUnregister = classicPairReceiver
+            classicPairReceiver = null
+            timeoutToCancel = classicPairTimeout
+            classicPairTimeout = null
+            callbackToFail = if (shouldFailCallback) classicPairCallback else null
+            classicPairCallback = null
+            classicPairDone = null
+            bondingClassicAddress = null
+        }
+        timeoutToCancel?.let { mainHandler.removeCallbacks(it) }
+        if (receiverToUnregister != null) {
+            try {
+                context.unregisterReceiver(receiverToUnregister)
+            } catch (_: IllegalArgumentException) {
+            } catch (_: Exception) {
+            }
+        }
+        if (hasBleScanPermission()) {
+            try {
+                if (adapter?.isDiscovering == true) {
+                    adapter?.cancelDiscovery()
+                }
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {
+            }
+        }
+        callbackToFail?.invoke(false)
+    }
+
+    private fun extractBluetoothDevice(intent: Intent): BluetoothDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
         }
     }
 
@@ -1284,6 +1694,25 @@ class BleGattManager(
         private const val PREFERRED_MTU = 185
         private const val GATT_OP_TIMEOUT_MS = 5_000L
         private const val MTU_NEGOTIATION_TIMEOUT_MS = 3_000L
+
+        private fun normalizeClassicName(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            return raw.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+        }
+
+        fun classicNamesMatch(candidate: String?, targetA: String?, targetB: String?): Boolean {
+            val normCandidate = normalizeClassicName(candidate)
+            if (normCandidate.isEmpty()) return false
+            val targets = listOfNotNull(targetA, targetB)
+                .map(::normalizeClassicName)
+                .filter { it.isNotEmpty() }
+            if (targets.isEmpty()) return false
+            return targets.any { target ->
+                if (normCandidate == target) return@any true
+                val minLen = minOf(normCandidate.length, target.length)
+                minLen >= 6 && (normCandidate.contains(target) || target.contains(normCandidate))
+            }
+        }
 
         internal fun isSonyCameraManufacturerData(bytes: ByteArray?): Boolean {
             return bytes != null &&
