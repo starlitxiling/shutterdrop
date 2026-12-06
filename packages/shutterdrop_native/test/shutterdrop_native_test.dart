@@ -739,5 +739,50 @@ void main() {
       expect(listenCount, 0);
       expect(cancelCount, 0);
     });
+
+    test('rapid listen->cancel->listen while getCapabilities is pending results in single listen', () async {
+      pendingCapabilities = Completer<Map<String, Object?>?>();
+      final events = <NativeEvent>[];
+
+      final sub1 = ShutterDropNative.instance.nativeEvents.listen((_) {});
+      await sub1.cancel();
+      final sub2 = ShutterDropNative.instance.nativeEvents.listen(events.add);
+
+      pendingCapabilities!.complete(<String, Object?>{
+        'platform': 'android',
+        'supportsBleGatt': true,
+      });
+      await pumpEventQueue();
+
+      expect(listenCount, 1);
+      expect(cancelCount, 0);
+
+      await emitPlatformEvent({
+        'type': 'ble_device_found',
+        'deviceId': 'AA:BB:CC:DD:EE:01',
+      });
+      await pumpEventQueue();
+      expect(events.map((e) => e.type), ['ble_device_found']);
+
+      await sub2.cancel();
+    });
+
+    test('getCapabilities PlatformException is caught gracefully without leaking listen', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        if (call.method == 'getCapabilities') {
+          throw PlatformException(code: 'unavailable', message: 'boom');
+        }
+        return null;
+      });
+
+      final sub = ShutterDropNative.instance.nativeEvents.listen((_) {});
+      await pumpEventQueue();
+
+      expect(listenCount, 0);
+      expect(cancelCount, 0);
+
+      await sub.cancel();
+    });
   });
 }

@@ -15,6 +15,7 @@ class ShutterDropNative {
 
   StreamController<NativeEvent>? _eventController;
   StreamSubscription<Object?>? _platformEventSub;
+  Future<void>? _pendingCancel;
   int _listenGeneration = 0;
 
   Stream<NativeEvent> get nativeEvents {
@@ -30,7 +31,18 @@ class ShutterDropNative {
 
   Future<void> _startPlatformEvents() async {
     final gen = ++_listenGeneration;
-    final caps = await _invokeSafe<Map<Object?, Object?>>('getCapabilities');
+    final pendingCancel = _pendingCancel;
+    if (pendingCancel != null) {
+      await pendingCancel;
+      if (gen != _listenGeneration) return;
+    }
+    final Map<Object?, Object?>? caps;
+    try {
+      caps = await _invokeSafe<Map<Object?, Object?>>('getCapabilities');
+    } on Object catch (e) {
+      debugPrint('ShutterDropNative nativeEvents init failed: $e');
+      return;
+    }
     final controller = _eventController;
     if (caps == null ||
         gen != _listenGeneration ||
@@ -48,7 +60,9 @@ class ShutterDropNative {
           }
         }
       },
-      onError: (_) {},
+      onError: (Object error) {
+        debugPrint('ShutterDropNative nativeEvents error: $error');
+      },
       onDone: () {
         _platformEventSub = null;
       },
@@ -60,13 +74,26 @@ class ShutterDropNative {
     final sub = _platformEventSub;
     _platformEventSub = null;
     if (sub != null) {
-      unawaited(sub.cancel());
+      final cancelFuture = sub.cancel().catchError((Object _) {});
+      _pendingCancel = cancelFuture;
+      unawaited(
+        cancelFuture.whenComplete(() {
+          if (identical(_pendingCancel, cancelFuture)) {
+            _pendingCancel = null;
+          }
+        }),
+      );
     }
   }
 
   @visibleForTesting
   Future<void> resetEventStreamForTesting() async {
     ++_listenGeneration;
+    final pending = _pendingCancel;
+    _pendingCancel = null;
+    if (pending != null) {
+      await pending;
+    }
     final sub = _platformEventSub;
     _platformEventSub = null;
     if (sub != null) {
