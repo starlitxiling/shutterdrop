@@ -83,4 +83,14 @@ class BleGattManagerTest {
             ),
         )
     }
+
+    @Test
+    fun `isGenericCameraLabel detects placeholder brand names only`() {
+        assertTrue(BleGattManager.isGenericCameraLabel("Nikon Camera"))
+        assertTrue(BleGattManager.isGenericCameraLabel(" sony camera "))
+        assertTrue(BleGattManager.isGenericCameraLabel("Canon Camera"))
+        assertFalse(BleGattManager.isGenericCameraLabel("Z_5_8002847"))
+        assertFalse(BleGattManager.isGenericCameraLabel("NIKON Z 5"))
+        assertFalse(BleGattManager.isGenericCameraLabel(null))
+    }
 }

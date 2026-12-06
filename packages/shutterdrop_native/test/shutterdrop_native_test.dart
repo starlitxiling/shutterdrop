@@ -455,6 +455,14 @@ void main() {
       isFalse,
     );
     expect(
+      await ShutterDropNative.instance.bleHasClassicCameraBond(
+        cameraName: 'Z 5_8002847',
+        serverDeviceName: 'Z_5_8002847',
+        fallbackName: 'Z_5_8002847',
+      ),
+      isFalse,
+    );
+    expect(
       await ShutterDropNative.instance.blePairClassicCamera(
         cameraName: 'Z 5_8002847',
         serverDeviceName: 'Z_5_8002847',
@@ -489,6 +497,8 @@ void main() {
         case 'bleEnableSubscription':
           return true;
         case 'bleCreateBond':
+          return true;
+        case 'bleHasClassicCameraBond':
           return true;
         case 'blePairClassicCamera':
           return true;
@@ -543,6 +553,14 @@ void main() {
       isTrue,
     );
     expect(
+      await ShutterDropNative.instance.bleHasClassicCameraBond(
+        cameraName: 'Z 5_8002847',
+        serverDeviceName: 'Z_5_8002847',
+        fallbackName: 'Z_5_8002847',
+      ),
+      isTrue,
+    );
+    expect(
       await ShutterDropNative.instance.blePairClassicCamera(
         cameraName: 'Z 5_8002847',
         serverDeviceName: 'Z_5_8002847',
@@ -561,6 +579,7 @@ void main() {
       'bleEnableSubscription',
       'bleEnableSubscription',
       'bleCreateBond',
+      'bleHasClassicCameraBond',
       'blePairClassicCamera',
     ]);
     expect(recordedCalls[0].arguments, {
@@ -587,6 +606,11 @@ void main() {
     });
     expect(recordedCalls[8].arguments, {'deviceId': 'AA:BB:CC:DD:EE:FF'});
     expect(recordedCalls[9].arguments, {
+      'cameraName': 'Z 5_8002847',
+      'serverDeviceName': 'Z_5_8002847',
+      'fallbackName': 'Z_5_8002847',
+    });
+    expect(recordedCalls[10].arguments, {
       'cameraName': 'Z 5_8002847',
       'serverDeviceName': 'Z_5_8002847',
       'timeoutMs': 30000,

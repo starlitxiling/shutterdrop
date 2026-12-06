@@ -609,6 +609,19 @@ class ShutterDropNativePlugin :
                 result.success(bleManager.createBond(deviceId))
             }
 
+            "bleHasClassicCameraBond" -> {
+                val cameraName = call.argument<String>("cameraName") ?: ""
+                val serverDeviceName = call.argument<String>("serverDeviceName")
+                val fallbackName = call.argument<String>("fallbackName")
+                result.success(
+                    bleManager.hasClassicCameraBond(
+                        cameraName = cameraName,
+                        serverDeviceName = serverDeviceName,
+                        fallbackName = fallbackName,
+                    ),
+                )
+            }
+
             "blePairClassicCamera" -> {
                 val cameraName = call.argument<String>("cameraName") ?: ""
                 val serverDeviceName = call.argument<String>("serverDeviceName")

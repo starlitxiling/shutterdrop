@@ -321,6 +321,15 @@ class CameraSessionController extends ChangeNotifier {
         ((existing != null && existing.displayName.trim().isNotEmpty)
             ? existing.displayName
             : brand.displayName);
+    final rawBleName = ble?.connectedDeviceName?.trim();
+    final existingBleName = existing?.bleDeviceName?.trim();
+    final preservedBleName = (rawBleName != null &&
+            rawBleName.isNotEmpty &&
+            !BleGpsController.isGenericCameraLabel(rawBleName))
+        ? rawBleName
+        : ((existingBleName != null && existingBleName.isNotEmpty)
+            ? existingBleName
+            : rawBleName);
     await _savedCameras.rememberCamera(
       SavedCameraProfile(
         brand: brand,
@@ -330,7 +339,7 @@ class CameraSessionController extends ChangeNotifier {
         lastGatewayHost: resolvedHost,
         wifiBssid: SavedCameraProfile.normalizeWifiBssid(wifiBssid),
         bleDeviceId: ble?.connectedDeviceId,
-        bleDeviceName: ble?.connectedDeviceName,
+        bleDeviceName: preservedBleName,
         bleClientDeviceId: existing?.bleClientDeviceId,
         bleClientNonce: existing?.bleClientNonce,
         lastConnectedAt: DateTime.now(),
@@ -419,7 +428,14 @@ class CameraSessionController extends ChangeNotifier {
     if (cleanId.isEmpty || brand == CameraBrand.generic) return;
     await _ensureSavedCamerasLoaded();
     final existing = _savedCameras.forBrand(brand);
-    final cleanName = deviceName.trim().isNotEmpty ? deviceName.trim() : cleanId;
+    final rawName = deviceName.trim();
+    final existingBleName = existing?.bleDeviceName?.trim();
+    final cleanName = (rawName.isNotEmpty &&
+            !BleGpsController.isGenericCameraLabel(rawName))
+        ? rawName
+        : ((existingBleName != null && existingBleName.isNotEmpty)
+            ? existingBleName
+            : (rawName.isNotEmpty ? rawName : cleanId));
     if (existing?.bleDeviceId == cleanId && existing?.bleDeviceName == cleanName) {
       return;
     }
@@ -847,27 +863,16 @@ class CameraSessionController extends ChangeNotifier {
         _wakeupPhase = WakeupPhase.bleWaking;
         _safeNotify();
 
-        if (!ble.isConnected && saved?.bleDeviceId != null) {
-          final freshDevice = await ble.scanForSavedCamera(
+        if (!ble.isConnected && saved != null && saved.hasBleDevice) {
+          await _reconnectSavedBle(
             brand: brand,
+            ble: ble,
             saved: saved,
-            timeout: const Duration(seconds: 4),
+            serviceUuid: profile.bleServiceUuid,
+            scanTimeout: const Duration(seconds: 4),
+            connectTimeout: const Duration(seconds: 12),
+            generation: gen,
           );
-          if (_isConnectCancelled(gen)) return false;
-
-          final targetDeviceId = freshDevice?.deviceId ?? saved!.bleDeviceId!;
-          final targetDeviceName = freshDevice?.name ?? saved!.bleDeviceName;
-          try {
-            await ble
-                .connectByDeviceId(
-                  targetDeviceId,
-                  deviceName: targetDeviceName,
-                  serviceUuid: profile.bleServiceUuid,
-                )
-                .timeout(const Duration(seconds: 12));
-          } catch (_) {
-            unawaited(ble.disconnect());
-          }
           if (_isConnectCancelled(gen)) return false;
         }
 
@@ -1626,16 +1631,21 @@ class CameraSessionController extends ChangeNotifier {
       final gen = ++_connectGeneration;
       _lastWifiProbeError = null;
 
-      // Step 1: If BLE is not connected, attempt to reconnect remembered BLE ID first.
-      if (!ble.isConnected && (saved?.hasBleDevice ?? false)) {
+      // Step 1: If BLE is not connected, scan for fresh RPA and reconnect saved BLE camera.
+      if (!ble.isConnected && saved != null && saved.hasBleDevice) {
         _wakeupStatusMessage =
-            '正在重连已保存的蓝牙相机（${saved!.bleDeviceName ?? saved.bleDeviceId}）…';
+            '正在重连已保存的蓝牙相机（${saved.bleDeviceName ?? saved.bleDeviceId}）…';
         notifyListeners();
-        await ble.connectByDeviceId(
-          saved.bleDeviceId!,
-          deviceName: saved.bleDeviceName,
+        await _reconnectSavedBle(
+          brand: brand,
+          ble: ble,
+          saved: saved,
           serviceUuid: profile.bleServiceUuid,
+          scanTimeout: const Duration(seconds: 4),
+          connectTimeout: const Duration(seconds: 12),
+          generation: gen,
         );
+        if (_isConnectCancelled(gen)) return false;
       }
 
       // Step 2: Run brand-verified BLE Wi-Fi wakeup honestly.
@@ -1862,6 +1872,56 @@ class CameraSessionController extends ChangeNotifier {
   /// Cuts the Wi-Fi link after finishing a transfer; sends a real BLE sleep
   /// signal only when BLE is connected and verified for the brand, otherwise
   /// honestly reports that Wi-Fi is disconnected and the camera will auto-sleep.
+  Future<bool> _reconnectSavedBle({
+    required CameraBrand brand,
+    required BleGpsController ble,
+    required SavedCameraProfile saved,
+    required String serviceUuid,
+    Duration scanTimeout = const Duration(seconds: 4),
+    Duration connectTimeout = const Duration(seconds: 12),
+    int? generation,
+  }) async {
+    if (ble.isConnected) return true;
+    final cachedId = saved.bleDeviceId?.trim();
+    if (cachedId == null || cachedId.isEmpty) return false;
+
+    final freshDevice = await ble.scanForSavedCamera(
+      brand: brand,
+      saved: saved,
+      timeout: scanTimeout,
+    );
+    if (generation != null && _isConnectCancelled(generation)) {
+      return false;
+    }
+
+    final targetDeviceId = freshDevice?.deviceId ?? cachedId;
+    final rawFreshName = freshDevice?.name.trim();
+    final savedName = saved.bleDeviceName?.trim();
+    final targetDeviceName = (rawFreshName != null &&
+            rawFreshName.isNotEmpty &&
+            !BleGpsController.isGenericCameraLabel(rawFreshName))
+        ? rawFreshName
+        : ((savedName != null && savedName.isNotEmpty)
+            ? savedName
+            : rawFreshName);
+
+    try {
+      return await ble
+          .connectByDeviceId(
+            targetDeviceId,
+            deviceName: targetDeviceName,
+            serviceUuid: serviceUuid,
+          )
+          .timeout(connectTimeout);
+    } catch (e, st) {
+      debugPrint(
+        'CameraSessionController._reconnectSavedBle($brand, $targetDeviceId) failed: $e\n$st',
+      );
+      unawaited(ble.disconnect());
+      return false;
+    }
+  }
+
   Future<void> sleepBackAndDisconnect({BleGpsController? ble}) async {
     final brand = activeBrand;
     final profile = PowerOffWakeupCatalog.forBrand(brand);
@@ -1871,19 +1931,14 @@ class CameraSessionController extends ChangeNotifier {
       if (!ble.isConnected) {
         final saved = _savedCameras.forBrand(brand);
         if (saved != null && saved.hasBleDevice) {
-          try {
-            await ble
-                .connectByDeviceId(
-                  saved.bleDeviceId!,
-                  deviceName: saved.bleDeviceName,
-                  serviceUuid: profile.bleServiceUuid,
-                )
-                .timeout(const Duration(seconds: 4));
-          } catch (_) {
-            // Brief reconnect failed; release any half-open GATT session and
-            // report honestly below.
-            unawaited(ble.disconnect());
-          }
+          await _reconnectSavedBle(
+            brand: brand,
+            ble: ble,
+            saved: saved,
+            serviceUuid: profile.bleServiceUuid,
+            scanTimeout: const Duration(seconds: 2),
+            connectTimeout: const Duration(seconds: 4),
+          );
         }
       }
       if (ble.isConnected) {

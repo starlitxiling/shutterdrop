@@ -427,6 +427,19 @@ class ShutterDropNative {
     return ok == true;
   }
 
+  Future<bool> bleHasClassicCameraBond({
+    required String cameraName,
+    String? serverDeviceName,
+    String? fallbackName,
+  }) async {
+    final ok = await _invokeSafe<bool>('bleHasClassicCameraBond', {
+      'cameraName': cameraName,
+      if (serverDeviceName != null) 'serverDeviceName': serverDeviceName,
+      if (fallbackName != null) 'fallbackName': fallbackName,
+    });
+    return ok == true;
+  }
+
   Future<bool> blePairClassicCamera({
     required String cameraName,
     String? serverDeviceName,

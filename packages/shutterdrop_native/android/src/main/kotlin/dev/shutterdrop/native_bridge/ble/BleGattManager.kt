@@ -158,7 +158,10 @@ class BleGattManager(
                 return
             }
 
-            val isBonded = isDeviceBonded(device)
+            var isBonded = isDeviceBonded(device)
+            if (isCamera && !isBonded && rawName != null && hasClassicCameraBond(rawName, null)) {
+                isBonded = true
+            }
             discovered[address] = device
             discovered[address.uppercase()] = device
             val payload = mutableMapOf<String, Any?>(
@@ -727,6 +730,74 @@ class BleGattManager(
         }
     }
 
+    fun hasClassicCameraBond(
+        cameraName: String,
+        serverDeviceName: String?,
+        fallbackName: String? = null,
+    ): Boolean {
+        if (!hasBleConnectPermission()) return false
+        val btAdapter = adapter ?: return false
+        val localAdapterName = try {
+            btAdapter.name?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+        return findBondedClassicDevice(
+            btAdapter = btAdapter,
+            localAdapterName = localAdapterName,
+            cameraName,
+            serverDeviceName,
+            fallbackName,
+        ) != null
+    }
+
+    private fun findBondedClassicDevice(
+        btAdapter: BluetoothAdapter,
+        localAdapterName: String?,
+        vararg candidateTargets: String?,
+    ): BluetoothDevice? {
+        val targets = candidateTargets
+            .mapNotNull { it?.trim() }
+            .filter { it.isNotEmpty() && !isGenericCameraLabel(it) }
+        if (targets.isEmpty()) return null
+
+        val bonded = try {
+            btAdapter.bondedDevices.orEmpty()
+        } catch (_: SecurityException) {
+            emptySet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+        for (dev in bonded) {
+            val devType = try {
+                dev.type
+            } catch (_: SecurityException) {
+                BluetoothDevice.DEVICE_TYPE_UNKNOWN
+            }
+            if (devType != BluetoothDevice.DEVICE_TYPE_CLASSIC &&
+                devType != BluetoothDevice.DEVICE_TYPE_DUAL
+            ) {
+                continue
+            }
+            val devName = try {
+                dev.name?.trim()
+            } catch (_: SecurityException) {
+                null
+            } ?: continue
+            if (devName.isEmpty() ||
+                (localAdapterName != null && devName.equals(localAdapterName, ignoreCase = true))
+            ) {
+                continue
+            }
+            if (targets.any { target -> classicNamesMatch(devName, target, null) }) {
+                return dev
+            }
+        }
+        return null
+    }
+
     fun pairClassicCamera(
         cameraName: String,
         serverDeviceName: String?,
@@ -763,44 +834,26 @@ class BleGattManager(
         }
 
         // 1. Short-circuit if an already-bonded Classic/Dual device matches the camera.
-        val bonded = try {
-            btAdapter.bondedDevices.orEmpty()
-        } catch (_: SecurityException) {
-            emptySet()
-        } catch (_: Exception) {
-            emptySet()
-        }
-        for (dev in bonded) {
-            val devType = try {
-                dev.type
-            } catch (_: SecurityException) {
-                BluetoothDevice.DEVICE_TYPE_UNKNOWN
-            }
-            if (devType != BluetoothDevice.DEVICE_TYPE_CLASSIC &&
-                devType != BluetoothDevice.DEVICE_TYPE_DUAL
-            ) {
-                continue
-            }
-            val devName = try {
-                dev.name?.trim()
+        val existingBonded = findBondedClassicDevice(
+            btAdapter = btAdapter,
+            localAdapterName = localAdapterName,
+            cameraName,
+            serverDeviceName,
+        )
+        if (existingBonded != null) {
+            val bondedName = try {
+                existingBonded.name?.trim()
             } catch (_: SecurityException) {
                 null
-            } ?: continue
-            if (devName.isEmpty() ||
-                (localAdapterName != null && devName.equals(localAdapterName, ignoreCase = true))
-            ) {
-                continue
-            }
-            if (classicNamesMatch(devName, cameraName, serverDeviceName)) {
-                emitGattLog(
-                    "INFO",
-                    "",
-                    ByteArray(0),
-                    "Classic BT already bonded with $devName (${dev.address})",
-                )
-                onResult(true)
-                return
-            }
+            } ?: cameraName
+            emitGattLog(
+                "INFO",
+                "",
+                ByteArray(0),
+                "Classic BT already bonded with $bondedName (${existingBonded.address})",
+            )
+            onResult(true)
+            return
         }
 
         // 2. Clean up any prior classic pairing attempt and stop LE scanning so BR/EDR inquiry succeeds.
@@ -857,7 +910,8 @@ class BleGattManager(
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent == null || done.get()) return
                 when (intent.action) {
-                    BluetoothDevice.ACTION_FOUND -> {
+                    BluetoothDevice.ACTION_FOUND,
+                    BluetoothDevice.ACTION_NAME_CHANGED -> {
                         val alreadyBonding = synchronized(classicLock) {
                             bondingClassicAddress != null
                         }
@@ -1038,6 +1092,7 @@ class BleGattManager(
 
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothDevice.ACTION_NAME_CHANGED)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         }
@@ -1046,7 +1101,7 @@ class BleGattManager(
                 context,
                 receiver,
                 filter,
-                ContextCompat.RECEIVER_EXPORTED,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         } catch (_: Exception) {
             completeClassic(false)
@@ -1698,6 +1753,13 @@ class BleGattManager(
         private fun normalizeClassicName(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
             return raw.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+        }
+
+        internal fun isGenericCameraLabel(name: String?): Boolean {
+            val lower = name?.trim()?.lowercase() ?: return false
+            return lower == "nikon camera" ||
+                lower == "sony camera" ||
+                lower == "canon camera"
         }
 
         fun classicNamesMatch(candidate: String?, targetA: String?, targetB: String?): Boolean {

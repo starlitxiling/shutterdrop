@@ -704,12 +704,25 @@ class BleGpsController extends ChangeNotifier {
     return out;
   }
 
+  static String? _preserveRealName(String? primary, String? fallback) {
+    final p = primary?.trim();
+    if (p != null && p.isNotEmpty && !isGenericCameraLabel(p)) {
+      return p;
+    }
+    final f = fallback?.trim();
+    if (f != null && f.isNotEmpty && !isGenericCameraLabel(f)) {
+      return f;
+    }
+    return (p != null && p.isNotEmpty) ? p : f;
+  }
+
   Future<void> _persistNikonIdentity({
     required int clientDeviceId,
     required int clientNonce,
     String? cameraSerial,
     String? wifiSsid,
     String? wifiPassphrase,
+    String? serverDeviceName,
   }) async {
     final store = _savedCameras;
     if (store == null) return;
@@ -717,6 +730,10 @@ class BleGpsController extends ChangeNotifier {
       await store.load();
     }
     final existing = store.forBrand(CameraBrand.nikon);
+    final resolvedBleName = _preserveRealName(
+      serverDeviceName,
+      _preserveRealName(_connectedDeviceName, existing?.bleDeviceName),
+    );
     await store.rememberCamera(
       SavedCameraProfile(
         brand: CameraBrand.nikon,
@@ -734,7 +751,7 @@ class BleGpsController extends ChangeNotifier {
             PowerOffWakeupCatalog.nikon.defaultGatewayHost,
         wifiBssid: existing?.wifiBssid,
         bleDeviceId: _connectedDeviceId ?? existing?.bleDeviceId,
-        bleDeviceName: _connectedDeviceName ?? existing?.bleDeviceName,
+        bleDeviceName: resolvedBleName,
         bleClientDeviceId: clientDeviceId,
         bleClientNonce: clientNonce,
         lastConnectedAt: DateTime.now(),
@@ -905,6 +922,12 @@ class BleGpsController extends ChangeNotifier {
       // Best-effort read of 00002003 SERVER_DEVICE_NAME; non-fatal if unavailable.
     }
 
+    if (serverDeviceName != null &&
+        !isGenericCameraLabel(serverDeviceName) &&
+        isGenericCameraLabel(_connectedDeviceName)) {
+      _connectedDeviceName = serverDeviceName;
+    }
+
     _nikonAuthenticatedDeviceId = _connectedDeviceId;
     if (effectiveStore != null) {
       _savedCameras = effectiveStore;
@@ -914,6 +937,7 @@ class BleGpsController extends ChangeNotifier {
         cameraSerial: stage4.cameraSerial,
         wifiSsid: decryptedConfig?.ssid,
         wifiPassphrase: decryptedConfig?.passphrase,
+        serverDeviceName: serverDeviceName,
       );
     }
 
@@ -957,6 +981,11 @@ class BleGpsController extends ChangeNotifier {
         deviceId: device.deviceId,
         deviceName: device.name,
       );
+      final existingSavedName =
+          _savedCameras?.forBrand(inferredBrand)?.bleDeviceName;
+      _connectedDeviceName =
+          _preserveRealName(device.name, existingSavedName) ?? device.name;
+
       if (inferredBrand == CameraBrand.nikon) {
         var authSucceeded = false;
         int? authClientDeviceId;
@@ -975,6 +1004,27 @@ class BleGpsController extends ChangeNotifier {
             !device.bonded &&
             !kIsWeb &&
             defaultTargetPlatform == TargetPlatform.android) {
+          final alreadyClassicBonded = await _native.bleHasClassicCameraBond(
+            cameraName: device.name,
+            serverDeviceName: serverDeviceName,
+            fallbackName: existingSavedName,
+          );
+          if (alreadyClassicBonded) {
+            _appendLog(
+              direction: 'INFO',
+              uuid: NikonBleUuids.serverDeviceNameCharacteristic,
+              payload: Uint8List(0),
+              note:
+                  'Classic BT bond already present for ${serverDeviceName ?? existingSavedName ?? device.name}; keeping authenticated BLE session',
+            );
+            onDeviceConnected?.call(
+              device.deviceId,
+              _connectedDeviceName ?? device.name,
+            );
+            notifyListeners();
+            return true;
+          }
+
           _appendLog(
             direction: 'INFO',
             uuid: NikonBleUuids.serverDeviceNameCharacteristic,
@@ -1026,25 +1076,31 @@ class BleGpsController extends ChangeNotifier {
                 'Classic BT paired with ${serverDeviceName ?? device.name}; scanning for BLE reconnect',
           );
 
-          final savedNikon = _savedCameras?.forBrand(CameraBrand.nikon) ??
-              SavedCameraProfile(
-                brand: CameraBrand.nikon,
-                displayName: device.name,
-                wifiSsid: '',
-                lastGatewayHost: PowerOffWakeupCatalog.nikon.defaultGatewayHost,
-                bleDeviceId: device.deviceId,
-                bleDeviceName: serverDeviceName ?? device.name,
-                bleClientDeviceId: authClientDeviceId,
-                bleClientNonce: authClientNonce,
-                lastConnectedAt: DateTime.now(),
-              );
+          final currentTargetName = _preserveRealName(
+            serverDeviceName,
+            !isGenericCameraLabel(device.name) ? device.name : null,
+          );
+          final postBondTarget = SavedCameraProfile(
+            brand: CameraBrand.nikon,
+            displayName: currentTargetName ?? device.name,
+            wifiSsid: '',
+            lastGatewayHost: PowerOffWakeupCatalog.nikon.defaultGatewayHost,
+            bleDeviceId: device.deviceId,
+            bleDeviceName: currentTargetName,
+            bleClientDeviceId: authClientDeviceId,
+            bleClientNonce: authClientNonce,
+            lastConnectedAt: DateTime.now(),
+          );
           final freshDevice = await scanForSavedCamera(
             brand: CameraBrand.nikon,
-            saved: savedNikon,
+            saved: postBondTarget,
             timeout: const Duration(seconds: 4),
           );
           final reconnectId = freshDevice?.deviceId ?? device.deviceId;
-          final reconnectName = freshDevice?.name ?? device.name;
+          final reconnectName =
+              _preserveRealName(freshDevice?.name, currentTargetName) ??
+                  currentTargetName ??
+                  device.name;
           final reconnected = await _native.bleConnect(
             reconnectId,
             serviceUuid: NikonBleUuids.smartDeviceService,
@@ -1078,13 +1134,19 @@ class BleGpsController extends ChangeNotifier {
             _lastError ??= '经典蓝牙配对后重连 BLE 鉴权失败：$e';
           }
 
-          onDeviceConnected?.call(reconnectId, reconnectName);
+          onDeviceConnected?.call(
+            reconnectId,
+            _connectedDeviceName ?? reconnectName,
+          );
           notifyListeners();
           return true;
         }
       }
 
-      onDeviceConnected?.call(device.deviceId, device.name);
+      onDeviceConnected?.call(
+        device.deviceId,
+        _connectedDeviceName ?? device.name,
+      );
       notifyListeners();
     } else {
       _lastError ??= '未能连接蓝牙设备「${device.name}」，请确认相机蓝牙已开启并处于可配对状态';
@@ -1098,8 +1160,8 @@ class BleGpsController extends ChangeNotifier {
     return raw.trim().toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
   }
 
-  static bool _isGenericCameraLabel(String raw) {
-    final lower = raw.trim().toLowerCase();
+  static bool isGenericCameraLabel(String? raw) {
+    final lower = raw?.trim().toLowerCase() ?? '';
     return lower == 'nikon camera' ||
         lower == 'sony camera' ||
         lower == 'canon camera';
@@ -1161,13 +1223,13 @@ class BleGpsController extends ChangeNotifier {
 
   bool _matchesSavedName(NativeBleDevice d, SavedCameraProfile? saved) {
     if (saved == null) return false;
-    if (d.name.trim().isEmpty || _isGenericCameraLabel(d.name)) return false;
+    if (d.name.trim().isEmpty || isGenericCameraLabel(d.name)) return false;
     final normFound = _normalizeCameraName(d.name);
     if (normFound.isEmpty) return false;
     final candidates = <String?>[
       saved.bleDeviceName,
       saved.wifiSsid,
-      if (!_isGenericCameraLabel(saved.displayName) &&
+      if (!isGenericCameraLabel(saved.displayName) &&
           saved.displayName != saved.brand.displayName)
         saved.displayName,
     ];
@@ -1302,10 +1364,13 @@ class BleGpsController extends ChangeNotifier {
       _connected = true;
       _connectedDeviceId = trimmed;
       _nikonAuthenticatedDeviceId = null;
-      final resolvedName =
-          (deviceName != null && deviceName.trim().isNotEmpty)
-              ? deviceName.trim()
-              : trimmed;
+      final inferredBrand = _inferBrandForDevice(
+        deviceId: trimmed,
+        deviceName: deviceName,
+        serviceUuid: serviceUuid,
+      );
+      final savedName = _savedCameras?.forBrand(inferredBrand)?.bleDeviceName;
+      final resolvedName = _preserveRealName(deviceName, savedName) ?? trimmed;
       _connectedDeviceName = resolvedName;
       onDeviceConnected?.call(trimmed, resolvedName);
       notifyListeners();

@@ -1379,6 +1379,182 @@ void main() {
         isFalse,
         reason: 'Must dial fresh rotated RPA MAC rather than stale saved MAC',
       );
+      expect(
+        store.forBrand(CameraBrand.nikon)?.bleDeviceName,
+        'Z 5_8002847',
+        reason: 'Generic "Nikon Camera" scan label must not overwrite saved real name',
+      );
+
+      // 3. wakePowerOffCameraAndConnect and sleepBackAndDisconnect also call scanForSavedCamera & preserve real name
+      await cam.disconnect();
+      await ble.disconnect();
+      dialedBleIds.clear();
+      var scanCalls = 0;
+      final prevOverride = nativeCallOverride!;
+      nativeCallOverride = (call) async {
+        if (call.method == 'bleStartScan') {
+          scanCalls++;
+        }
+        return prevOverride(call);
+      };
+
+      final wakeOk = await cam.wakePowerOffCameraAndConnect(
+        brand: CameraBrand.nikon,
+        ble: ble,
+      );
+      expect(wakeOk, isTrue);
+      expect(scanCalls, greaterThanOrEqualTo(1));
+      expect(dialedBleIds, ['D5:19:99:DB:13:CD']);
+      expect(store.forBrand(CameraBrand.nikon)?.bleDeviceName, 'Z 5_8002847');
+
+      await ble.disconnect();
+      dialedBleIds.clear();
+      final prevScanCalls = scanCalls;
+      await cam.sleepBackAndDisconnect(ble: ble);
+      expect(scanCalls, greaterThan(prevScanCalls));
+      expect(dialedBleIds, ['D5:19:99:DB:13:CD']);
+      expect(cam.lastSleepNotice, contains('已发送远程休眠指令'));
+      expect(store.forBrand(CameraBrand.nikon)?.bleDeviceName, 'Z 5_8002847');
+    });
+
+    test('connectDevice short-circuits via bleHasClassicCameraBond before bleDisconnect even when live RPA reports bonded=false and preserves real name over generic Nikon Camera', () async {
+      final bleOps = <String>[];
+      final stored = <String>[];
+      Map<Object?, Object?>? bondCheckArgs;
+
+      nativeCallOverride = (call) async {
+        switch (call.method) {
+          case 'getStringList':
+            return List<String>.from(stored);
+          case 'setStringList':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            stored
+              ..clear()
+              ..addAll((args['values'] as List).map((e) => e.toString()));
+            return null;
+          case 'bleStopScan':
+            return null;
+          case 'bleConnect':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            bleOps.add('bleConnect:${args['deviceId']}');
+            return true;
+          case 'bleDisconnect':
+            bleOps.add('bleDisconnect');
+            return null;
+          case 'bleHasClassicCameraBond':
+            bondCheckArgs = Map<Object?, Object?>.from(call.arguments as Map);
+            bleOps.add('bleHasClassicCameraBond');
+            return true;
+          case 'blePairClassicCamera':
+            bleOps.add('blePairClassicCamera');
+            return true;
+          case 'bleEnableSubscription':
+            return true;
+          case 'bleWriteCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            final copy = Uint8List.fromList(args['bytes'] as Uint8List);
+            if (uuid == NikonBleUuids.pairCharacteristic && copy[0] == 0x01) {
+              bleOps.add('write:2000:stage1');
+              final camTs8 = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+              final ourView = ByteData.sublistView(copy, 1, 9);
+              final camView = ByteData.sublistView(camTs8);
+              const saltIdx = 2;
+              final salt = NikonBlowfishMac.salts[saltIdx];
+              final mac = NikonBlowfishMac.hashWords([
+                salt.left,
+                salt.right,
+                camView.getUint32(0, Endian.big),
+                camView.getUint32(4, Endian.big),
+                ourView.getUint32(0, Endian.big),
+                ourView.getUint32(4, Endian.big),
+              ]);
+              final stage2 = Uint8List(17);
+              stage2[0] = 0x02;
+              stage2.setRange(1, 9, camTs8);
+              ByteData.sublistView(stage2).setUint32(9, mac.left, Endian.big);
+              ByteData.sublistView(stage2).setUint32(13, mac.right, Endian.big);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage2,
+                });
+              });
+            } else if (uuid == NikonBleUuids.pairCharacteristic &&
+                copy[0] == 0x03) {
+              bleOps.add('write:2000:stage3');
+              final stage4 = Uint8List(17);
+              stage4[0] = 0x04;
+              stage4.setRange(1, 9, [1, 2, 3, 4, 5, 6, 7, 8]);
+              stage4.setRange(9, 17, [...ascii.encode('8002847'), 0x00]);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage4,
+                });
+              });
+            }
+            return true;
+          case 'bleReadCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            if (uuid == NikonBleUuids.serverDeviceNameCharacteristic) {
+              return Uint8List.fromList([...ascii.encode('Z_5_8002847'), 0x00]);
+            }
+            return null;
+          default:
+            return null;
+        }
+      };
+
+      final store = SavedCameraStore();
+      addTearDown(store.dispose);
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'NIKON Z 5',
+          wifiSsid: 'Z_5_8002847',
+          wifiPassphrase: 'WNIKONZ5',
+          lastGatewayHost: '192.168.1.1',
+          bleDeviceId: 'DF:80:96:A2:19:DF',
+          bleDeviceName: 'Z_5_8002847',
+          bleClientDeviceId: 0x12345601,
+          bleClientNonce: 0x22334455,
+          lastConnectedAt: DateTime(2026, 12, 6),
+        ),
+      );
+
+      final ble = BleGpsController(
+        savedCameras: store,
+        classicBondSwitchDelay: Duration.zero,
+      );
+      addTearDown(ble.dispose);
+      ble.init();
+
+      const standbyRpaDevice = NativeBleDevice(
+        deviceId: 'D5:19:99:DB:13:CD',
+        name: 'Nikon Camera',
+        rssi: -54,
+        bonded: false,
+        isCamera: true,
+        fromLiveScan: true,
+        manufacturerCompanyId: NikonBleUuids.companyId,
+        manufacturerData: [0x01, 0x56, 0x34, 0x12, 0x01],
+      );
+
+      expect(await ble.connectDevice(standbyRpaDevice), isTrue);
+      expect(ble.isConnected, isTrue);
+      expect(ble.connectedDeviceId, 'D5:19:99:DB:13:CD');
+      expect(ble.connectedDeviceName, 'Z_5_8002847');
+      expect(store.forBrand(CameraBrand.nikon)?.bleDeviceName, 'Z_5_8002847');
+      expect(bleOps.contains('bleHasClassicCameraBond'), isTrue);
+      expect(bleOps.contains('bleDisconnect'), isFalse);
+      expect(bleOps.contains('blePairClassicCamera'), isFalse);
+      expect(bondCheckArgs?['cameraName'], 'Nikon Camera');
+      expect(bondCheckArgs?['serverDeviceName'], 'Z_5_8002847');
+      expect(bondCheckArgs?['fallbackName'], 'Z_5_8002847');
     });
 
     test('Canon BLE wakeup driver and Sony adv/CC06-CC07 (no CC02 write) and honest disconnected sleep', () async {
