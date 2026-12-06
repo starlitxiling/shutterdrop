@@ -1094,7 +1094,7 @@ class BleGpsController extends ChangeNotifier {
           final freshDevice = await scanForSavedCamera(
             brand: CameraBrand.nikon,
             saved: postBondTarget,
-            timeout: const Duration(seconds: 4),
+            timeout: const Duration(seconds: 8),
           );
           final reconnectId = freshDevice?.deviceId ?? device.deviceId;
           final reconnectName =

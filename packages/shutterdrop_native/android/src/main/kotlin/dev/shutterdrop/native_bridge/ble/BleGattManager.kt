@@ -917,14 +917,6 @@ class BleGattManager(
                         }
                         if (alreadyBonding) return
                         val found = extractBluetoothDevice(intent) ?: return
-                        val foundType = try {
-                            found.type
-                        } catch (_: SecurityException) {
-                            BluetoothDevice.DEVICE_TYPE_UNKNOWN
-                        }
-                        if (foundType == BluetoothDevice.DEVICE_TYPE_LE) {
-                            return
-                        }
                         val foundName = try {
                             found.name?.trim()?.takeIf { it.isNotEmpty() }
                         } catch (_: SecurityException) {
@@ -939,6 +931,20 @@ class BleGattManager(
                             return
                         }
                         if (!classicNamesMatch(foundName, cameraName, serverDeviceName)) {
+                            return
+                        }
+                        val foundType = try {
+                            found.type
+                        } catch (_: SecurityException) {
+                            BluetoothDevice.DEVICE_TYPE_UNKNOWN
+                        }
+                        if (foundType == BluetoothDevice.DEVICE_TYPE_LE) {
+                            emitGattLog(
+                                "INFO",
+                                "",
+                                ByteArray(0),
+                                "Classic BT ignoring LE-only candidate $foundName (${found.address}, type=$foundType)",
+                            )
                             return
                         }
 
@@ -974,7 +980,7 @@ class BleGattManager(
                             "INFO",
                             "",
                             ByteArray(0),
-                            "Classic BT found $foundName (${found.address}); initiating createBond()",
+                            "Classic BT found $foundName (${found.address}, type=$foundType); initiating createBond()",
                         )
                         if (currentBondState != BluetoothDevice.BOND_BONDING) {
                             val bondStarted = try {
@@ -1045,6 +1051,14 @@ class BleGattManager(
                             BluetoothDevice.ERROR,
                         )
                         when (bondState) {
+                            BluetoothDevice.BOND_BONDING -> {
+                                emitGattLog(
+                                    "INFO",
+                                    "",
+                                    ByteArray(0),
+                                    "Classic BT bonding in progress with ${device.address} (prev=$prevState)",
+                                )
+                            }
                             BluetoothDevice.BOND_BONDED -> {
                                 emitGattLog(
                                     "INFO",
@@ -1097,11 +1111,12 @@ class BleGattManager(
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         }
         try {
+            // Android 14-16 (API 34-36) dispatches system Bluetooth broadcasts (ACTION_FOUND, ACTION_NAME_CHANGED, ACTION_DISCOVERY_FINISHED, ACTION_BOND_STATE_CHANGED) from com.android.bluetooth (UID 1002); RECEIVER_NOT_EXPORTED silently drops them (verified live on Android 16).
             ContextCompat.registerReceiver(
                 context,
                 receiver,
                 filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED,
+                ContextCompat.RECEIVER_EXPORTED,
             )
         } catch (_: Exception) {
             completeClassic(false)
