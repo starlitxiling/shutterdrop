@@ -85,6 +85,8 @@ class BleGpsController extends ChangeNotifier {
 
   bool _scanning = false;
   bool _connected = false;
+  bool _connecting = false;
+  String? _connectingDeviceId;
   bool _simulatedBle = false;
   bool _gpsSyncEnabled = false;
   bool _hasRealLocationFix = false;
@@ -108,6 +110,8 @@ class BleGpsController extends ChangeNotifier {
 
   bool get isScanning => _scanning;
   bool get isConnected => _connected;
+  bool get isConnecting => _connecting;
+  String? get connectingDeviceId => _connectingDeviceId;
   bool get isSimulatedBle => _simulatedBle;
   bool get isSimulated => _simulatedBle;
   bool get isGpsSyncEnabled => _gpsSyncEnabled;
@@ -790,6 +794,20 @@ class BleGpsController extends ChangeNotifier {
     return null;
   }
 
+  Future<void> _bestEffortReadCharacteristic({
+    required String serviceUuid,
+    required String characteristicUuid,
+  }) async {
+    try {
+      await _native.bleReadCharacteristic(
+        serviceUuid: serviceUuid,
+        characteristicUuid: characteristicUuid,
+      );
+    } catch (_) {
+      // Best-effort Stage-1 characteristic read; non-fatal if unavailable.
+    }
+  }
+
   Future<
       ({
         bool authenticated,
@@ -954,9 +972,46 @@ class BleGpsController extends ChangeNotifier {
       }
 
       serverDeviceName = await _readNikonServerDeviceName();
-    } else if (!_hasConcreteCameraName(
-        advertisedDeviceName ?? _connectedDeviceName)) {
+    } else {
+      // Match official SnapBridge BleConnection.pairing() + BleLibPairingRepository
+      // Stage-1 completion before disconnecting BLE for Classic BR/EDR bond:
+      // 2003 (read) -> 2006 CURRENT_TIME (write) -> 2009 -> 2A24 -> 200B -> 2A26 -> 2009.
       serverDeviceName = await _readNikonServerDeviceName();
+      final currentTimePayload = NikonBleCodec.encodeTimePayload(DateTime.now());
+      try {
+        await _native.bleWriteCharacteristic(
+          serviceUuid: NikonBleUuids.smartDeviceService,
+          characteristicUuid: NikonBleUuids.timeCharacteristic,
+          bytes: currentTimePayload,
+        );
+      } catch (e) {
+        _appendLog(
+          direction: 'ERR',
+          uuid: NikonBleUuids.timeCharacteristic,
+          payload: currentTimePayload,
+          note: 'Best-effort 00002006 CURRENT_TIME write failed: $e',
+        );
+      }
+      await _bestEffortReadCharacteristic(
+        serviceUuid: NikonBleUuids.smartDeviceService,
+        characteristicUuid: NikonBleUuids.lssFeatureCharacteristic,
+      );
+      await _bestEffortReadCharacteristic(
+        serviceUuid: NikonBleUuids.deviceInformationService,
+        characteristicUuid: NikonBleUuids.modelNumberStringCharacteristic,
+      );
+      await _bestEffortReadCharacteristic(
+        serviceUuid: NikonBleUuids.smartDeviceService,
+        characteristicUuid: NikonBleUuids.lssSerialNumberCharacteristic,
+      );
+      await _bestEffortReadCharacteristic(
+        serviceUuid: NikonBleUuids.deviceInformationService,
+        characteristicUuid: NikonBleUuids.firmwareRevisionStringCharacteristic,
+      );
+      await _bestEffortReadCharacteristic(
+        serviceUuid: NikonBleUuids.smartDeviceService,
+        characteristicUuid: NikonBleUuids.lssFeatureCharacteristic,
+      );
     }
 
     if (serverDeviceName != null &&
@@ -998,232 +1053,247 @@ class BleGpsController extends ChangeNotifier {
   }
 
   Future<bool> connectDevice(NativeBleDevice device) async {
+    if (_connecting) {
+      return false;
+    }
+    _connecting = true;
+    _connectingDeviceId = device.deviceId;
     _lastError = null;
-    await stopScan();
-    final ok = await _native.bleConnect(device.deviceId);
-    if (ok) {
-      if (_simulatedBle) {
-        _hasRealLocationFix = false;
-        _latitude = null;
-        _longitude = null;
-        _altitudeMeters = null;
-      }
-      _simulatedBle = false;
-      _connected = true;
-      _connectedDeviceId = device.deviceId;
-      _connectedDeviceName = device.name;
-      _nikonAuthenticatedDeviceId = null;
-
-      final inferredBrand = _inferBrandForDevice(
-        deviceId: device.deviceId,
-        deviceName: device.name,
-      );
-      final existingSavedName =
-          _savedCameras?.forBrand(inferredBrand)?.bleDeviceName;
-      _connectedDeviceName =
-          _preserveRealName(device.name, existingSavedName) ?? device.name;
-
-      if (inferredBrand == CameraBrand.nikon) {
-        final isAndroidUnbonded = !device.bonded &&
-            !kIsWeb &&
-            defaultTargetPlatform == TargetPlatform.android;
-        var alreadyClassicBonded = !isAndroidUnbonded;
-        if (isAndroidUnbonded) {
-          alreadyClassicBonded = await _native.bleHasClassicCameraBond(
-            cameraName: device.name,
-            serverDeviceName: null,
-            fallbackName: existingSavedName,
-          );
+    notifyListeners();
+    try {
+      await stopScan();
+      final ok = await _native.bleConnect(device.deviceId);
+      if (ok) {
+        if (_simulatedBle) {
+          _hasRealLocationFix = false;
+          _latitude = null;
+          _longitude = null;
+          _altitudeMeters = null;
         }
+        _simulatedBle = false;
+        _connected = true;
+        _connectedDeviceId = device.deviceId;
+        _connectedDeviceName = device.name;
+        _nikonAuthenticatedDeviceId = null;
 
-        var authSucceeded = false;
-        int? authClientDeviceId;
-        int? authClientNonce;
-        String? serverDeviceName;
-        try {
-          final authRes = await _runNikonBlowfishAuth(
-            deferPostAuthReads: !alreadyClassicBonded,
-            advertisedDeviceName: device.name,
-          );
-          authSucceeded = authRes.authenticated;
-          authClientDeviceId = authRes.clientDeviceId;
-          authClientNonce = authRes.clientNonce;
-          serverDeviceName = authRes.serverDeviceName;
-        } catch (e) {
-          _lastError ??= '尼康蓝牙鉴权未完成：$e（首次配对请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，并关闭 SnapBridge）';
-        }
-        if (authSucceeded && isAndroidUnbonded) {
-          if (!alreadyClassicBonded && serverDeviceName != null) {
+        final inferredBrand = _inferBrandForDevice(
+          deviceId: device.deviceId,
+          deviceName: device.name,
+        );
+        final existingSavedName =
+            _savedCameras?.forBrand(inferredBrand)?.bleDeviceName;
+        _connectedDeviceName =
+            _preserveRealName(device.name, existingSavedName) ?? device.name;
+
+        if (inferredBrand == CameraBrand.nikon) {
+          final isAndroidUnbonded = !device.bonded &&
+              !kIsWeb &&
+              defaultTargetPlatform == TargetPlatform.android;
+          var alreadyClassicBonded = !isAndroidUnbonded;
+          if (isAndroidUnbonded) {
             alreadyClassicBonded = await _native.bleHasClassicCameraBond(
               cameraName: device.name,
-              serverDeviceName: serverDeviceName,
+              serverDeviceName: null,
               fallbackName: existingSavedName,
             );
-            if (alreadyClassicBonded) {
-              try {
-                await _runNikonBlowfishAuth(
-                  clientDeviceIdOverride: authClientDeviceId,
-                  clientNonceOverride: authClientNonce,
-                  deferPostAuthReads: false,
-                  advertisedDeviceName: device.name,
-                );
-              } catch (e) {
-                _appendLog(
-                  direction: 'ERR',
-                  uuid: NikonBleUuids.connectionConfigCharacteristic,
-                  payload: Uint8List(0),
-                  note: 'Post-auth 2001/2004 read error: $e',
-                );
+          }
+
+          var authSucceeded = false;
+          int? authClientDeviceId;
+          int? authClientNonce;
+          String? serverDeviceName;
+          try {
+            final authRes = await _runNikonBlowfishAuth(
+              deferPostAuthReads: !alreadyClassicBonded,
+              advertisedDeviceName: device.name,
+            );
+            authSucceeded = authRes.authenticated;
+            authClientDeviceId = authRes.clientDeviceId;
+            authClientNonce = authRes.clientNonce;
+            serverDeviceName = authRes.serverDeviceName;
+          } catch (e) {
+            _lastError ??=
+                '尼康蓝牙鉴权未完成：$e（首次配对请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，并关闭 SnapBridge）';
+          }
+          if (authSucceeded && isAndroidUnbonded) {
+            if (!alreadyClassicBonded && serverDeviceName != null) {
+              alreadyClassicBonded = await _native.bleHasClassicCameraBond(
+                cameraName: device.name,
+                serverDeviceName: serverDeviceName,
+                fallbackName: existingSavedName,
+              );
+              if (alreadyClassicBonded) {
+                try {
+                  await _runNikonBlowfishAuth(
+                    clientDeviceIdOverride: authClientDeviceId,
+                    clientNonceOverride: authClientNonce,
+                    deferPostAuthReads: false,
+                    advertisedDeviceName: device.name,
+                  );
+                } catch (e) {
+                  _appendLog(
+                    direction: 'ERR',
+                    uuid: NikonBleUuids.connectionConfigCharacteristic,
+                    payload: Uint8List(0),
+                    note: 'Post-auth 2001/2004 read error: $e',
+                  );
+                }
               }
             }
-          }
-          if (alreadyClassicBonded) {
+            if (alreadyClassicBonded) {
+              _appendLog(
+                direction: 'INFO',
+                uuid: NikonBleUuids.serverDeviceNameCharacteristic,
+                payload: Uint8List(0),
+                note:
+                    'Classic BT bond already present for ${serverDeviceName ?? existingSavedName ?? device.name}; keeping authenticated BLE session',
+              );
+              onDeviceConnected?.call(
+                device.deviceId,
+                _connectedDeviceName ?? device.name,
+              );
+              notifyListeners();
+              return true;
+            }
+
             _appendLog(
               direction: 'INFO',
               uuid: NikonBleUuids.serverDeviceNameCharacteristic,
               payload: Uint8List(0),
               note:
-                  'Classic BT bond already present for ${serverDeviceName ?? existingSavedName ?? device.name}; keeping authenticated BLE session',
+                  'BLE Blowfish auth OK; switching to Classic Bluetooth pairing (00002003=${serverDeviceName ?? device.name})',
             );
+            await _native.bleDisconnect();
+            _connected = false;
+            _nikonAuthenticatedDeviceId = null;
+            _failPendingCharWaiters('切换经典蓝牙配对，暂断 BLE GATT');
+            notifyListeners();
+
+            if (_classicBondSwitchDelay > Duration.zero) {
+              await Future<void>.delayed(_classicBondSwitchDelay);
+            }
+
+            var classicBonded = false;
+            try {
+              classicBonded = await _native.blePairClassicCamera(
+                cameraName: _hasConcreteCameraName(device.name)
+                    ? device.name
+                    : (serverDeviceName ?? existingSavedName ?? device.name),
+                serverDeviceName: serverDeviceName,
+              );
+            } catch (e) {
+              _appendLog(
+                direction: 'ERR',
+                uuid: NikonBleUuids.serverDeviceNameCharacteristic,
+                payload: Uint8List(0),
+                note: 'Classic BT pairing error for ${device.name}: $e',
+              );
+            }
+
+            if (!classicBonded) {
+              _connected = false;
+              _connectedDeviceId = null;
+              _connectedDeviceName = null;
+              _nikonAuthenticatedDeviceId = null;
+              _lastError =
+                  '经典蓝牙配对未完成：请在手机弹窗点击「配对」，同时在相机屏幕确认「确定 (OK)」后重试';
+              notifyListeners();
+              return false;
+            }
+
+            _appendLog(
+              direction: 'INFO',
+              uuid: NikonBleUuids.serverDeviceNameCharacteristic,
+              payload: Uint8List(0),
+              note:
+                  'Classic BT paired with ${serverDeviceName ?? device.name}; scanning for BLE reconnect',
+            );
+
+            final currentTargetName = _preserveRealName(
+              serverDeviceName,
+              !isGenericCameraLabel(device.name) ? device.name : null,
+            );
+            final postBondTarget = SavedCameraProfile(
+              brand: CameraBrand.nikon,
+              displayName: currentTargetName ?? device.name,
+              wifiSsid: '',
+              lastGatewayHost: PowerOffWakeupCatalog.nikon.defaultGatewayHost,
+              bleDeviceId: device.deviceId,
+              bleDeviceName: currentTargetName,
+              bleClientDeviceId: authClientDeviceId,
+              bleClientNonce: authClientNonce,
+              lastConnectedAt: DateTime.now(),
+            );
+            final freshDevice = await scanForSavedCamera(
+              brand: CameraBrand.nikon,
+              saved: postBondTarget,
+              timeout: const Duration(seconds: 8),
+            );
+            final reconnectId = freshDevice?.deviceId ?? device.deviceId;
+            final reconnectName =
+                _preserveRealName(freshDevice?.name, currentTargetName) ??
+                    currentTargetName ??
+                    device.name;
+            final reconnected = await _native.bleConnect(
+              reconnectId,
+              serviceUuid: NikonBleUuids.smartDeviceService,
+            );
+            if (!reconnected) {
+              _connected = false;
+              _connectedDeviceId = null;
+              _connectedDeviceName = null;
+              _nikonAuthenticatedDeviceId = null;
+              _lastError ??=
+                  '经典蓝牙配对已完成，但重连相机 BLE 失败，请确认相机处于开机或待机状态后重试';
+              notifyListeners();
+              return false;
+            }
+
+            _simulatedBle = false;
+            _connected = true;
+            _connectedDeviceId = reconnectId;
+            _connectedDeviceName = reconnectName;
+            _nikonAuthenticatedDeviceId = null;
+
+            try {
+              final reAuthRes = await _runNikonBlowfishAuth(
+                clientDeviceIdOverride: authClientDeviceId,
+                clientNonceOverride: authClientNonce,
+                deferPostAuthReads: false,
+              );
+              if (!reAuthRes.authenticated) {
+                _lastError ??= '经典蓝牙配对后重连 BLE 鉴权未完成，请重试';
+              }
+            } catch (e) {
+              _lastError ??= '经典蓝牙配对后重连 BLE 鉴权失败：$e';
+            }
+
             onDeviceConnected?.call(
-              device.deviceId,
-              _connectedDeviceName ?? device.name,
+              reconnectId,
+              _connectedDeviceName ?? reconnectName,
             );
             notifyListeners();
             return true;
           }
-
-          _appendLog(
-            direction: 'INFO',
-            uuid: NikonBleUuids.serverDeviceNameCharacteristic,
-            payload: Uint8List(0),
-            note:
-                'BLE Blowfish auth OK; switching to Classic Bluetooth pairing (00002003=${serverDeviceName ?? device.name})',
-          );
-          await _native.bleDisconnect();
-          _connected = false;
-          _nikonAuthenticatedDeviceId = null;
-          _failPendingCharWaiters('切换经典蓝牙配对，暂断 BLE GATT');
-          notifyListeners();
-
-          if (_classicBondSwitchDelay > Duration.zero) {
-            await Future<void>.delayed(_classicBondSwitchDelay);
-          }
-
-          var classicBonded = false;
-          try {
-            classicBonded = await _native.blePairClassicCamera(
-              cameraName: _hasConcreteCameraName(device.name)
-                  ? device.name
-                  : (serverDeviceName ?? existingSavedName ?? device.name),
-              serverDeviceName: serverDeviceName,
-            );
-          } catch (e) {
-            _appendLog(
-              direction: 'ERR',
-              uuid: NikonBleUuids.serverDeviceNameCharacteristic,
-              payload: Uint8List(0),
-              note: 'Classic BT pairing error for ${device.name}: $e',
-            );
-          }
-
-          if (!classicBonded) {
-            _connected = false;
-            _connectedDeviceId = null;
-            _connectedDeviceName = null;
-            _nikonAuthenticatedDeviceId = null;
-            _lastError =
-                '经典蓝牙配对未完成：请在手机弹窗点击「配对」，同时在相机屏幕确认「确定 (OK)」后重试';
-            notifyListeners();
-            return false;
-          }
-
-          _appendLog(
-            direction: 'INFO',
-            uuid: NikonBleUuids.serverDeviceNameCharacteristic,
-            payload: Uint8List(0),
-            note:
-                'Classic BT paired with ${serverDeviceName ?? device.name}; scanning for BLE reconnect',
-          );
-
-          final currentTargetName = _preserveRealName(
-            serverDeviceName,
-            !isGenericCameraLabel(device.name) ? device.name : null,
-          );
-          final postBondTarget = SavedCameraProfile(
-            brand: CameraBrand.nikon,
-            displayName: currentTargetName ?? device.name,
-            wifiSsid: '',
-            lastGatewayHost: PowerOffWakeupCatalog.nikon.defaultGatewayHost,
-            bleDeviceId: device.deviceId,
-            bleDeviceName: currentTargetName,
-            bleClientDeviceId: authClientDeviceId,
-            bleClientNonce: authClientNonce,
-            lastConnectedAt: DateTime.now(),
-          );
-          final freshDevice = await scanForSavedCamera(
-            brand: CameraBrand.nikon,
-            saved: postBondTarget,
-            timeout: const Duration(seconds: 8),
-          );
-          final reconnectId = freshDevice?.deviceId ?? device.deviceId;
-          final reconnectName =
-              _preserveRealName(freshDevice?.name, currentTargetName) ??
-                  currentTargetName ??
-                  device.name;
-          final reconnected = await _native.bleConnect(
-            reconnectId,
-            serviceUuid: NikonBleUuids.smartDeviceService,
-          );
-          if (!reconnected) {
-            _connected = false;
-            _connectedDeviceId = null;
-            _connectedDeviceName = null;
-            _nikonAuthenticatedDeviceId = null;
-            _lastError ??=
-                '经典蓝牙配对已完成，但重连相机 BLE 失败，请确认相机处于开机或待机状态后重试';
-            notifyListeners();
-            return false;
-          }
-
-          _simulatedBle = false;
-          _connected = true;
-          _connectedDeviceId = reconnectId;
-          _connectedDeviceName = reconnectName;
-          _nikonAuthenticatedDeviceId = null;
-
-          try {
-            final reAuthRes = await _runNikonBlowfishAuth(
-              clientDeviceIdOverride: authClientDeviceId,
-              clientNonceOverride: authClientNonce,
-              deferPostAuthReads: false,
-            );
-            if (!reAuthRes.authenticated) {
-              _lastError ??= '经典蓝牙配对后重连 BLE 鉴权未完成，请重试';
-            }
-          } catch (e) {
-            _lastError ??= '经典蓝牙配对后重连 BLE 鉴权失败：$e';
-          }
-
-          onDeviceConnected?.call(
-            reconnectId,
-            _connectedDeviceName ?? reconnectName,
-          );
-          notifyListeners();
-          return true;
         }
-      }
 
-      onDeviceConnected?.call(
-        device.deviceId,
-        _connectedDeviceName ?? device.name,
-      );
-      notifyListeners();
-    } else {
-      _lastError ??= '未能连接蓝牙设备「${device.name}」，请确认相机蓝牙已开启并处于可配对状态';
-      notifyListeners();
+        onDeviceConnected?.call(
+          device.deviceId,
+          _connectedDeviceName ?? device.name,
+        );
+        notifyListeners();
+      } else {
+        _lastError ??= '未能连接蓝牙设备「${device.name}」，请确认相机蓝牙已开启并处于可配对状态';
+        notifyListeners();
+      }
+      return ok;
+    } finally {
+      _connecting = false;
+      _connectingDeviceId = null;
+      if (!_disposed) {
+        notifyListeners();
+      }
     }
-    return ok;
   }
 
   static String _normalizeCameraName(String? raw) {

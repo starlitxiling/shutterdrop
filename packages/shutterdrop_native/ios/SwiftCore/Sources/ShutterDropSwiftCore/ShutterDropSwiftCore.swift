@@ -29,18 +29,35 @@ public enum ShutterDropSwiftCodec {
         utcOffsetMinutes: Int,
         dst: Bool
     ) -> Data {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let localAsUtc = cal.date(from: DateComponents(
+            year: Int(year),
+            month: Int(month),
+            day: Int(day),
+            hour: Int(hour),
+            minute: Int(minute),
+            second: Int(second)
+        )) ?? Date(timeIntervalSince1970: 0)
+        let utcDate = localAsUtc.addingTimeInterval(TimeInterval(-utcOffsetMinutes * 60))
+        let utcComps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: utcDate)
+        let utcYear = UInt16(utcComps.year ?? Int(year))
+
+        let clampedMinutes = max(-720, min(840, utcOffsetMinutes))
+        let dstCode: UInt8 = dst ? 0x04 : 0x00
+        let standardMinutes = dst ? (clampedMinutes - 60) : clampedMinutes
+
         var bytes = [UInt8](repeating: 0, count: 10)
-        bytes[0] = UInt8(year & 0xFF)
-        bytes[1] = UInt8((year >> 8) & 0xFF)
-        bytes[2] = month
-        bytes[3] = day
-        bytes[4] = hour
-        bytes[5] = minute
-        bytes[6] = second
-        let quarterHours = max(-48, min(56, utcOffsetMinutes / 15))
-        bytes[7] = UInt8(bitPattern: Int8(quarterHours))
-        bytes[8] = dst ? 1 : 0
-        bytes[9] = 0
+        bytes[0] = UInt8(utcYear & 0xFF)
+        bytes[1] = UInt8((utcYear >> 8) & 0xFF)
+        bytes[2] = UInt8(utcComps.month ?? Int(month))
+        bytes[3] = UInt8(utcComps.day ?? Int(day))
+        bytes[4] = UInt8(utcComps.hour ?? Int(hour))
+        bytes[5] = UInt8(utcComps.minute ?? Int(minute))
+        bytes[6] = UInt8(utcComps.second ?? Int(second))
+        bytes[7] = dstCode
+        bytes[8] = UInt8(bitPattern: Int8(max(-12, min(14, standardMinutes / 60))))
+        bytes[9] = UInt8(abs(standardMinutes) % 60)
         return Data(bytes)
     }
 

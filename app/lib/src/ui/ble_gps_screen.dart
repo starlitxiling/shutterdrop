@@ -191,8 +191,14 @@ class BleGpsScreen extends StatelessWidget {
                           ),
                           const SizedBox(width: 10),
                           OutlinedButton(
-                            onPressed: () => controller.connectDevice(dev),
-                            child: const Text('配对'),
+                            onPressed: controller.isConnecting
+                                ? null
+                                : () => controller.connectDevice(dev),
+                            child: Text(
+                              controller.connectingDeviceId == dev.deviceId
+                                  ? '配对中…'
+                                  : '配对',
+                            ),
                           ),
                         ],
                       ),

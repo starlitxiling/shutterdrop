@@ -1012,6 +1012,7 @@ void main() {
       final subscriptions = <({String uuid, bool indication})>[];
       final stage1ClientIds = <int>[];
       final stage1Nonces = <int>[];
+      final timeWrites = <Uint8List>[];
       var classicBondShouldSucceed = true;
       var connectRound = 0;
 
@@ -1108,6 +1109,9 @@ void main() {
               });
             } else if (uuid == NikonBleUuids.deviceIdCharacteristic) {
               bleOps.add('write:2002');
+            } else if (uuid == NikonBleUuids.timeCharacteristic) {
+              timeWrites.add(copy);
+              bleOps.add('write:2006');
             }
             return true;
           case 'bleReadCharacteristic':
@@ -1124,6 +1128,22 @@ void main() {
             if (uuid == NikonBleUuids.serverDeviceNameCharacteristic) {
               bleOps.add('read:2003');
               return Uint8List.fromList([...ascii.encode('Z_5_8002847'), 0x00]);
+            }
+            if (uuid == NikonBleUuids.lssFeatureCharacteristic) {
+              bleOps.add('read:2009');
+              return Uint8List.fromList([0x01, 0x00]);
+            }
+            if (uuid == NikonBleUuids.modelNumberStringCharacteristic) {
+              bleOps.add('read:2a24');
+              return Uint8List.fromList(ascii.encode('Z 5'));
+            }
+            if (uuid == NikonBleUuids.lssSerialNumberCharacteristic) {
+              bleOps.add('read:200b');
+              return Uint8List.fromList(ascii.encode('1352593'));
+            }
+            if (uuid == NikonBleUuids.firmwareRevisionStringCharacteristic) {
+              bleOps.add('read:2a26');
+              return Uint8List.fromList(ascii.encode('1.50'));
             }
             return null;
           case 'bleCreateBond':
@@ -1177,14 +1197,26 @@ void main() {
         [...expectedFiveCccds, ...expectedFiveCccds],
       );
       expect(
+        timeWrites,
+        hasLength(1),
+      );
+      expect(timeWrites.single.length, 10);
+      expect(
         bleOps,
         [
           'bleConnect:DF:80:96:A2:19:DF',
           'write:2000:stage1',
           'write:2000:stage3',
           'write:2002',
+          'read:2003',
+          'write:2006',
+          'read:2009',
+          'read:2a24',
+          'read:200b',
+          'read:2a26',
+          'read:2009',
           'bleDisconnect',
-          'blePairClassicCamera:Z 5_8002847:null',
+          'blePairClassicCamera:Z 5_8002847:Z_5_8002847',
           'bleStartScan',
           'bleConnect:D5:19:99:DB:13:CD',
           'write:2000:stage1',
@@ -1742,6 +1774,8 @@ void main() {
               });
             } else if (uuid == NikonBleUuids.deviceIdCharacteristic) {
               bleOps.add('write:2002');
+            } else if (uuid == NikonBleUuids.timeCharacteristic) {
+              bleOps.add('write:2006');
             }
             return true;
           case 'bleReadCharacteristic':
@@ -1758,6 +1792,22 @@ void main() {
             if (uuid == NikonBleUuids.serverDeviceNameCharacteristic) {
               bleOps.add('read:2003');
               return Uint8List.fromList([...ascii.encode('Z_6II_9001234'), 0x00]);
+            }
+            if (uuid == NikonBleUuids.lssFeatureCharacteristic) {
+              bleOps.add('read:2009');
+              return Uint8List.fromList([0x01, 0x00]);
+            }
+            if (uuid == NikonBleUuids.modelNumberStringCharacteristic) {
+              bleOps.add('read:2a24');
+              return Uint8List.fromList(ascii.encode('Z 6II'));
+            }
+            if (uuid == NikonBleUuids.lssSerialNumberCharacteristic) {
+              bleOps.add('read:200b');
+              return Uint8List.fromList(ascii.encode('9001234'));
+            }
+            if (uuid == NikonBleUuids.firmwareRevisionStringCharacteristic) {
+              bleOps.add('read:2a26');
+              return Uint8List.fromList(ascii.encode('1.60'));
             }
             return null;
           default:
@@ -1812,6 +1862,12 @@ void main() {
           'write:2000:stage3',
           'write:2002',
           'read:2003',
+          'write:2006',
+          'read:2009',
+          'read:2a24',
+          'read:200b',
+          'read:2a26',
+          'read:2009',
           'bleHasClassicCameraBond',
           'bleDisconnect',
           'blePairClassicCamera:Z_6II_9001234:Z_6II_9001234',
@@ -1906,6 +1962,8 @@ void main() {
               });
             } else if (uuid == NikonBleUuids.deviceIdCharacteristic) {
               bleOps.add('write:2002');
+            } else if (uuid == NikonBleUuids.timeCharacteristic) {
+              bleOps.add('write:2006');
             }
             return true;
           case 'bleReadCharacteristic':
@@ -1942,6 +2000,22 @@ void main() {
             if (uuid == NikonBleUuids.serverDeviceNameCharacteristic) {
               bleOps.add('read:2003');
               return Uint8List.fromList([...ascii.encode('Z_6II_9001234'), 0x00]);
+            }
+            if (uuid == NikonBleUuids.lssFeatureCharacteristic) {
+              bleOps.add('read:2009');
+              return Uint8List.fromList([0x01, 0x00]);
+            }
+            if (uuid == NikonBleUuids.modelNumberStringCharacteristic) {
+              bleOps.add('read:2a24');
+              return Uint8List.fromList(ascii.encode('Z 6II'));
+            }
+            if (uuid == NikonBleUuids.lssSerialNumberCharacteristic) {
+              bleOps.add('read:200b');
+              return Uint8List.fromList(ascii.encode('9001234'));
+            }
+            if (uuid == NikonBleUuids.firmwareRevisionStringCharacteristic) {
+              bleOps.add('read:2a26');
+              return Uint8List.fromList(ascii.encode('1.60'));
             }
             return null;
           default:
@@ -1982,6 +2056,12 @@ void main() {
           'write:2000:stage3',
           'write:2002',
           'read:2003',
+          'write:2006',
+          'read:2009',
+          'read:2a24',
+          'read:200b',
+          'read:2a26',
+          'read:2009',
           'bleHasClassicCameraBond:Z_6II_9001234',
           'write:2000:stage1',
           'write:2000:stage3',
@@ -1993,6 +2073,50 @@ void main() {
       );
       expect(store.forBrand(CameraBrand.nikon)?.wifiSsid, 'Z_6II_9001234');
       expect(store.forBrand(CameraBrand.nikon)?.wifiPassphrase, 'WNIKONZ62');
+    });
+
+    test('connectDevice ignores concurrent duplicate calls while in-flight and resets state cleanly', () async {
+      final connectGate = Completer<bool>();
+      var bleConnectCount = 0;
+
+      nativeCallOverride = (call) async {
+        switch (call.method) {
+          case 'bleStopScan':
+            return null;
+          case 'bleConnect':
+            bleConnectCount++;
+            return connectGate.future;
+          default:
+            return null;
+        }
+      };
+
+      final ble = BleGpsController(classicBondSwitchDelay: Duration.zero);
+      addTearDown(ble.dispose);
+      ble.init();
+
+      const cam = NativeBleDevice(
+        deviceId: 'E6:9D:82:A5:B4:C7',
+        name: 'Z_5_8002847',
+        rssi: -48,
+        bonded: false,
+        isCamera: true,
+        fromLiveScan: true,
+      );
+
+      final firstFuture = ble.connectDevice(cam);
+      await Future<void>.delayed(Duration.zero);
+      expect(ble.isConnecting, isTrue);
+      expect(ble.connectingDeviceId, 'E6:9D:82:A5:B4:C7');
+
+      final secondResult = await ble.connectDevice(cam);
+      expect(secondResult, isFalse);
+      expect(bleConnectCount, 1);
+
+      connectGate.complete(false);
+      expect(await firstFuture, isFalse);
+      expect(ble.isConnecting, isFalse);
+      expect(ble.connectingDeviceId, isNull);
     });
 
     test('GATT status=19 and GATT_STATUS(19) surface clear SnapBridge/pairing-mode error message', () async {

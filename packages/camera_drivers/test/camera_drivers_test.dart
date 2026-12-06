@@ -230,9 +230,41 @@ void main() {
         t,
         utcOffset: const Duration(hours: 8),
       );
+      expect(encodedTime.length, 10);
+      expect(encodedTime[7], 0x00);
+      expect(encodedTime[8], 0x08);
+      expect(encodedTime[9], 0x00);
       final decodedTime = NikonBleCodec.decodeTimePayload(encodedTime);
       expect(decodedTime.year, 2026);
+      expect(decodedTime.month, 11);
+      expect(decodedTime.day, 30);
+      expect(decodedTime.hour, 7);
+      expect(decodedTime.minute, 20);
+      expect(decodedTime.second, 0);
       expect(decodedTime.utcOffsetMinutes, 480);
+      expect(decodedTime.dst, isFalse);
+
+      final halfHourNeg = NikonBleCodec.encodeTimePayload(
+        DateTime(2026, 11, 30, 10, 0, 0),
+        utcOffset: const Duration(hours: -3, minutes: -30),
+      );
+      expect(halfHourNeg.sublist(7, 10), [0x00, 0xFD, 30]);
+      final decodedHalfNeg = NikonBleCodec.decodeTimePayload(halfHourNeg);
+      expect(decodedHalfNeg.hour, 13);
+      expect(decodedHalfNeg.minute, 30);
+      expect(decodedHalfNeg.utcOffsetMinutes, -210);
+      expect(decodedHalfNeg.dst, isFalse);
+
+      final dstNeg = NikonBleCodec.encodeTimePayload(
+        DateTime(2026, 7, 1, 12, 0, 0),
+        utcOffset: const Duration(hours: -4),
+        dst: true,
+      );
+      expect(dstNeg.sublist(7, 10), [0x04, 0xFB, 0]);
+      final decodedDstNeg = NikonBleCodec.decodeTimePayload(dstNeg);
+      expect(decodedDstNeg.hour, 16);
+      expect(decodedDstNeg.utcOffsetMinutes, -240);
+      expect(decodedDstNeg.dst, isTrue);
 
       final geo = const NikonBleCompanion().encodeGps(
         latitude: 35.6895,

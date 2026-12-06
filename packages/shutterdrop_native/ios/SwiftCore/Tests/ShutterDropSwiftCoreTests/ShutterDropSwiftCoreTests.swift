@@ -25,7 +25,11 @@ final class ShutterDropSwiftCoreTests: XCTestCase {
         )
         XCTAssertEqual(data.count, 10)
         XCTAssertEqual(UInt16(data[0]) | (UInt16(data[1]) << 8), 2026)
-        XCTAssertEqual(data[7], 32)
+        XCTAssertEqual(data[4], 7)
+        XCTAssertEqual(data[5], 30)
+        XCTAssertEqual(data[7], 0)
+        XCTAssertEqual(data[8], 8)
+        XCTAssertEqual(data[9], 0)
     }
 
     func testGeoPayloadLayout() {

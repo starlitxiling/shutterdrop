@@ -11,6 +11,18 @@ abstract final class NikonBleUuids {
   static const String smartDeviceService =
       '0000de00-3dd4-4255-8d62-6dc7b9bd5561';
 
+  /// Standard Bluetooth SIG Device Information Service UUID (`0000180A`).
+  static const String deviceInformationService =
+      '0000180a-0000-1000-8000-00805f9b34fb';
+
+  /// `00002A24` MODEL_NUMBER_STRING (Read, under `0000180A`).
+  static const String modelNumberStringCharacteristic =
+      '00002a24-0000-1000-8000-00805f9b34fb';
+
+  /// `00002A26` FIRMWARE_REVISION_STRING (Read, under `0000180A`).
+  static const String firmwareRevisionStringCharacteristic =
+      '00002a26-0000-1000-8000-00805f9b34fb';
+
   /// `00002000` AUTHENTICATION (Indicate + Write) — 4-stage Blowfish CBC-MAC.
   static const String pairCharacteristic =
       '00002000-3dd4-4255-8d62-6dc7b9bd5561';
@@ -48,9 +60,17 @@ abstract final class NikonBleUuids {
   static const String lssControlPointCharacteristic =
       '00002008-3dd4-4255-8d62-6dc7b9bd5561';
 
+  /// `00002009` LSS_FEATURE (Read, camera LSS capability flags).
+  static const String lssFeatureCharacteristic =
+      '00002009-3dd4-4255-8d62-6dc7b9bd5561';
+
   /// `0000200A` LSS_CONTROL_POINT_2 (Notify + RW).
   static const String lssControlPoint2Characteristic =
       '0000200a-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `0000200B` LSS_SERIAL_NUMBER_STRING (Read, camera serial string).
+  static const String lssSerialNumberCharacteristic =
+      '0000200b-3dd4-4255-8d62-6dc7b9bd5561';
 
   /// `00002020` LSS status characteristic (Notify).
   static const String lssStatusCharacteristic2020 =
@@ -169,18 +189,28 @@ abstract final class NikonBleCodec {
     bool dst = false,
   }) {
     final offset = utcOffset ?? localTime.timeZoneOffset;
-    final quarterHours = (offset.inMinutes / 15).round().clamp(-48, 56);
+    final utc = DateTime.utc(
+      localTime.year,
+      localTime.month,
+      localTime.day,
+      localTime.hour,
+      localTime.minute,
+      localTime.second,
+    ).subtract(offset);
+    final totalMinutes = offset.inMinutes.clamp(-720, 840);
+    final dstCode = dst ? 0x04 : 0x00;
+    final standardMinutes = dst ? (totalMinutes - 60) : totalMinutes;
     final bytes = Uint8List(10);
     final view = ByteData.sublistView(bytes);
-    view.setUint16(0, localTime.year, Endian.little);
-    bytes[2] = localTime.month;
-    bytes[3] = localTime.day;
-    bytes[4] = localTime.hour;
-    bytes[5] = localTime.minute;
-    bytes[6] = localTime.second;
-    view.setInt8(7, quarterHours);
-    bytes[8] = dst ? 1 : 0;
-    bytes[9] = 0;
+    view.setUint16(0, utc.year, Endian.little);
+    bytes[2] = utc.month;
+    bytes[3] = utc.day;
+    bytes[4] = utc.hour;
+    bytes[5] = utc.minute;
+    bytes[6] = utc.second;
+    bytes[7] = dstCode;
+    view.setInt8(8, (standardMinutes ~/ 60).clamp(-12, 14));
+    bytes[9] = standardMinutes.abs() % 60;
     return bytes;
   }
 
@@ -189,6 +219,17 @@ abstract final class NikonBleCodec {
       throw ArgumentError('Nikon TIME payload requires 10 bytes');
     }
     final view = ByteData.sublistView(bytes);
+    final dstOffset = bytes[7];
+    final dstMinutes = switch (dstOffset) {
+      0x02 => 30,
+      0x04 => 60,
+      0x08 => 120,
+      _ => 0,
+    };
+    final tzHours = view.getInt8(8);
+    final tzMins = bytes[9];
+    final standardMinutes =
+        tzHours < 0 ? tzHours * 60 - tzMins : tzHours * 60 + tzMins;
     return DecodedNikonTime(
       year: view.getUint16(0, Endian.little),
       month: bytes[2],
@@ -196,8 +237,8 @@ abstract final class NikonBleCodec {
       hour: bytes[4],
       minute: bytes[5],
       second: bytes[6],
-      utcOffsetMinutes: view.getInt8(7) * 15,
-      dst: bytes[8] != 0,
+      utcOffsetMinutes: standardMinutes + dstMinutes,
+      dst: dstOffset != 0,
     );
   }
 
