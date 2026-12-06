@@ -804,6 +804,7 @@ class BleGpsController extends ChangeNotifier {
     int? clientDeviceIdOverride,
     int? clientNonceOverride,
     bool deferPostAuthReads = false,
+    String? advertisedDeviceName,
   }) async {
     final effectiveStore = savedCameras ?? _savedCameras;
     if (effectiveStore != null && !effectiveStore.isLoaded) {
@@ -953,8 +954,8 @@ class BleGpsController extends ChangeNotifier {
       }
 
       serverDeviceName = await _readNikonServerDeviceName();
-    } else if (!_hasConcreteCameraName(_connectedDeviceName) &&
-        !_hasConcreteCameraName(existingNikon?.bleDeviceName)) {
+    } else if (!_hasConcreteCameraName(
+        advertisedDeviceName ?? _connectedDeviceName)) {
       serverDeviceName = await _readNikonServerDeviceName();
     }
 
@@ -1042,6 +1043,7 @@ class BleGpsController extends ChangeNotifier {
         try {
           final authRes = await _runNikonBlowfishAuth(
             deferPostAuthReads: !alreadyClassicBonded,
+            advertisedDeviceName: device.name,
           );
           authSucceeded = authRes.authenticated;
           authClientDeviceId = authRes.clientDeviceId;
@@ -1057,6 +1059,23 @@ class BleGpsController extends ChangeNotifier {
               serverDeviceName: serverDeviceName,
               fallbackName: existingSavedName,
             );
+            if (alreadyClassicBonded) {
+              try {
+                await _runNikonBlowfishAuth(
+                  clientDeviceIdOverride: authClientDeviceId,
+                  clientNonceOverride: authClientNonce,
+                  deferPostAuthReads: false,
+                  advertisedDeviceName: device.name,
+                );
+              } catch (e) {
+                _appendLog(
+                  direction: 'ERR',
+                  uuid: NikonBleUuids.connectionConfigCharacteristic,
+                  payload: Uint8List(0),
+                  note: 'Post-auth 2001/2004 read error: $e',
+                );
+              }
+            }
           }
           if (alreadyClassicBonded) {
             _appendLog(
@@ -1094,7 +1113,9 @@ class BleGpsController extends ChangeNotifier {
           var classicBonded = false;
           try {
             classicBonded = await _native.blePairClassicCamera(
-              cameraName: device.name,
+              cameraName: _hasConcreteCameraName(device.name)
+                  ? device.name
+                  : (serverDeviceName ?? existingSavedName ?? device.name),
               serverDeviceName: serverDeviceName,
             );
           } catch (e) {
