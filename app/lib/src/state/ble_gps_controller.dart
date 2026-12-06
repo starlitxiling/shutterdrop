@@ -1716,14 +1716,27 @@ class BleGpsController extends ChangeNotifier {
             );
             if (cp != null && cp.length >= 2 && (cp[1] & 0x0F) == 0x01) {
               final cleared = Uint8List.fromList(<int>[cp[0], cp[1] & 0xF0]);
-              await _native.bleWriteCharacteristic(
+              final cpOk = await _native.bleWriteCharacteristic(
                 serviceUuid: NikonBleUuids.smartDeviceService,
                 characteristicUuid: NikonBleUuids.lssControlPointCharacteristic,
                 bytes: cleared,
               );
+              _appendLog(
+                direction: 'TX',
+                uuid: NikonBleUuids.lssControlPointCharacteristic,
+                payload: cleared,
+                note: cpOk
+                    ? 'Cleared Nikon 0x2008 ConnectionRequest flag'
+                    : 'Failed to clear Nikon 0x2008 ConnectionRequest flag',
+              );
             }
-          } catch (_) {
-            // Best-effort 00002008 ConnectionRequest clear; non-fatal.
+          } catch (e) {
+            _appendLog(
+              direction: 'ERR',
+              uuid: NikonBleUuids.lssControlPointCharacteristic,
+              payload: Uint8List(0),
+              note: 'Best-effort 0x2008 ConnectionRequest clear error: $e',
+            );
           }
 
           final wakeBytes = Uint8List.fromList(const <int>[0x01]);
@@ -1749,8 +1762,13 @@ class BleGpsController extends ChangeNotifier {
             try {
               await _native.bleSetGpsSyncEnabled(false);
               await _native.bleDisconnect();
-            } catch (_) {
-              // Best-effort BLE release after 0x2005 [0x01] so camera raises Wi-Fi AP.
+            } catch (e) {
+              _appendLog(
+                direction: 'ERR',
+                uuid: NikonBleUuids.connectionEstablishmentCharacteristic,
+                payload: Uint8List(0),
+                note: 'Best-effort BLE release after 0x2005 [0x01] failed: $e',
+              );
             }
             _connected = false;
             _gpsSyncEnabled = false;

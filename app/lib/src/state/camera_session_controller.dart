@@ -1922,7 +1922,11 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
-  Future<void> sleepBackAndDisconnect({BleGpsController? ble}) async {
+  Future<void> sleepBackAndDisconnect({
+    BleGpsController? ble,
+    Duration scanTimeout = const Duration(seconds: 4),
+    Duration connectTimeout = const Duration(seconds: 12),
+  }) async {
     final brand = activeBrand;
     final profile = PowerOffWakeupCatalog.forBrand(brand);
     var sleepSent = false;
@@ -1936,8 +1940,8 @@ class CameraSessionController extends ChangeNotifier {
             ble: ble,
             saved: saved,
             serviceUuid: profile.bleServiceUuid,
-            scanTimeout: const Duration(seconds: 2),
-            connectTimeout: const Duration(seconds: 4),
+            scanTimeout: scanTimeout,
+            connectTimeout: connectTimeout,
           );
         }
       }

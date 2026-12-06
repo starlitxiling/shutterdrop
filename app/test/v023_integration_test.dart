@@ -3181,7 +3181,10 @@ void main() {
       recordedNativeCalls.clear();
       hangBleConnect = true;
       await cam.connectBrandSimulator(CameraBrand.nikon);
-      await cam.sleepBackAndDisconnect(ble: ble);
+      await cam.sleepBackAndDisconnect(
+        ble: ble,
+        connectTimeout: const Duration(seconds: 4),
+      );
       expect(
         recordedNativeCalls.any((c) => c.method == 'bleDisconnect'),
         isTrue,
