@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:camera_core/camera_core.dart';
@@ -237,6 +238,21 @@ class _HookedHttpClient implements HttpClient {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _DeterministicNon01Random implements math.Random {
+  @override
+  int nextInt(int max) {
+    if (max <= 1) return 0;
+    if (max == 0x10000) return 0xABCD;
+    return 0x42 % max;
+  }
+
+  @override
+  double nextDouble() => 0.5;
+
+  @override
+  bool nextBool() => true;
 }
 
 void main() {
@@ -792,6 +808,250 @@ void main() {
               w.bytes[0] == 0x80,
         ),
         isTrue,
+      );
+    });
+
+    test('fresh Nikon Blowfish auth forces clientDeviceId low byte 0x01 and reuses saved ID', () async {
+      final stored = <String>[];
+      Uint8List? capturedStage1;
+
+      nativeCallOverride = (call) async {
+        switch (call.method) {
+          case 'getStringList':
+            return List<String>.from(stored);
+          case 'setStringList':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            stored
+              ..clear()
+              ..addAll((args['values'] as List).map((e) => e.toString()));
+            return null;
+          case 'bleConnect':
+            return true;
+          case 'bleEnableSubscription':
+            return true;
+          case 'bleWriteCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            final copy = Uint8List.fromList(args['bytes'] as Uint8List);
+            if (uuid == NikonBleUuids.pairCharacteristic && copy[0] == 0x01) {
+              capturedStage1 = copy;
+              final camTs8 = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+              final ourView = ByteData.sublistView(copy, 1, 9);
+              final camView = ByteData.sublistView(camTs8);
+              const saltIdx = 2;
+              final salt = NikonBlowfishMac.salts[saltIdx];
+              final mac = NikonBlowfishMac.hashWords([
+                salt.left,
+                salt.right,
+                camView.getUint32(0, Endian.big),
+                camView.getUint32(4, Endian.big),
+                ourView.getUint32(0, Endian.big),
+                ourView.getUint32(4, Endian.big),
+              ]);
+              final stage2 = Uint8List(17);
+              stage2[0] = 0x02;
+              stage2.setRange(1, 9, camTs8);
+              ByteData.sublistView(stage2).setUint32(9, mac.left, Endian.big);
+              ByteData.sublistView(stage2).setUint32(13, mac.right, Endian.big);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage2,
+                });
+              });
+            } else if (uuid == NikonBleUuids.pairCharacteristic &&
+                copy[0] == 0x03) {
+              final stage4 = Uint8List(17);
+              stage4[0] = 0x04;
+              stage4.setRange(1, 9, [1, 2, 3, 4, 5, 6, 7, 8]);
+              stage4.setRange(9, 17, [...ascii.encode('8002847'), 0x00]);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage4,
+                });
+              });
+            }
+            return true;
+          case 'bleReadCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            if (uuid == NikonBleUuids.powerControlCharacteristic) {
+              return Uint8List.fromList([0x01]);
+            }
+            return null;
+          default:
+            return null;
+        }
+      };
+
+      final store = SavedCameraStore();
+      addTearDown(store.dispose);
+      await store.load();
+
+      final ble = BleGpsController(
+        savedCameras: store,
+        random: _DeterministicNon01Random(),
+      );
+      addTearDown(ble.dispose);
+      ble.init();
+
+      expect(
+        await ble.connectByDeviceId('D1:22:33:44:55:66', deviceName: 'Z 5_8002847'),
+        isTrue,
+      );
+      final outcome = await ble.wakeupCameraWifi(
+        brand: CameraBrand.nikon,
+        savedCameras: store,
+      );
+      expect(outcome.succeeded, isTrue);
+      expect(outcome.clientDeviceId, isNotNull);
+      expect(outcome.clientDeviceId! & 0xFF, 0x01);
+      expect(outcome.clientDeviceId, 0xABCDAB01);
+      expect(capturedStage1, isNotNull);
+      expect(ByteData.sublistView(capturedStage1!).getUint32(9, Endian.little), 0xABCDAB01);
+      expect(capturedStage1![9], 0x01);
+      expect(store.forBrand(CameraBrand.nikon)?.bleClientDeviceId, 0xABCDAB01);
+    });
+
+    test('connectDevice triggers bleCreateBond only for unbonded Nikon devices AFTER Stage 4 + 2002 + 2001/2004 finish', () async {
+      final bleOps = <String>[];
+
+      nativeCallOverride = (call) async {
+        switch (call.method) {
+          case 'bleStopScan':
+            return null;
+          case 'bleConnect':
+            bleOps.add('bleConnect');
+            return true;
+          case 'bleEnableSubscription':
+            return true;
+          case 'bleWriteCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            final copy = Uint8List.fromList(args['bytes'] as Uint8List);
+            if (uuid == NikonBleUuids.pairCharacteristic && copy[0] == 0x01) {
+              bleOps.add('write:2000:stage1');
+              final camTs8 = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+              final ourView = ByteData.sublistView(copy, 1, 9);
+              final camView = ByteData.sublistView(camTs8);
+              const saltIdx = 2;
+              final salt = NikonBlowfishMac.salts[saltIdx];
+              final mac = NikonBlowfishMac.hashWords([
+                salt.left,
+                salt.right,
+                camView.getUint32(0, Endian.big),
+                camView.getUint32(4, Endian.big),
+                ourView.getUint32(0, Endian.big),
+                ourView.getUint32(4, Endian.big),
+              ]);
+              final stage2 = Uint8List(17);
+              stage2[0] = 0x02;
+              stage2.setRange(1, 9, camTs8);
+              ByteData.sublistView(stage2).setUint32(9, mac.left, Endian.big);
+              ByteData.sublistView(stage2).setUint32(13, mac.right, Endian.big);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage2,
+                });
+              });
+            } else if (uuid == NikonBleUuids.pairCharacteristic &&
+                copy[0] == 0x03) {
+              bleOps.add('write:2000:stage3');
+              final stage4 = Uint8List(17);
+              stage4[0] = 0x04;
+              stage4.setRange(1, 9, [1, 2, 3, 4, 5, 6, 7, 8]);
+              stage4.setRange(9, 17, [...ascii.encode('8002847'), 0x00]);
+              scheduleMicrotask(() {
+                emitNativeEvent({
+                  'type': 'ble_characteristic_changed',
+                  'characteristicUuid': NikonBleUuids.pairCharacteristic,
+                  'bytes': stage4,
+                });
+              });
+            } else if (uuid == NikonBleUuids.deviceIdCharacteristic) {
+              bleOps.add('write:2002');
+            }
+            return true;
+          case 'bleReadCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            if (uuid == NikonBleUuids.powerControlCharacteristic) {
+              bleOps.add('read:2001');
+              return Uint8List.fromList([0x01]);
+            }
+            if (uuid == NikonBleUuids.connectionConfigCharacteristic) {
+              bleOps.add('read:2004');
+              return Uint8List(0);
+            }
+            return null;
+          case 'bleCreateBond':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            bleOps.add('bleCreateBond:${args['deviceId']}');
+            return true;
+          default:
+            return null;
+        }
+      };
+
+      final ble = BleGpsController(random: _DeterministicNon01Random());
+      addTearDown(ble.dispose);
+      ble.init();
+
+      const unbondedNikon = NativeBleDevice(
+        deviceId: 'E1:11:22:33:44:55',
+        name: 'Z 5_8002847',
+        rssi: -52,
+        bonded: false,
+        isCamera: true,
+        fromLiveScan: true,
+        manufacturerCompanyId: NikonBleUuids.companyId,
+        manufacturerData: [0x01, 0x00],
+      );
+
+      expect(await ble.connectDevice(unbondedNikon), isTrue);
+      expect(
+        bleOps,
+        [
+          'bleConnect',
+          'write:2000:stage1',
+          'write:2000:stage3',
+          'write:2002',
+          'read:2001',
+          'read:2004',
+          'bleCreateBond:E1:11:22:33:44:55',
+        ],
+      );
+
+      await ble.disconnect();
+      bleOps.clear();
+
+      const bondedNikon = NativeBleDevice(
+        deviceId: 'E1:11:22:33:44:55',
+        name: 'Z 5_8002847',
+        rssi: -52,
+        bonded: true,
+        isCamera: true,
+        fromLiveScan: true,
+        manufacturerCompanyId: NikonBleUuids.companyId,
+        manufacturerData: [0x01, 0x00],
+      );
+
+      expect(await ble.connectDevice(bondedNikon), isTrue);
+      expect(
+        bleOps,
+        [
+          'bleConnect',
+          'write:2000:stage1',
+          'write:2000:stage3',
+          'write:2002',
+          'read:2001',
+          'read:2004',
+        ],
       );
     });
 

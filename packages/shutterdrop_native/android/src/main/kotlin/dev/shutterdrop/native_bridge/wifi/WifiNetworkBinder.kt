@@ -83,6 +83,28 @@ class WifiNetworkBinder(private val context: Context) {
                 cleaned
             }
         }
+
+        internal fun isVpnCapabilities(
+            hasVpnTransport: Boolean,
+            hasNotVpnCapability: Boolean,
+        ): Boolean = hasVpnTransport && !hasNotVpnCapability
+
+        internal fun <N> evaluateVpnActive(
+            getActiveNetwork: () -> N?,
+            getAllNetworks: () -> Array<N>,
+            isVpnNetwork: (N) -> Boolean,
+        ): Boolean {
+            return try {
+                val active = getActiveNetwork()
+                if (active != null) {
+                    isVpnNetwork(active)
+                } else {
+                    getAllNetworks().any(isVpnNetwork)
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     private data class LinkIpInfo(
@@ -516,22 +538,19 @@ class WifiNetworkBinder(private val context: Context) {
     }
 
     fun isVpnActive(): Boolean {
-        return try {
-            @Suppress("DEPRECATION")
-            val candidates = connectivityManager.allNetworks.toMutableList()
-            connectivityManager.activeNetwork?.let { active ->
-                if (!candidates.contains(active)) {
-                    candidates.add(active)
-                }
-            }
-            candidates.any { network ->
-                val caps = connectivityManager.getNetworkCapabilities(network) ?: return@any false
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            }
-        } catch (_: Exception) {
-            false
-        }
+        @Suppress("DEPRECATION")
+        return evaluateVpnActive(
+            getActiveNetwork = { connectivityManager.activeNetwork },
+            getAllNetworks = { connectivityManager.allNetworks },
+            isVpnNetwork = { network ->
+                val caps = connectivityManager.getNetworkCapabilities(network)
+                    ?: return@evaluateVpnActive false
+                isVpnCapabilities(
+                    hasVpnTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                    hasNotVpnCapability = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+                )
+            },
+        )
     }
 
     fun openVpnSettings(activity: Activity?): Boolean {

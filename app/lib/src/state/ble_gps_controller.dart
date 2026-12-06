@@ -686,6 +686,11 @@ class BleGpsController extends ChangeNotifier {
     }
   }
 
+  /// Nikon SnapBridge Smart-Device fresh pairing requires `clientDeviceId`'s
+  /// low byte to be `0x01`.
+  int _generateNikonClientDeviceId() =>
+      (_generateNonZeroUint32() & 0xFFFFFF00) | 0x01;
+
   Uint8List _generateTimestamp8() {
     final out = Uint8List(8);
     for (var i = 0; i < 8; i++) {
@@ -749,7 +754,7 @@ class BleGpsController extends ChangeNotifier {
     }
     final existingNikon = effectiveStore?.forBrand(CameraBrand.nikon);
     final clientDeviceId =
-        existingNikon?.bleClientDeviceId ?? _generateNonZeroUint32();
+        existingNikon?.bleClientDeviceId ?? _generateNikonClientDeviceId();
     final clientNonce =
         existingNikon?.bleClientNonce ?? _generateNonZeroUint32();
     if (effectiveStore != null &&
@@ -923,10 +928,32 @@ class BleGpsController extends ChangeNotifier {
         deviceName: device.name,
       );
       if (inferredBrand == CameraBrand.nikon) {
+        var authSucceeded = false;
         try {
-          await _runNikonBlowfishAuth();
+          final authRes = await _runNikonBlowfishAuth();
+          authSucceeded = authRes.authenticated;
         } catch (e) {
           _lastError ??= '尼康蓝牙鉴权未完成：$e（首次配对请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，并关闭 SnapBridge）';
+        }
+        if (authSucceeded && !device.bonded) {
+          try {
+            final bondStarted = await _native.bleCreateBond(device.deviceId);
+            _appendLog(
+              direction: 'INFO',
+              uuid: NikonBleUuids.pairCharacteristic,
+              payload: Uint8List(0),
+              note: bondStarted
+                  ? 'Triggered Android BLE system bond request for ${device.deviceId}'
+                  : 'BLE system bond request skipped or already pending for ${device.deviceId}',
+            );
+          } catch (e) {
+            _appendLog(
+              direction: 'INFO',
+              uuid: NikonBleUuids.pairCharacteristic,
+              payload: Uint8List(0),
+              note: 'Non-fatal bleCreateBond error for ${device.deviceId}: $e',
+            );
+          }
         }
       }
 

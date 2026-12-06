@@ -1,0 +1,145 @@
+package dev.shutterdrop.native_bridge.wifi
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WifiNetworkBinderTest {
+
+    private data class FakeNetwork(
+        val id: String,
+        val hasVpnTransport: Boolean,
+        val hasNotVpnCapability: Boolean,
+        val hasCaps: Boolean = true,
+    )
+
+    private fun checkCaps(network: FakeNetwork): Boolean {
+        if (!network.hasCaps) return false
+        return WifiNetworkBinder.isVpnCapabilities(
+            hasVpnTransport = network.hasVpnTransport,
+            hasNotVpnCapability = network.hasNotVpnCapability,
+        )
+    }
+
+    @Test
+    fun `active non-VPN network returns false even when tun0 exists in allNetworks`() {
+        val wlan0 = FakeNetwork(
+            id = "wlan0",
+            hasVpnTransport = false,
+            hasNotVpnCapability = true,
+        )
+        val tun0 = FakeNetwork(
+            id = "tun0",
+            hasVpnTransport = true,
+            hasNotVpnCapability = false,
+        )
+        var allNetworksRead = false
+
+        val activeVpn = WifiNetworkBinder.evaluateVpnActive(
+            getActiveNetwork = { wlan0 },
+            getAllNetworks = {
+                allNetworksRead = true
+                arrayOf(wlan0, tun0)
+            },
+            isVpnNetwork = ::checkCaps,
+        )
+
+        assertFalse("Per-UID bypass of FlClash must not trigger VPN warning", activeVpn)
+        assertFalse("allNetworks must not be scanned when activeNetwork is non-null", allNetworksRead)
+    }
+
+    @Test
+    fun `active VPN network returns true`() {
+        val tun0 = FakeNetwork(
+            id = "tun0",
+            hasVpnTransport = true,
+            hasNotVpnCapability = false,
+        )
+
+        val activeVpn = WifiNetworkBinder.evaluateVpnActive(
+            getActiveNetwork = { tun0 },
+            getAllNetworks = { emptyArray() },
+            isVpnNetwork = ::checkCaps,
+        )
+
+        assertTrue(activeVpn)
+    }
+
+    @Test
+    fun `active network with null capabilities returns false without falling back to allNetworks`() {
+        val activeMissingCaps = FakeNetwork(
+            id = "wlan0",
+            hasVpnTransport = false,
+            hasNotVpnCapability = false,
+            hasCaps = false,
+        )
+        val tun0 = FakeNetwork(
+            id = "tun0",
+            hasVpnTransport = true,
+            hasNotVpnCapability = false,
+        )
+        var allNetworksRead = false
+
+        val activeVpn = WifiNetworkBinder.evaluateVpnActive(
+            getActiveNetwork = { activeMissingCaps },
+            getAllNetworks = {
+                allNetworksRead = true
+                arrayOf(tun0)
+            },
+            isVpnNetwork = ::checkCaps,
+        )
+
+        assertFalse(activeVpn)
+        assertFalse(allNetworksRead)
+    }
+
+    @Test
+    fun `null active network falls back to scanning allNetworks`() {
+        val wlan0 = FakeNetwork(
+            id = "wlan0",
+            hasVpnTransport = false,
+            hasNotVpnCapability = true,
+        )
+        val tun0 = FakeNetwork(
+            id = "tun0",
+            hasVpnTransport = true,
+            hasNotVpnCapability = false,
+        )
+
+        assertTrue(
+            WifiNetworkBinder.evaluateVpnActive(
+                getActiveNetwork = { null },
+                getAllNetworks = { arrayOf(wlan0, tun0) },
+                isVpnNetwork = ::checkCaps,
+            ),
+        )
+        assertFalse(
+            WifiNetworkBinder.evaluateVpnActive(
+                getActiveNetwork = { null },
+                getAllNetworks = { arrayOf(wlan0) },
+                isVpnNetwork = ::checkCaps,
+            ),
+        )
+    }
+
+    @Test
+    fun `VPN transport with NET_CAPABILITY_NOT_VPN does not count as active VPN`() {
+        assertFalse(
+            WifiNetworkBinder.isVpnCapabilities(
+                hasVpnTransport = true,
+                hasNotVpnCapability = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `exceptions from connectivity queries are caught and return false`() {
+        val result = WifiNetworkBinder.evaluateVpnActive<FakeNetwork>(
+            getActiveNetwork = { throw SecurityException("denied") },
+            getAllNetworks = { emptyArray() },
+            isVpnNetwork = ::checkCaps,
+        )
+
+        assertFalse(result)
+    }
+}
