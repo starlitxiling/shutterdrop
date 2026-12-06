@@ -3257,6 +3257,52 @@ void main() {
       expect(res, isFalse);
       expect(cam.vpnHijackDetected, isTrue);
     });
+
+    test('BLE disconnect during in-flight Stage 1 write does not leak an unhandled async error', () async {
+      final uncaughtErrors = <Object>[];
+      await runZonedGuarded(() async {
+        nativeCallOverride = (call) async {
+          switch (call.method) {
+            case 'bleConnect':
+              return true;
+            case 'bleEnableSubscription':
+              return true;
+            case 'bleWriteCharacteristic':
+              final args = Map<Object?, Object?>.from(call.arguments as Map);
+              final uuid = args['characteristicUuid'].toString().toLowerCase();
+              if (uuid == NikonBleUuids.pairCharacteristic) {
+                emitNativeEvent({
+                  'type': 'ble_state',
+                  'state': 'disconnected',
+                });
+                await Future<void>.delayed(Duration.zero);
+                return false;
+              }
+              return true;
+            default:
+              return null;
+          }
+        };
+
+        final ble = BleGpsController();
+        addTearDown(ble.dispose);
+        ble.init();
+
+        expect(
+          await ble.connectByDeviceId(
+            'N1:00:00:00:00:02',
+            deviceName: 'Z_5_8002847',
+          ),
+          isTrue,
+        );
+        final outcome = await ble.wakeupCameraWifi(brand: CameraBrand.nikon);
+        expect(outcome.succeeded, isFalse);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }, (error, _) {
+        uncaughtErrors.add(error);
+      });
+      expect(uncaughtErrors, isEmpty);
+    });
   });
 
   // Reference ShutterDropApp to keep import checked

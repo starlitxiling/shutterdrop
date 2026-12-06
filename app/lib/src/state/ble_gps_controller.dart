@@ -888,6 +888,7 @@ class BleGpsController extends ChangeNotifier {
           bytes.length == NikonBleAuthHandshake.frameLength &&
           bytes[0] == NikonBleAuthHandshake.stage2,
     );
+    unawaited(stage2Future.then<void>((_) {}, onError: (_) {}));
     final wroteStage1 = await _native.bleWriteCharacteristic(
       serviceUuid: NikonBleUuids.smartDeviceService,
       characteristicUuid: NikonBleUuids.pairCharacteristic,
@@ -919,6 +920,7 @@ class BleGpsController extends ChangeNotifier {
           bytes.length == NikonBleAuthHandshake.frameLength &&
           bytes[0] == NikonBleAuthHandshake.stage4,
     );
+    unawaited(stage4Future.then<void>((_) {}, onError: (_) {}));
     final wroteStage3 = await _native.bleWriteCharacteristic(
       serviceUuid: NikonBleUuids.smartDeviceService,
       characteristicUuid: NikonBleUuids.pairCharacteristic,

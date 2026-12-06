@@ -81,8 +81,6 @@ class BleGattManager(
     private var activeGatt: BluetoothGatt? = null
     private var connectCallback: ((Boolean) -> Unit)? = null
     private var connectInProgress = false
-    private var awaitingMtuForDiscovery = false
-    private var pendingMtuDiscoveryTimeout: Runnable? = null
     private var inFlightOp: GattOp? = null
     private var pendingOpTimeout: Runnable? = null
 
@@ -195,34 +193,8 @@ class BleGattManager(
                 synchronized(gattLock) {
                     activeGatt = gatt
                     connectInProgress = true
-                    awaitingMtuForDiscovery = true
-                    scheduleMtuDiscoveryTimeoutLocked(gatt)
                 }
-                val mtuStarted = if (hasBleConnectPermission()) {
-                    try {
-                        gatt.requestMtu(PREFERRED_MTU)
-                    } catch (_: SecurityException) {
-                        false
-                    } catch (_: Exception) {
-                        false
-                    }
-                } else {
-                    false
-                }
-                if (!mtuStarted) {
-                    val shouldDiscover = synchronized(gattLock) {
-                        if (activeGatt === gatt && awaitingMtuForDiscovery) {
-                            awaitingMtuForDiscovery = false
-                            cancelMtuDiscoveryTimeoutLocked()
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if (shouldDiscover) {
-                        startDiscoverServicesOrDisconnect(gatt)
-                    }
-                }
+                startDiscoverServicesOrDisconnect(gatt)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     emitBleError(
@@ -237,16 +209,8 @@ class BleGattManager(
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            val shouldStartDiscovery: Boolean
             val finishedMtuOp: GattOp.RequestMtu?
             synchronized(gattLock) {
-                if (activeGatt === gatt && awaitingMtuForDiscovery) {
-                    awaitingMtuForDiscovery = false
-                    cancelMtuDiscoveryTimeoutLocked()
-                    shouldStartDiscovery = true
-                } else {
-                    shouldStartDiscovery = false
-                }
                 val currentOp = inFlightOp
                 if (currentOp is GattOp.RequestMtu) {
                     inFlightOp = null
@@ -258,9 +222,7 @@ class BleGattManager(
             }
             emitGattLog("INFO", "", ByteArray(0), "MTU changed to $mtu (${describeGattStatus(status)})")
             finishedMtuOp?.onComplete?.invoke(status == BluetoothGatt.GATT_SUCCESS)
-            if (shouldStartDiscovery) {
-                startDiscoverServicesOrDisconnect(gatt)
-            } else if (finishedMtuOp != null) {
+            if (finishedMtuOp != null) {
                 drainGattOpQueue()
             }
         }
@@ -274,8 +236,6 @@ class BleGattManager(
                     return
                 }
                 connectInProgress = false
-                awaitingMtuForDiscovery = false
-                cancelMtuDiscoveryTimeoutLocked()
                 if (succeeded) {
                     characteristics.clear()
                     val serviceParts = ArrayList<String>()
@@ -629,8 +589,6 @@ class BleGattManager(
             activeGatt = null
             characteristics.clear()
             connectInProgress = true
-            awaitingMtuForDiscovery = false
-            cancelMtuDiscoveryTimeoutLocked()
             previousConnectCallback = connectCallback
             connectCallback = onResult
             cancelledOps = drainPendingOpsLocked()
@@ -681,8 +639,6 @@ class BleGattManager(
             activeGatt = null
             characteristics.clear()
             connectInProgress = false
-            awaitingMtuForDiscovery = false
-            cancelMtuDiscoveryTimeoutLocked()
             pendingConnect = connectCallback
             connectCallback = null
             cancelledOps = drainPendingOpsLocked()
@@ -1389,32 +1345,6 @@ class BleGattManager(
         }
     }
 
-    private fun scheduleMtuDiscoveryTimeoutLocked(gatt: BluetoothGatt) {
-        cancelMtuDiscoveryTimeoutLocked()
-        val timeoutRunnable = Runnable {
-            val shouldDiscover = synchronized(gattLock) {
-                if (activeGatt === gatt && awaitingMtuForDiscovery) {
-                    awaitingMtuForDiscovery = false
-                    pendingMtuDiscoveryTimeout = null
-                    true
-                } else {
-                    false
-                }
-            }
-            if (shouldDiscover) {
-                emitGattLog("INFO", "", ByteArray(0), "MTU negotiation timed out; falling back to discoverServices")
-                startDiscoverServicesOrDisconnect(gatt)
-            }
-        }
-        pendingMtuDiscoveryTimeout = timeoutRunnable
-        mainHandler.postDelayed(timeoutRunnable, MTU_NEGOTIATION_TIMEOUT_MS)
-    }
-
-    private fun cancelMtuDiscoveryTimeoutLocked() {
-        pendingMtuDiscoveryTimeout?.let { mainHandler.removeCallbacks(it) }
-        pendingMtuDiscoveryTimeout = null
-    }
-
     private fun handleCharacteristicChanged(
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray,
@@ -1473,8 +1403,6 @@ class BleGattManager(
                 activeGatt = null
                 characteristics.clear()
                 connectInProgress = false
-                awaitingMtuForDiscovery = false
-                cancelMtuDiscoveryTimeoutLocked()
                 pendingConnect = connectCallback
                 connectCallback = null
                 cancelledOps = drainPendingOpsLocked()
@@ -1759,7 +1687,6 @@ class BleGattManager(
         const val CANON_MANUFACTURER_ID = 0x01A9
         private const val PREFERRED_MTU = 185
         private const val GATT_OP_TIMEOUT_MS = 5_000L
-        private const val MTU_NEGOTIATION_TIMEOUT_MS = 3_000L
         private val CCCD_ENABLE_INDICATION = byteArrayOf(0x02, 0x00)
         private val CCCD_ENABLE_NOTIFICATION = byteArrayOf(0x01, 0x00)
 
