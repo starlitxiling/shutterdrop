@@ -48,6 +48,18 @@ abstract final class NikonBleUuids {
   static const String lssControlPointCharacteristic =
       '00002008-3dd4-4255-8d62-6dc7b9bd5561';
 
+  /// `0000200A` LSS_CONTROL_POINT_2 (Notify + RW).
+  static const String lssControlPoint2Characteristic =
+      '0000200a-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002020` LSS status characteristic (Notify).
+  static const String lssStatusCharacteristic2020 =
+      '00002020-3dd4-4255-8d62-6dc7b9bd5561';
+
+  /// `00002021` LSS status characteristic (Notify).
+  static const String lssStatusCharacteristic2021 =
+      '00002021-3dd4-4255-8d62-6dc7b9bd5561';
+
   /// Alias retained for backward compatibility; now points to verified
   /// `00002005` (`CONNECTION_ESTABLISHMENT`).
   static const String experimentalWifiControlCharacteristic =

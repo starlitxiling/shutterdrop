@@ -1,5 +1,7 @@
 package dev.shutterdrop.native_bridge.ble
 
+import android.bluetooth.BluetoothGattCharacteristic
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -92,5 +94,50 @@ class BleGattManagerTest {
         assertFalse(BleGattManager.isGenericCameraLabel("Z_5_8002847"))
         assertFalse(BleGattManager.isGenericCameraLabel("NIKON Z 5"))
         assertFalse(BleGattManager.isGenericCameraLabel(null))
+    }
+
+    @Test
+    fun `resolveCccdEnableValue uses characteristic properties when unambiguous and falls back to preferIndication`() {
+        val indicateOnly = BluetoothGattCharacteristic.PROPERTY_INDICATE
+        val notifyOnly = BluetoothGattCharacteristic.PROPERTY_NOTIFY
+        val both = indicateOnly or notifyOnly
+        val expectedIndicate = byteArrayOf(0x02, 0x00)
+        val expectedNotify = byteArrayOf(0x01, 0x00)
+
+        assertArrayEquals(
+            expectedIndicate,
+            BleGattManager.resolveCccdEnableValue(indicateOnly, preferIndication = false),
+        )
+        assertArrayEquals(
+            expectedIndicate,
+            BleGattManager.resolveCccdEnableValue(indicateOnly, preferIndication = true),
+        )
+
+        assertArrayEquals(
+            expectedNotify,
+            BleGattManager.resolveCccdEnableValue(notifyOnly, preferIndication = true),
+        )
+        assertArrayEquals(
+            expectedNotify,
+            BleGattManager.resolveCccdEnableValue(notifyOnly, preferIndication = false),
+        )
+
+        assertArrayEquals(
+            expectedIndicate,
+            BleGattManager.resolveCccdEnableValue(both, preferIndication = true),
+        )
+        assertArrayEquals(
+            expectedNotify,
+            BleGattManager.resolveCccdEnableValue(both, preferIndication = false),
+        )
+
+        assertArrayEquals(
+            expectedIndicate,
+            BleGattManager.resolveCccdEnableValue(0, preferIndication = true),
+        )
+        assertArrayEquals(
+            expectedNotify,
+            BleGattManager.resolveCccdEnableValue(0, preferIndication = false),
+        )
     }
 }

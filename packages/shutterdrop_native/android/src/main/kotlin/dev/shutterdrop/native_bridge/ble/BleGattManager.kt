@@ -1224,11 +1224,6 @@ class BleGattManager(
             onResult(false)
             return
         }
-        val enableValue = if (indication) {
-            BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-        } else {
-            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        }
         synchronized(gattLock) {
             if (activeGatt == null) {
                 onResult(false)
@@ -1238,6 +1233,7 @@ class BleGattManager(
                 onResult(false)
                 return
             }
+            val enableValue = resolveCccdEnableValue(ch.properties, indication)
             gattOpQueue.addLast(
                 GattOp.EnableSubscription(
                     charUuid = ch.uuid.toString(),
@@ -1764,6 +1760,23 @@ class BleGattManager(
         private const val PREFERRED_MTU = 185
         private const val GATT_OP_TIMEOUT_MS = 5_000L
         private const val MTU_NEGOTIATION_TIMEOUT_MS = 3_000L
+        private val CCCD_ENABLE_INDICATION = byteArrayOf(0x02, 0x00)
+        private val CCCD_ENABLE_NOTIFICATION = byteArrayOf(0x01, 0x00)
+
+        @JvmStatic
+        fun resolveCccdEnableValue(properties: Int, preferIndication: Boolean): ByteArray {
+            val indicateValue =
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE ?: CCCD_ENABLE_INDICATION
+            val notifyValue =
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE ?: CCCD_ENABLE_NOTIFICATION
+            val canIndicate = (properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+            val canNotify = (properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+            return when {
+                canIndicate && !canNotify -> indicateValue
+                canNotify && !canIndicate -> notifyValue
+                else -> if (preferIndication) indicateValue else notifyValue
+            }
+        }
 
         private fun normalizeClassicName(raw: String?): String {
             if (raw.isNullOrBlank()) return ""

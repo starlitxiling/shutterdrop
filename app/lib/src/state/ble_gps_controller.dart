@@ -316,6 +316,9 @@ class BleGpsController extends ChangeNotifier {
     if (status == 15) {
       return '蓝牙通道需要加密配对（GATT status=15）：请先在相机「连接到智能设备 → 配对(蓝牙) → 开始配对」与系统蓝牙完成配对，并关闭 SnapBridge 后台占线后重试';
     }
+    if (status == 19 || rawMessage.contains('GATT_STATUS(19)')) {
+      return '相机主动断开蓝牙连接（GATT status=19）：请先彻底关闭尼康官方 SnapBridge 后台，并在相机菜单进入「连接到智能设备 → 配对(蓝牙) → 开始配对」后重试';
+    }
     if (status == 133) {
       return '蓝牙底层连接异常（GATT_ERROR 133）：请关闭再开启手机蓝牙或重启相机后重试';
     }
@@ -759,6 +762,34 @@ class BleGpsController extends ChangeNotifier {
     );
   }
 
+  static bool _hasConcreteCameraName(String? name) {
+    final trimmed = name?.trim();
+    return trimmed != null &&
+        trimmed.isNotEmpty &&
+        !isGenericCameraLabel(trimmed);
+  }
+
+  Future<String?> _readNikonServerDeviceName() async {
+    try {
+      final raw2003 = await _native.bleReadCharacteristic(
+        serviceUuid: NikonBleUuids.smartDeviceService,
+        characteristicUuid: NikonBleUuids.serverDeviceNameCharacteristic,
+      );
+      if (raw2003 != null && raw2003.isNotEmpty) {
+        final decoded = utf8
+            .decode(raw2003, allowMalformed: true)
+            .replaceAll('\u0000', '')
+            .trim();
+        if (decoded.isNotEmpty) {
+          return decoded;
+        }
+      }
+    } catch (_) {
+      // Best-effort read of 00002003 SERVER_DEVICE_NAME; non-fatal if unavailable.
+    }
+    return null;
+  }
+
   Future<
       ({
         bool authenticated,
@@ -772,6 +803,7 @@ class BleGpsController extends ChangeNotifier {
     String clientName = 'ShutterDrop',
     int? clientDeviceIdOverride,
     int? clientNonceOverride,
+    bool deferPostAuthReads = false,
   }) async {
     final effectiveStore = savedCameras ?? _savedCameras;
     if (effectiveStore != null && !effectiveStore.isLoaded) {
@@ -790,6 +822,16 @@ class BleGpsController extends ChangeNotifier {
             _generateNonZeroUint32())
         : _generateNonZeroUint32();
 
+    // Subscribe CCCDs in exact official SnapBridge trace order before Stage 1:
+    // 00002008 -> 0000200a -> 00002000 (required) -> 00002020 -> 00002021.
+    await _native.bleEnableSubscription(
+      characteristicUuid: NikonBleUuids.lssControlPointCharacteristic,
+      indication: false,
+    );
+    await _native.bleEnableSubscription(
+      characteristicUuid: NikonBleUuids.lssControlPoint2Characteristic,
+      indication: false,
+    );
     _clearBufferedNotificationsFor(NikonBleUuids.pairCharacteristic);
     final sub2000Ok = await _native.bleEnableSubscription(
       characteristicUuid: NikonBleUuids.pairCharacteristic,
@@ -806,7 +848,11 @@ class BleGpsController extends ChangeNotifier {
       );
     }
     await _native.bleEnableSubscription(
-      characteristicUuid: NikonBleUuids.lssControlPointCharacteristic,
+      characteristicUuid: NikonBleUuids.lssStatusCharacteristic2020,
+      indication: false,
+    );
+    await _native.bleEnableSubscription(
+      characteristicUuid: NikonBleUuids.lssStatusCharacteristic2021,
       indication: false,
     );
 
@@ -882,44 +928,34 @@ class BleGpsController extends ChangeNotifier {
       bytes: name32,
     );
 
-    await _native.bleReadCharacteristic(
-      serviceUuid: NikonBleUuids.smartDeviceService,
-      characteristicUuid: NikonBleUuids.powerControlCharacteristic,
-    );
-
     NikonConnectionConfig? decryptedConfig;
-    final encrypted2004 = await _native.bleReadCharacteristic(
-      serviceUuid: NikonBleUuids.smartDeviceService,
-      characteristicUuid: NikonBleUuids.connectionConfigCharacteristic,
-    );
-    if (encrypted2004 != null && encrypted2004.length >= 98) {
-      decryptedConfig = NikonBleAuthHandshake.tryDecryptConnectionConfig(
-        encrypted2004: encrypted2004,
-        key1: stage4.key1,
-        key2: Uint8List.sublistView(stage1, 9, 17),
-        saltIndex: stage3.saltIndex,
-        stage1Frame: stage1,
-        stage2Frame: stage2Frame,
-      );
-    }
-
     String? serverDeviceName;
-    try {
-      final raw2003 = await _native.bleReadCharacteristic(
+
+    if (!deferPostAuthReads) {
+      await _native.bleReadCharacteristic(
         serviceUuid: NikonBleUuids.smartDeviceService,
-        characteristicUuid: NikonBleUuids.serverDeviceNameCharacteristic,
+        characteristicUuid: NikonBleUuids.powerControlCharacteristic,
       );
-      if (raw2003 != null && raw2003.isNotEmpty) {
-        final decoded = utf8
-            .decode(raw2003, allowMalformed: true)
-            .replaceAll('\u0000', '')
-            .trim();
-        if (decoded.isNotEmpty) {
-          serverDeviceName = decoded;
-        }
+
+      final encrypted2004 = await _native.bleReadCharacteristic(
+        serviceUuid: NikonBleUuids.smartDeviceService,
+        characteristicUuid: NikonBleUuids.connectionConfigCharacteristic,
+      );
+      if (encrypted2004 != null && encrypted2004.length >= 98) {
+        decryptedConfig = NikonBleAuthHandshake.tryDecryptConnectionConfig(
+          encrypted2004: encrypted2004,
+          key1: stage4.key1,
+          key2: Uint8List.sublistView(stage1, 9, 17),
+          saltIndex: stage3.saltIndex,
+          stage1Frame: stage1,
+          stage2Frame: stage2Frame,
+        );
       }
-    } catch (_) {
-      // Best-effort read of 00002003 SERVER_DEVICE_NAME; non-fatal if unavailable.
+
+      serverDeviceName = await _readNikonServerDeviceName();
+    } else if (!_hasConcreteCameraName(_connectedDeviceName) &&
+        !_hasConcreteCameraName(existingNikon?.bleDeviceName)) {
+      serverDeviceName = await _readNikonServerDeviceName();
     }
 
     if (serverDeviceName != null &&
@@ -987,12 +1023,26 @@ class BleGpsController extends ChangeNotifier {
           _preserveRealName(device.name, existingSavedName) ?? device.name;
 
       if (inferredBrand == CameraBrand.nikon) {
+        final isAndroidUnbonded = !device.bonded &&
+            !kIsWeb &&
+            defaultTargetPlatform == TargetPlatform.android;
+        var alreadyClassicBonded = !isAndroidUnbonded;
+        if (isAndroidUnbonded) {
+          alreadyClassicBonded = await _native.bleHasClassicCameraBond(
+            cameraName: device.name,
+            serverDeviceName: null,
+            fallbackName: existingSavedName,
+          );
+        }
+
         var authSucceeded = false;
         int? authClientDeviceId;
         int? authClientNonce;
         String? serverDeviceName;
         try {
-          final authRes = await _runNikonBlowfishAuth();
+          final authRes = await _runNikonBlowfishAuth(
+            deferPostAuthReads: !alreadyClassicBonded,
+          );
           authSucceeded = authRes.authenticated;
           authClientDeviceId = authRes.clientDeviceId;
           authClientNonce = authRes.clientNonce;
@@ -1000,15 +1050,14 @@ class BleGpsController extends ChangeNotifier {
         } catch (e) {
           _lastError ??= '尼康蓝牙鉴权未完成：$e（首次配对请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，并关闭 SnapBridge）';
         }
-        if (authSucceeded &&
-            !device.bonded &&
-            !kIsWeb &&
-            defaultTargetPlatform == TargetPlatform.android) {
-          final alreadyClassicBonded = await _native.bleHasClassicCameraBond(
-            cameraName: device.name,
-            serverDeviceName: serverDeviceName,
-            fallbackName: existingSavedName,
-          );
+        if (authSucceeded && isAndroidUnbonded) {
+          if (!alreadyClassicBonded && serverDeviceName != null) {
+            alreadyClassicBonded = await _native.bleHasClassicCameraBond(
+              cameraName: device.name,
+              serverDeviceName: serverDeviceName,
+              fallbackName: existingSavedName,
+            );
+          }
           if (alreadyClassicBonded) {
             _appendLog(
               direction: 'INFO',
@@ -1126,6 +1175,7 @@ class BleGpsController extends ChangeNotifier {
             final reAuthRes = await _runNikonBlowfishAuth(
               clientDeviceIdOverride: authClientDeviceId,
               clientNonceOverride: authClientNonce,
+              deferPostAuthReads: false,
             );
             if (!reAuthRes.authenticated) {
               _lastError ??= '经典蓝牙配对后重连 BLE 鉴权未完成，请重试';

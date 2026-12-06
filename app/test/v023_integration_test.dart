@@ -768,13 +768,28 @@ void main() {
       expect(outcome.clientDeviceId, isNotNull);
       expect(outcome.clientNonce, isNotNull);
 
-      // Verify CCCD subscriptions on 00002000 (indicate) and 00002008 (notify)
+      // Verify 5 CCCD subscriptions in exact SnapBridge order
       expect(
         subscriptions,
-        containsAll([
+        [
+          (
+            uuid: NikonBleUuids.lssControlPointCharacteristic,
+            indication: false,
+          ),
+          (
+            uuid: NikonBleUuids.lssControlPoint2Characteristic,
+            indication: false,
+          ),
           (uuid: NikonBleUuids.pairCharacteristic, indication: true),
-          (uuid: NikonBleUuids.lssControlPointCharacteristic, indication: false),
-        ]),
+          (
+            uuid: NikonBleUuids.lssStatusCharacteristic2020,
+            indication: false,
+          ),
+          (
+            uuid: NikonBleUuids.lssStatusCharacteristic2021,
+            indication: false,
+          ),
+        ],
       );
       // Verify 32-byte 00002002 write and [0x01] on 00002005
       final write2002 = writes.firstWhere(
@@ -992,8 +1007,9 @@ void main() {
       expect(store.forBrand(CameraBrand.nikon)?.bleClientDeviceId, 0xABCDAB01);
     });
 
-    test('unbonded Nikon connectDevice skips LE bleCreateBond, switches to Classic pairing after 00002003, reconnects fresh RPA, and bonded Nikon skips Classic pairing', () async {
+    test('unbonded Nikon connectDevice skips LE bleCreateBond and Round 1 2001/2004/2003 reads, subscribes 5 CCCDs in SnapBridge order, switches to Classic pairing, reconnects fresh RPA, and bonded Nikon reads 2001/2004/2003 in Round 1', () async {
       final bleOps = <String>[];
+      final subscriptions = <({String uuid, bool indication})>[];
       final stage1ClientIds = <int>[];
       final stage1Nonces = <int>[];
       var classicBondShouldSucceed = true;
@@ -1003,6 +1019,8 @@ void main() {
         switch (call.method) {
           case 'bleStopScan':
             return null;
+          case 'bleHasClassicCameraBond':
+            return false;
           case 'bleConnect':
             final args = Map<Object?, Object?>.from(call.arguments as Map);
             connectRound++;
@@ -1034,6 +1052,11 @@ void main() {
             });
             return null;
           case 'bleEnableSubscription':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            subscriptions.add((
+              uuid: args['characteristicUuid'].toString().toLowerCase(),
+              indication: args['indication'] == true,
+            ));
             return true;
           case 'bleWriteCharacteristic':
             final args = Map<Object?, Object?>.from(call.arguments as Map);
@@ -1130,6 +1153,17 @@ void main() {
         manufacturerData: [0x01, 0x00],
       );
 
+      const expectedFiveCccds = [
+        (uuid: NikonBleUuids.lssControlPointCharacteristic, indication: false),
+        (
+          uuid: NikonBleUuids.lssControlPoint2Characteristic,
+          indication: false,
+        ),
+        (uuid: NikonBleUuids.pairCharacteristic, indication: true),
+        (uuid: NikonBleUuids.lssStatusCharacteristic2020, indication: false),
+        (uuid: NikonBleUuids.lssStatusCharacteristic2021, indication: false),
+      ];
+
       expect(await ble.connectDevice(unbondedNikon), isTrue);
       expect(ble.isConnected, isTrue);
       expect(ble.connectedDeviceId, 'D5:19:99:DB:13:CD');
@@ -1139,17 +1173,18 @@ void main() {
         reason: 'Must never call Android LE createBond on Nikon RPA MAC',
       );
       expect(
+        subscriptions,
+        [...expectedFiveCccds, ...expectedFiveCccds],
+      );
+      expect(
         bleOps,
         [
           'bleConnect:DF:80:96:A2:19:DF',
           'write:2000:stage1',
           'write:2000:stage3',
           'write:2002',
-          'read:2001',
-          'read:2004',
-          'read:2003',
           'bleDisconnect',
-          'blePairClassicCamera:Z 5_8002847:Z_5_8002847',
+          'blePairClassicCamera:Z 5_8002847:null',
           'bleStartScan',
           'bleConnect:D5:19:99:DB:13:CD',
           'write:2000:stage1',
@@ -1168,6 +1203,7 @@ void main() {
       // Rejected / timed-out Classic pairing must NOT leave a fake connected state
       await ble.disconnect();
       bleOps.clear();
+      subscriptions.clear();
       classicBondShouldSucceed = false;
       expect(await ble.connectDevice(unbondedNikon), isFalse);
       expect(ble.isConnected, isFalse);
@@ -1175,8 +1211,9 @@ void main() {
       expect(ble.connectedDeviceName, isNull);
       expect(ble.lastError, isNotNull);
 
-      // Already-bonded Nikon skips Classic pairing completely
+      // Already-bonded Nikon skips Classic pairing completely and reads 2001/2004/2003 in Round 1
       bleOps.clear();
+      subscriptions.clear();
       classicBondShouldSucceed = true;
       const bondedNikon = NativeBleDevice(
         deviceId: 'D5:19:99:DB:13:CD',
@@ -1190,6 +1227,7 @@ void main() {
       );
 
       expect(await ble.connectDevice(bondedNikon), isTrue);
+      expect(subscriptions, expectedFiveCccds);
       expect(
         bleOps,
         [
@@ -1417,8 +1455,9 @@ void main() {
       expect(store.forBrand(CameraBrand.nikon)?.bleDeviceName, 'Z 5_8002847');
     });
 
-    test('connectDevice short-circuits via bleHasClassicCameraBond before bleDisconnect even when live RPA reports bonded=false and preserves real name over generic Nikon Camera', () async {
+    test('connectDevice short-circuits via bleHasClassicCameraBond before auth even when live RPA reports bonded=false, reads 2001/2004/2003 in Round 1, and preserves real name over generic Nikon Camera', () async {
       final bleOps = <String>[];
+      final subscriptions = <({String uuid, bool indication})>[];
       final stored = <String>[];
       Map<Object?, Object?>? bondCheckArgs;
 
@@ -1449,6 +1488,11 @@ void main() {
             bleOps.add('blePairClassicCamera');
             return true;
           case 'bleEnableSubscription':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            subscriptions.add((
+              uuid: args['characteristicUuid'].toString().toLowerCase(),
+              indication: args['indication'] == true,
+            ));
             return true;
           case 'bleWriteCharacteristic':
             final args = Map<Object?, Object?>.from(call.arguments as Map);
@@ -1500,7 +1544,16 @@ void main() {
           case 'bleReadCharacteristic':
             final args = Map<Object?, Object?>.from(call.arguments as Map);
             final uuid = args['characteristicUuid'].toString().toLowerCase();
+            if (uuid == NikonBleUuids.powerControlCharacteristic) {
+              bleOps.add('read:2001');
+              return Uint8List.fromList([0x01]);
+            }
+            if (uuid == NikonBleUuids.connectionConfigCharacteristic) {
+              bleOps.add('read:2004');
+              return Uint8List(0);
+            }
             if (uuid == NikonBleUuids.serverDeviceNameCharacteristic) {
+              bleOps.add('read:2003');
               return Uint8List.fromList([...ascii.encode('Z_5_8002847'), 0x00]);
             }
             return null;
@@ -1552,9 +1605,73 @@ void main() {
       expect(bleOps.contains('bleHasClassicCameraBond'), isTrue);
       expect(bleOps.contains('bleDisconnect'), isFalse);
       expect(bleOps.contains('blePairClassicCamera'), isFalse);
+      expect(
+        subscriptions,
+        [
+          (
+            uuid: NikonBleUuids.lssControlPointCharacteristic,
+            indication: false,
+          ),
+          (
+            uuid: NikonBleUuids.lssControlPoint2Characteristic,
+            indication: false,
+          ),
+          (uuid: NikonBleUuids.pairCharacteristic, indication: true),
+          (
+            uuid: NikonBleUuids.lssStatusCharacteristic2020,
+            indication: false,
+          ),
+          (
+            uuid: NikonBleUuids.lssStatusCharacteristic2021,
+            indication: false,
+          ),
+        ],
+      );
+      expect(
+        bleOps,
+        [
+          'bleConnect:D5:19:99:DB:13:CD',
+          'bleHasClassicCameraBond',
+          'write:2000:stage1',
+          'write:2000:stage3',
+          'read:2001',
+          'read:2004',
+          'read:2003',
+        ],
+      );
       expect(bondCheckArgs?['cameraName'], 'Nikon Camera');
-      expect(bondCheckArgs?['serverDeviceName'], 'Z_5_8002847');
+      expect(bondCheckArgs?['serverDeviceName'], isNull);
       expect(bondCheckArgs?['fallbackName'], 'Z_5_8002847');
+    });
+
+    test('GATT status=19 and GATT_STATUS(19) surface clear SnapBridge/pairing-mode error message', () async {
+      final ble = BleGpsController();
+      addTearDown(ble.dispose);
+      ble.init();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      const expectedMsg =
+          '相机主动断开蓝牙连接（GATT status=19）：请先彻底关闭尼康官方 SnapBridge 后台，并在相机菜单进入「连接到智能设备 → 配对(蓝牙) → 开始配对」后重试';
+
+      emitNativeEvent({
+        'type': 'ble_error',
+        'status': 19,
+        'operation': 'connectGatt',
+        'message': 'connectGatt failed: GATT_STATUS(19) — newState=0',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(ble.lastError, expectedMsg);
+
+      ble.clearError();
+      expect(ble.lastError, isNull);
+
+      emitNativeEvent({
+        'type': 'ble_error',
+        'operation': 'connectGatt',
+        'message': 'connectGatt failed: GATT_STATUS(19) — newState=0',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(ble.lastError, expectedMsg);
     });
 
     test('Canon BLE wakeup driver and Sony adv/CC06-CC07 (no CC02 write) and honest disconnected sleep', () async {
