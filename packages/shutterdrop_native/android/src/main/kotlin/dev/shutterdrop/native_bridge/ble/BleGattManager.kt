@@ -260,6 +260,13 @@ class BleGattManager(
                     ByteArray(0),
                     "Discovered ${gatt.services.size} services / ${characteristics.size} chars: $serviceSummary",
                 )
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    synchronized(gattLock) {
+                        if (activeGatt === gatt) {
+                            gattOpQueue.addFirst(GattOp.RequestMtu(mtu = PREFERRED_MTU, onComplete = {}))
+                        }
+                    }
+                }
             } else {
                 emitBleError(status = status, operation = "discoverServices")
                 val cancelledOps: List<GattOp>
