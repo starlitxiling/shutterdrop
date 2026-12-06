@@ -643,6 +643,7 @@ void main() {
       final stored = <String>[];
       final writes = <({String uuid, Uint8List bytes})>[];
       final subscriptions = <({String uuid, bool indication})>[];
+      var bleDisconnectCount = 0;
       Uint8List? capturedStage1;
 
       nativeCallOverride = (call) async {
@@ -657,6 +658,11 @@ void main() {
             return null;
           case 'bleConnect':
             return true;
+          case 'bleSetGpsSyncEnabled':
+            return null;
+          case 'bleDisconnect':
+            bleDisconnectCount++;
+            return null;
           case 'bleEnableSubscription':
             final args = Map<Object?, Object?>.from(call.arguments as Map);
             subscriptions.add((
@@ -716,6 +722,9 @@ void main() {
           case 'bleReadCharacteristic':
             final args = Map<Object?, Object?>.from(call.arguments as Map);
             final uuid = args['characteristicUuid'].toString().toLowerCase();
+            if (uuid == NikonBleUuids.lssControlPointCharacteristic) {
+              return Uint8List.fromList([0x00, 0x01]);
+            }
             if (uuid == NikonBleUuids.powerControlCharacteristic) {
               return Uint8List.fromList([0x01]);
             }
@@ -791,20 +800,28 @@ void main() {
           ),
         ],
       );
-      // Verify 32-byte 00002002 write and [0x01] on 00002005
+      // Verify 32-byte 00002002 write, 00002008 ConnectionRequest clear, [0x01] on 00002005, and immediate BLE release
       final write2002 = writes.firstWhere(
         (w) => w.uuid == NikonBleUuids.deviceIdCharacteristic,
       );
       expect(write2002.bytes.length, 32);
-      expect(
-        writes.any(
-          (w) =>
-              w.uuid == NikonBleUuids.connectionEstablishmentCharacteristic &&
-              w.bytes.length == 1 &&
-              w.bytes[0] == 0x01,
-        ),
-        isTrue,
+      final idx2008Clear = writes.indexWhere(
+        (w) =>
+            w.uuid == NikonBleUuids.lssControlPointCharacteristic &&
+            w.bytes.length == 2 &&
+            w.bytes[0] == 0x00 &&
+            w.bytes[1] == 0x00,
       );
+      final idx2005Wake = writes.indexWhere(
+        (w) =>
+            w.uuid == NikonBleUuids.connectionEstablishmentCharacteristic &&
+            w.bytes.length == 1 &&
+            w.bytes[0] == 0x01,
+      );
+      expect(idx2008Clear, greaterThanOrEqualTo(0));
+      expect(idx2005Wake, greaterThan(idx2008Clear));
+      expect(bleDisconnectCount, 1);
+      expect(ble.isConnected, isFalse);
 
       // Persisted identity in SavedCameraStore
       final saved = store.forBrand(CameraBrand.nikon)!;
@@ -812,7 +829,14 @@ void main() {
       expect(saved.bleClientNonce, outcome.clientNonce);
       expect(saved.wifiPassphrase, 'WNIKON Z5 ');
 
-      // Honest remote sleep writes [0x80] to 00002005 when BLE is connected
+      // Reconnect BLE before testing honest remote sleep ([0x80] to 00002005)
+      expect(
+        await ble.connectByDeviceId(
+          'D1:22:33:44:55:66',
+          deviceName: 'Z 5_8002847',
+        ),
+        isTrue,
+      );
       final sleepOk = await ble.triggerRemoteSleep(brand: CameraBrand.nikon);
       expect(sleepOk, isTrue);
       expect(

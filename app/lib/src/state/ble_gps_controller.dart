@@ -1707,6 +1707,25 @@ class BleGpsController extends ChangeNotifier {
             }
           }
 
+          // Match SnapBridge BleLibConnectionRepository.e() (disableConnectionRequest)
+          // before writing 00002005=[0x01].
+          try {
+            final cp = await _native.bleReadCharacteristic(
+              serviceUuid: NikonBleUuids.smartDeviceService,
+              characteristicUuid: NikonBleUuids.lssControlPointCharacteristic,
+            );
+            if (cp != null && cp.length >= 2 && (cp[1] & 0x0F) == 0x01) {
+              final cleared = Uint8List.fromList(<int>[cp[0], cp[1] & 0xF0]);
+              await _native.bleWriteCharacteristic(
+                serviceUuid: NikonBleUuids.smartDeviceService,
+                characteristicUuid: NikonBleUuids.lssControlPointCharacteristic,
+                bytes: cleared,
+              );
+            }
+          } catch (_) {
+            // Best-effort 00002008 ConnectionRequest clear; non-fatal.
+          }
+
           final wakeBytes = Uint8List.fromList(const <int>[0x01]);
           final ok = await _native.bleWriteCharacteristic(
             serviceUuid: NikonBleUuids.smartDeviceService,
@@ -1724,6 +1743,21 @@ class BleGpsController extends ChangeNotifier {
           );
           if (!ok) {
             _lastError ??= '写入尼康 00002005 Wi-Fi 唤醒指令失败';
+          } else {
+            // Nikon Z bodies keep Wi-Fi AP down until the active BLE GATT link
+            // is released after 00002005=[0x01] (verified in SnapBridge j.smali).
+            try {
+              await _native.bleSetGpsSyncEnabled(false);
+              await _native.bleDisconnect();
+            } catch (_) {
+              // Best-effort BLE release after 0x2005 [0x01] so camera raises Wi-Fi AP.
+            }
+            _connected = false;
+            _gpsSyncEnabled = false;
+            _connectedDeviceId = null;
+            _connectedDeviceName = null;
+            _nikonAuthenticatedDeviceId = null;
+            _failPendingCharWaiters('尼康蓝牙唤醒已发送，释放 BLE 链路以启动相机 Wi-Fi 热点');
           }
           notifyListeners();
           return BleWakeupOutcome(
