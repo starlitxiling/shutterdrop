@@ -811,9 +811,10 @@ void main() {
       );
     });
 
-    test('fresh Nikon Blowfish auth forces clientDeviceId low byte 0x01 and reuses saved ID', () async {
+    test('fresh Nikon Blowfish auth forces clientDeviceId low byte 0x01, self-heals dirty v0.2.3 IDs, reuses valid 0x01 IDs, and skips persistence on failed auth', () async {
       final stored = <String>[];
       Uint8List? capturedStage1;
+      var failStage1Write = false;
 
       nativeCallOverride = (call) async {
         switch (call.method) {
@@ -835,6 +836,9 @@ void main() {
             final copy = Uint8List.fromList(args['bytes'] as Uint8List);
             if (uuid == NikonBleUuids.pairCharacteristic && copy[0] == 0x01) {
               capturedStage1 = copy;
+              if (failStage1Write) {
+                return false;
+              }
               final camTs8 = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
               final ourView = ByteData.sublistView(copy, 1, 9);
               final camView = ByteData.sublistView(camTs8);
@@ -902,6 +906,19 @@ void main() {
         await ble.connectByDeviceId('D1:22:33:44:55:66', deviceName: 'Z 5_8002847'),
         isTrue,
       );
+
+      // 1. Failed Stage-1 auth must NOT persist an unauthenticated ID
+      failStage1Write = true;
+      final failedOutcome = await ble.wakeupCameraWifi(
+        brand: CameraBrand.nikon,
+        savedCameras: store,
+      );
+      expect(failedOutcome.succeeded, isFalse);
+      expect(store.forBrand(CameraBrand.nikon), isNull);
+      expect(stored, isEmpty);
+
+      // 2. Fresh Stage 1-4 auth generates clientDeviceId with 0x01 low byte and persists on success
+      failStage1Write = false;
       final outcome = await ble.wakeupCameraWifi(
         brand: CameraBrand.nikon,
         savedCameras: store,
@@ -913,6 +930,65 @@ void main() {
       expect(capturedStage1, isNotNull);
       expect(ByteData.sublistView(capturedStage1!).getUint32(9, Endian.little), 0xABCDAB01);
       expect(capturedStage1![9], 0x01);
+      expect(store.forBrand(CameraBrand.nikon)?.bleClientDeviceId, 0xABCDAB01);
+
+      // 3. Valid 0x01-suffixed saved ID is reused across subsequent auth
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'NIKON Z 5',
+          wifiSsid: 'Z_5_8002847',
+          wifiPassphrase: 'WNIKONZ5',
+          lastGatewayHost: '192.168.1.1',
+          bleDeviceId: 'D1:22:33:44:55:66',
+          bleDeviceName: 'Z 5_8002847',
+          bleClientDeviceId: 0x12345601,
+          bleClientNonce: 0x22334455,
+          lastConnectedAt: DateTime(2026, 12, 6),
+        ),
+      );
+      await ble.disconnect();
+      expect(
+        await ble.connectByDeviceId('D1:22:33:44:55:66', deviceName: 'Z 5_8002847'),
+        isTrue,
+      );
+      final reusedOutcome = await ble.wakeupCameraWifi(
+        brand: CameraBrand.nikon,
+        savedCameras: store,
+      );
+      expect(reusedOutcome.succeeded, isTrue);
+      expect(reusedOutcome.clientDeviceId, 0x12345601);
+      expect(reusedOutcome.clientNonce, 0x22334455);
+      expect(ByteData.sublistView(capturedStage1!).getUint32(9, Endian.little), 0x12345601);
+
+      // 4. Dirty pre-fix saved ID (low byte != 0x01) is self-healed to 0x01 low byte
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'NIKON Z 5',
+          wifiSsid: 'Z_5_8002847',
+          wifiPassphrase: 'WNIKONZ5',
+          lastGatewayHost: '192.168.1.1',
+          bleDeviceId: 'D1:22:33:44:55:66',
+          bleDeviceName: 'Z 5_8002847',
+          bleClientDeviceId: 0x11223344,
+          bleClientNonce: 0x55667788,
+          lastConnectedAt: DateTime(2026, 12, 6),
+        ),
+      );
+      await ble.disconnect();
+      expect(
+        await ble.connectByDeviceId('D1:22:33:44:55:66', deviceName: 'Z 5_8002847'),
+        isTrue,
+      );
+      final healedOutcome = await ble.wakeupCameraWifi(
+        brand: CameraBrand.nikon,
+        savedCameras: store,
+      );
+      expect(healedOutcome.succeeded, isTrue);
+      expect(healedOutcome.clientDeviceId! & 0xFF, 0x01);
+      expect(healedOutcome.clientDeviceId, 0xABCDAB01);
+      expect(healedOutcome.clientNonce, isNot(0x55667788));
       expect(store.forBrand(CameraBrand.nikon)?.bleClientDeviceId, 0xABCDAB01);
     });
 

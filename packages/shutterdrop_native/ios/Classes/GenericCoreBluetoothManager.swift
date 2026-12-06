@@ -11,6 +11,13 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     private static let canonCompanyId = 0x01A9
     private static let gattOpTimeoutSeconds: TimeInterval = 8.0
 
+    private struct PendingConnectRequest {
+        let deviceId: String
+        let serviceUuid: String?
+        let completion: (Bool) -> Void
+        let timer: DispatchWorkItem
+    }
+
     private let emitEvent: ([String: Any]) -> Void
     private lazy var central = CBCentralManager(delegate: self, queue: nil)
     private lazy var locationManager = CLLocationManager()
@@ -20,6 +27,7 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     private var targetServiceFilter: CBUUID?
     private var pendingScanRequested = false
     private var characteristicsByUuid: [String: CBCharacteristic] = [:]
+    private var pendingConnectRequest: PendingConnectRequest?
     private var pendingConnectCompletion: ((Bool) -> Void)?
     private var pendingServiceDiscoveryCount = 0
     private var serviceDiscoveryHadError = false
@@ -56,6 +64,31 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     }
 
     func connect(deviceId: String, serviceUuid: String?, completion: @escaping (Bool) -> Void) {
+        let state = central.state
+        failAllPendingCallbacks()
+        if state == .unknown || state == .resetting {
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                guard let self = self, let req = self.pendingConnectRequest else { return }
+                self.pendingConnectRequest = nil
+                req.completion(false)
+            }
+            pendingConnectRequest = PendingConnectRequest(
+                deviceId: deviceId,
+                serviceUuid: serviceUuid,
+                completion: completion,
+                timer: timeoutWork
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.gattOpTimeoutSeconds, execute: timeoutWork)
+            return
+        }
+        guard state == .poweredOn else {
+            completion(false)
+            return
+        }
+        performConnect(deviceId: deviceId, serviceUuid: serviceUuid, completion: completion)
+    }
+
+    private func performConnect(deviceId: String, serviceUuid: String?, completion: @escaping (Bool) -> Void) {
         var resolvedPeripheral = discovered[deviceId]
         if resolvedPeripheral == nil, let uuid = UUID(uuidString: deviceId) {
             if let retrieved = central.retrievePeripherals(withIdentifiers: [uuid]).first {
@@ -67,7 +100,6 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
             completion(false)
             return
         }
-        failAllPendingCallbacks()
         targetServiceFilter = serviceUuid.flatMap { $0.isEmpty ? nil : CBUUID(string: $0) }
         pendingConnectCompletion = completion
         pendingServiceDiscoveryCount = 0
@@ -213,13 +245,34 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     // MARK: - CBCentralManagerDelegate
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn {
+        switch central.state {
+        case .poweredOn:
             emitEvent(["type": "ble_state", "state": "poweredOn"])
             if pendingScanRequested {
                 central.scanForPeripherals(withServices: nil, options: [
                     CBCentralManagerScanOptionAllowDuplicatesKey: false,
                 ])
             }
+            if let req = pendingConnectRequest {
+                pendingConnectRequest = nil
+                req.timer.cancel()
+                performConnect(
+                    deviceId: req.deviceId,
+                    serviceUuid: req.serviceUuid,
+                    completion: req.completion
+                )
+            }
+        case .poweredOff, .unauthorized, .unsupported:
+            if let req = pendingConnectRequest {
+                pendingConnectRequest = nil
+                req.timer.cancel()
+                req.completion(false)
+            }
+            failAllPendingCallbacks()
+        case .unknown, .resetting:
+            break
+        @unknown default:
+            break
         }
     }
 
@@ -425,6 +478,12 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     // MARK: - Helpers
 
     private func failAllPendingCallbacks() {
+        if let req = pendingConnectRequest {
+            pendingConnectRequest = nil
+            req.timer.cancel()
+            req.completion(false)
+        }
+
         let connectCb = pendingConnectCompletion
         pendingConnectCompletion = nil
         connectCb?(false)

@@ -753,19 +753,14 @@ class BleGpsController extends ChangeNotifier {
       await effectiveStore.load();
     }
     final existingNikon = effectiveStore?.forBrand(CameraBrand.nikon);
+    final savedClientId = existingNikon?.bleClientDeviceId;
+    final hasValidSavedId =
+        savedClientId != null && (savedClientId & 0xFF) == 0x01;
     final clientDeviceId =
-        existingNikon?.bleClientDeviceId ?? _generateNikonClientDeviceId();
-    final clientNonce =
-        existingNikon?.bleClientNonce ?? _generateNonZeroUint32();
-    if (effectiveStore != null &&
-        (existingNikon?.bleClientDeviceId != clientDeviceId ||
-            existingNikon?.bleClientNonce != clientNonce)) {
-      _savedCameras = effectiveStore;
-      await _persistNikonIdentity(
-        clientDeviceId: clientDeviceId,
-        clientNonce: clientNonce,
-      );
-    }
+        hasValidSavedId ? savedClientId : _generateNikonClientDeviceId();
+    final clientNonce = hasValidSavedId
+        ? (existingNikon?.bleClientNonce ?? _generateNonZeroUint32())
+        : _generateNonZeroUint32();
 
     _clearBufferedNotificationsFor(NikonBleUuids.pairCharacteristic);
     final sub2000Ok = await _native.bleEnableSubscription(
