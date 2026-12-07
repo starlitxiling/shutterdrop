@@ -12,6 +12,7 @@ services:
     environment:
       PUB_CACHE: /cache/pub-cache
       GRADLE_USER_HOME: /cache/gradle
+      ANDROID_USER_HOME: /cache/gradle/.android
       FLUTTER_SUPPRESS_ANALYTICS: "true"
 
   camera-sim:

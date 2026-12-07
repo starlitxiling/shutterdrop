@@ -64,15 +64,18 @@ class BleGpsController extends ChangeNotifier {
     this.onDeviceConnected,
     Random? random,
     Duration classicBondSwitchDelay = const Duration(milliseconds: 1500),
+    Duration reconnectRetryDelay = const Duration(milliseconds: 450),
   })  : _native = native ?? ShutterDropNative.instance,
         _savedCameras = savedCameras,
         _random = random ?? Random.secure(),
-        _classicBondSwitchDelay = classicBondSwitchDelay;
+        _classicBondSwitchDelay = classicBondSwitchDelay,
+        _reconnectRetryDelay = reconnectRetryDelay;
 
   final ShutterDropNative _native;
   SavedCameraStore? _savedCameras;
   final Random _random;
   final Duration _classicBondSwitchDelay;
+  final Duration _reconnectRetryDelay;
   void Function(String deviceId, String deviceName)? onDeviceConnected;
   StreamSubscription<NativeEvent>? _sub;
   bool _disposed = false;
@@ -321,7 +324,7 @@ class BleGpsController extends ChangeNotifier {
       return '蓝牙通道需要加密配对（GATT status=15）：请先在相机「连接到智能设备 → 配对(蓝牙) → 开始配对」与系统蓝牙完成配对，并关闭 SnapBridge 后台占线后重试';
     }
     if (status == 19 || rawMessage.contains('GATT_STATUS(19)')) {
-      return '相机主动断开蓝牙连接（GATT status=19）：请先彻底关闭尼康官方 SnapBridge 后台，并在相机菜单进入「连接到智能设备 → 配对(蓝牙) → 开始配对」后重试';
+      return '相机主动断开蓝牙连接（GATT status=19）：每台手机独立配对，但相机同一时间仅能连接 1 台手机。请先关闭 SnapBridge 或其他已连手机的蓝牙，并在相机「连接到智能设备 → 选择智能设备」切换到本机（首次配对请进入「配对(蓝牙) → 开始配对」）后重试';
     }
     if (status == 133) {
       return '蓝牙底层连接异常（GATT_ERROR 133）：请关闭再开启手机蓝牙或重启相机后重试';
@@ -808,6 +811,22 @@ class BleGpsController extends ChangeNotifier {
     }
   }
 
+  Future<String> _resolveClientName({
+    String? override,
+    SavedCameraStore? store,
+  }) async {
+    final trimmed = override?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      return trimmed;
+    }
+    final targetStore = store ?? _savedCameras;
+    if (targetStore != null) {
+      final identity = await targetStore.getOrCreateClientIdentity();
+      return identity.clientName;
+    }
+    return 'ShutterDrop';
+  }
+
   Future<
       ({
         bool authenticated,
@@ -818,7 +837,7 @@ class BleGpsController extends ChangeNotifier {
         String? serverDeviceName,
       })> _runNikonBlowfishAuth({
     SavedCameraStore? savedCameras,
-    String clientName = 'ShutterDrop',
+    String? clientName,
     int? clientDeviceIdOverride,
     int? clientNonceOverride,
     bool deferPostAuthReads = false,
@@ -841,8 +860,9 @@ class BleGpsController extends ChangeNotifier {
             _generateNonZeroUint32())
         : _generateNonZeroUint32();
 
-    // Subscribe CCCDs in exact official SnapBridge trace order before Stage 1:
-    // 00002008 -> 0000200a -> 00002000 (required) -> 00002020 -> 00002021.
+    // Subscribe all 5 CCCDs in exact official SnapBridge trace order before Stage 1
+    // (00002008 -> 0000200a -> 00002000 -> 00002020 -> 00002021) for both
+    // initial pairing and post-bond reconnect.
     await _native.bleEnableSubscription(
       characteristicUuid: NikonBleUuids.lssControlPointCharacteristic,
       indication: false,
@@ -942,7 +962,11 @@ class BleGpsController extends ChangeNotifier {
     final stage4Frame = await stage4Future;
     final stage4 = NikonBleAuthHandshake.parseStage4Frame(stage4Frame);
 
-    final name32 = NikonBleCodec.buildClientDeviceName32(clientName);
+    final effectiveClientName = await _resolveClientName(
+      override: clientName,
+      store: effectiveStore,
+    );
+    final name32 = NikonBleCodec.buildClientDeviceName32(effectiveClientName);
     await _native.bleWriteCharacteristic(
       serviceUuid: NikonBleUuids.smartDeviceService,
       characteristicUuid: NikonBleUuids.deviceIdCharacteristic,
@@ -1064,7 +1088,36 @@ class BleGpsController extends ChangeNotifier {
     notifyListeners();
     try {
       await stopScan();
-      final ok = await _native.bleConnect(device.deviceId);
+      final inferredBrand = _inferBrandForDevice(
+        deviceId: device.deviceId,
+        deviceName: device.name,
+      );
+      var usedReconnectRetry = false;
+      var ok = await _native.bleConnect(device.deviceId);
+      if (!ok && inferredBrand == CameraBrand.nikon) {
+        if (_lastError == null) {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          if (_disposed) return false;
+        }
+        if (_lastError?.contains('status=19') ?? false) {
+          usedReconnectRetry = true;
+          _appendLog(
+            direction: 'INFO',
+            uuid: NikonBleUuids.pairCharacteristic,
+            payload: Uint8List(0),
+            note: 'Nikon cold BLE discovery dropped (status=19); retrying once',
+          );
+          if (_reconnectRetryDelay > Duration.zero) {
+            await Future<void>.delayed(_reconnectRetryDelay);
+            if (_disposed) return false;
+          }
+          _lastError = null;
+          ok = await _native.bleConnect(
+            device.deviceId,
+            serviceUuid: NikonBleUuids.smartDeviceService,
+          );
+        }
+      }
       if (ok) {
         if (_simulatedBle) {
           _hasRealLocationFix = false;
@@ -1078,10 +1131,6 @@ class BleGpsController extends ChangeNotifier {
         _connectedDeviceName = device.name;
         _nikonAuthenticatedDeviceId = null;
 
-        final inferredBrand = _inferBrandForDevice(
-          deviceId: device.deviceId,
-          deviceName: device.name,
-        );
         final existingSavedName =
             _savedCameras?.forBrand(inferredBrand)?.bleDeviceName;
         _connectedDeviceName =
@@ -1116,6 +1165,64 @@ class BleGpsController extends ChangeNotifier {
           } catch (e) {
             _lastError ??=
                 '尼康蓝牙鉴权未完成：$e（首次配对请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，并关闭 SnapBridge）';
+          }
+          if (!usedReconnectRetry && alreadyClassicBonded && !authSucceeded) {
+            if (_connected) {
+              // Yield briefly so EventChannel ble_state=disconnected can settle
+              // when an in-flight GATT op resolves false before the event arrives.
+              await Future<void>.delayed(const Duration(milliseconds: 80));
+              if (_disposed) return false;
+            }
+            if (!_connected) {
+              _appendLog(
+                direction: 'INFO',
+                uuid: NikonBleUuids.pairCharacteristic,
+                payload: Uint8List(0),
+                note:
+                    'Nikon post-bond BLE link dropped before Blowfish auth finished; retrying once',
+              );
+              if (_reconnectRetryDelay > Duration.zero) {
+                await Future<void>.delayed(_reconnectRetryDelay);
+              }
+              if (_disposed) return false;
+              _lastError = null;
+              final retryConnected = await _native.bleConnect(
+                device.deviceId,
+                serviceUuid: NikonBleUuids.smartDeviceService,
+              );
+              if (retryConnected) {
+                _simulatedBle = false;
+                _connected = true;
+                _connectedDeviceId = device.deviceId;
+                _connectedDeviceName =
+                    _preserveRealName(device.name, existingSavedName) ??
+                        device.name;
+                _nikonAuthenticatedDeviceId = null;
+                try {
+                  final retryAuth = await _runNikonBlowfishAuth(
+                    deferPostAuthReads: false,
+                    advertisedDeviceName: device.name,
+                  );
+                  authSucceeded = retryAuth.authenticated;
+                  authClientDeviceId = retryAuth.clientDeviceId;
+                  authClientNonce = retryAuth.clientNonce;
+                  serverDeviceName = retryAuth.serverDeviceName;
+                } catch (e) {
+                  _lastError ??=
+                      '尼康蓝牙鉴权未完成：$e（首次配对请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，并关闭 SnapBridge）';
+                }
+              } else {
+                _connected = false;
+                _connectedDeviceId = null;
+                _connectedDeviceName = null;
+                _nikonAuthenticatedDeviceId = null;
+                _lastError ??=
+                    '未能连接蓝牙设备「${device.name}」，请确认相机蓝牙已开启并处于可配对状态';
+              }
+            }
+          }
+          if (alreadyClassicBonded && !_connected) {
+            return false;
           }
           if (authSucceeded && isAndroidUnbonded) {
             if (!alreadyClassicBonded && serverDeviceName != null) {
@@ -1279,6 +1386,10 @@ class BleGpsController extends ChangeNotifier {
           }
         }
 
+        if (!_connected) {
+          notifyListeners();
+          return false;
+        }
         onDeviceConnected?.call(
           device.deviceId,
           _connectedDeviceName ?? device.name,
@@ -1288,7 +1399,7 @@ class BleGpsController extends ChangeNotifier {
         _lastError ??= '未能连接蓝牙设备「${device.name}」，请确认相机蓝牙已开启并处于可配对状态';
         notifyListeners();
       }
-      return ok;
+      return _connected;
     } finally {
       _connecting = false;
       _connectingDeviceId = null;
@@ -1653,7 +1764,7 @@ class BleGpsController extends ChangeNotifier {
   Future<BleWakeupOutcome> wakeupCameraWifi({
     required CameraBrand brand,
     SavedCameraStore? savedCameras,
-    String clientName = 'ShutterDrop',
+    String? clientName,
   }) async {
     if (_simulatedBle) {
       final profile = PowerOffWakeupCatalog.forBrand(brand);
@@ -1842,7 +1953,10 @@ class BleGpsController extends ChangeNotifier {
             waitForStatusNotification: (serviceUuid, charUuid, timeout) {
               return waitForCharacteristicChange(charUuid, timeout: timeout);
             },
-            clientName: clientName,
+            clientName: await _resolveClientName(
+              override: clientName,
+              store: savedCameras,
+            ),
           );
           final res = await driver.wakeup();
           _appendLog(
@@ -2086,16 +2200,17 @@ class BleGpsController extends ChangeNotifier {
     required Uint8List payload,
     required String note,
   }) {
-    _logs.insert(
-      0,
-      GattLogEntry(
-        timestamp: DateTime.now(),
-        direction: direction,
-        characteristicUuid: uuid,
-        payload: payload,
-        note: note,
-      ),
+    final entry = GattLogEntry(
+      timestamp: DateTime.now(),
+      direction: direction,
+      characteristicUuid: uuid,
+      payload: payload,
+      note: note,
     );
+    _logs.insert(0, entry);
+    if (kDebugMode) {
+      debugPrint('[BLE-GATT] $direction $uuid | ${entry.hexPayload} | $note');
+    }
     if (_logs.length > 100) {
       _logs.removeLast();
     }

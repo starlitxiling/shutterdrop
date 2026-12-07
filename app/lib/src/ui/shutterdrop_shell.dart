@@ -242,6 +242,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                 bleController: widget.bleController,
                 onConnectedGoGallery: () => _switchTab(1),
                 onConnectedGoTransfers: _openTransfersSheet,
+                onOpenBleCompanion: _openBleGpsSheet,
               ),
               GalleryScreen(
                 controller: cam,
@@ -250,6 +251,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                 onGoConnect: () => _switchTab(0),
                 onGoGuestDrop: () => _switchTab(2),
                 onGoTransfers: _openTransfersSheet,
+                isActive: _tabIndex == 1,
               ),
               GuestDropScreen(
                 cameraController: cam,

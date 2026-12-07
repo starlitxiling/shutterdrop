@@ -161,6 +161,7 @@ class PlatformCapabilities {
     required this.supportsBleGatt,
     required this.supportsNativeGallerySave,
     this.supportsNativeShare = false,
+    this.deviceName = '',
   });
 
   final String platform;
@@ -169,6 +170,7 @@ class PlatformCapabilities {
   final bool supportsBleGatt;
   final bool supportsNativeGallerySave;
   final bool supportsNativeShare;
+  final String deviceName;
 
   factory PlatformCapabilities.fromMap(Map<Object?, Object?> map) {
     return PlatformCapabilities(
@@ -178,6 +180,7 @@ class PlatformCapabilities {
       supportsBleGatt: map['supportsBleGatt'] == true,
       supportsNativeGallerySave: map['supportsNativeGallerySave'] == true,
       supportsNativeShare: map['supportsNativeShare'] == true,
+      deviceName: (map['deviceName'] ?? '').toString().trim(),
     );
   }
 

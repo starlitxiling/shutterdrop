@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/foundation.dart';
@@ -135,6 +136,74 @@ class SavedCameraProfile {
   }
 }
 
+/// Per-phone client identity persisted locally in SharedPreferences so each
+/// phone presents a unique client name & 16-byte PTP/IP GUID to cameras
+/// rather than colliding across multiple phones.
+class DeviceClientIdentity {
+  const DeviceClientIdentity({
+    required this.clientName,
+    required this.ptpIpGuid,
+  });
+
+  static const String storageTypeTag = 'device_identity_v1';
+
+  final String clientName;
+  final Uint8List ptpIpGuid;
+
+  static String buildUniqueClientName(String rawDeviceName, Uint8List guid) {
+    final buf = StringBuffer();
+    var prevSpace = false;
+    for (final rune in rawDeviceName.runes) {
+      if (rune >= 0x20 && rune <= 0x7E) {
+        final isSpace = rune == 0x20;
+        if (isSpace) {
+          if (buf.isNotEmpty && !prevSpace) {
+            buf.writeCharCode(0x20);
+          }
+        } else {
+          buf.writeCharCode(rune);
+        }
+        prevSpace = isSpace;
+      }
+    }
+    var base = buf.toString().trim();
+    final b0 = guid.isNotEmpty ? guid[0] : 0;
+    final b1 = guid.length > 1 ? guid[1] : 0;
+    final suffix =
+        '${b0.toRadixString(16).padLeft(2, '0')}${b1.toRadixString(16).padLeft(2, '0')}'
+            .toUpperCase();
+    if (base.isEmpty) {
+      return 'ShutterDrop-$suffix';
+    }
+    if (base.length > 26) {
+      base = base.substring(0, 26).trimRight();
+    }
+    return '$base-$suffix';
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        '__type': storageTypeTag,
+        'clientName': clientName,
+        'ptpIpGuidHex': [
+          for (final b in ptpIpGuid) b.toRadixString(16).padLeft(2, '0'),
+        ].join(),
+      };
+
+  static DeviceClientIdentity? tryFromJson(Map<String, Object?> map) {
+    if (map['__type'] != storageTypeTag) return null;
+    final rawName = (map['clientName'] as String?)?.trim() ?? '';
+    final rawHex = (map['ptpIpGuidHex'] as String?)?.trim() ?? '';
+    if (rawName.isEmpty || rawHex.length != 32) return null;
+    final guid = Uint8List(16);
+    for (var i = 0; i < 16; i++) {
+      final byteVal = int.tryParse(rawHex.substring(i * 2, i * 2 + 2), radix: 16);
+      if (byteVal == null) return null;
+      guid[i] = byteVal;
+    }
+    return DeviceClientIdentity(clientName: rawName, ptpIpGuid: guid);
+  }
+}
+
 /// Stores remembered camera profiles in memory and persists them as JSON
 /// entries through [ShutterDropNative] preferences so Web, Android, and unit
 /// tests all work cleanly without direct `dart:io` imports.
@@ -146,11 +215,13 @@ class SavedCameraStore extends ChangeNotifier {
 
   final ShutterDropNative _native;
   final Map<CameraBrand, SavedCameraProfile> _byBrand = {};
+  DeviceClientIdentity? _clientIdentity;
   bool _loaded = false;
   bool _disposed = false;
   String? _lastPersistenceError;
 
   bool get isLoaded => _loaded;
+  DeviceClientIdentity? get clientIdentity => _clientIdentity;
   String? get lastPersistenceError => _lastPersistenceError;
 
   List<SavedCameraProfile> get all {
@@ -181,6 +252,13 @@ class SavedCameraStore extends ChangeNotifier {
             final map = decoded.map(
               (key, value) => MapEntry(key.toString(), value as Object?),
             );
+            if (map['__type'] == DeviceClientIdentity.storageTypeTag) {
+              final parsedIdentity = DeviceClientIdentity.tryFromJson(map);
+              if (parsedIdentity != null) {
+                _clientIdentity = parsedIdentity;
+              }
+              continue;
+            }
             final profile = SavedCameraProfile.fromJson(map);
             final existing = _byBrand[profile.brand];
             if (existing == null ||
@@ -196,6 +274,33 @@ class SavedCameraStore extends ChangeNotifier {
     } catch (e) {
       _lastPersistenceError = 'Load saved cameras fallback to memory: $e';
     }
+  }
+
+  Future<DeviceClientIdentity> getOrCreateClientIdentity() async {
+    if (!_loaded) {
+      await load();
+    }
+    final existing = _clientIdentity;
+    if (existing != null) {
+      return existing;
+    }
+    final rng = Random.secure();
+    final bytes = Uint8List.fromList(
+      List<int>.generate(16, (_) => rng.nextInt(256)),
+    );
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    var rawName = '';
+    try {
+      rawName = (await _native.getCapabilities()).deviceName;
+    } catch (_) {}
+    final created = DeviceClientIdentity(
+      clientName: DeviceClientIdentity.buildUniqueClientName(rawName, bytes),
+      ptpIpGuid: bytes,
+    );
+    _clientIdentity = created;
+    await _persist();
+    return created;
   }
 
   /// Remembers or merges a camera profile for its brand. Preserves previously
@@ -292,9 +397,10 @@ class SavedCameraStore extends ChangeNotifier {
 
   Future<void> _persist() async {
     try {
-      final encoded = _byBrand.values
-          .map((profile) => jsonEncode(profile.toJson()))
-          .toList(growable: false);
+      final encoded = <String>[
+        if (_clientIdentity != null) jsonEncode(_clientIdentity!.toJson()),
+        ..._byBrand.values.map((profile) => jsonEncode(profile.toJson())),
+      ];
       await _native.setStringList(_storageKey, encoded);
       _lastPersistenceError = null;
     } catch (e) {

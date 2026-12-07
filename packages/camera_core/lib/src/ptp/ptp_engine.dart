@@ -173,8 +173,13 @@ class PtpEngine {
 
     // Real Nikon Z bodies (e.g. Z 5 V1.50) omit 0x9805 from GetDeviceInfo
     // operationsSupported yet still serve the full catalog in one 0x9805 call.
-    // Probe optimistically once per session and remember if unsupported.
-    if (_bulkPropListSupported != false) {
+    // Probe optimistically once per session for modest catalogs, but avoid
+    // whole-card 0x9805 dumps on large cards (>150 objects) so the camera's
+    // storage lamp isn't saturated on initial connect.
+    const maxHandlesForWholeCardBulkPropList = 150;
+    if (_bulkPropListSupported != false &&
+        (_bulkPropListCache != null ||
+            handles.length <= maxHandlesForWholeCardBulkPropList)) {
       final bulk = await _tryBulkPropList(
         storageId: storageId,
         targetHandles: pageHandles,

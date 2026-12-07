@@ -1,5 +1,6 @@
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
 import '../config/app_build_config.dart';
 import '../state/camera_session_controller.dart';
@@ -17,6 +18,7 @@ class GalleryScreen extends StatefulWidget {
     required this.onGoConnect,
     required this.onGoGuestDrop,
     required this.onGoTransfers,
+    this.isActive = true,
   });
 
   final CameraSessionController controller;
@@ -25,6 +27,7 @@ class GalleryScreen extends StatefulWidget {
   final VoidCallback onGoConnect;
   final VoidCallback onGoGuestDrop;
   final VoidCallback onGoTransfers;
+  final bool isActive;
 
   @override
   State<GalleryScreen> createState() => _GalleryScreenState();
@@ -448,35 +451,47 @@ class _GalleryScreenState extends State<GalleryScreen> {
                           ),
                         ),
                       )
-                    : GridView.builder(
-                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 96),
-                        gridDelegate:
-                            const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 3,
-                          mainAxisSpacing: 8,
-                          crossAxisSpacing: 8,
-                          childAspectRatio: 0.9,
-                        ),
-                        itemCount: items.length,
-                        itemBuilder: (context, index) {
-                          final item = items[index];
-                          return _GalleryTile(
-                            item: item,
-                            controller: controller,
-                            isSelected:
-                                controller.selectedIds.contains(item.id),
-                            isTransferred: controller.isTransferred(item),
-                            isPicked: controller.isPicked(item),
-                            onTap: isMultiSelectActive
-                                ? () => controller.toggleSelection(item.id)
-                                : () => _openPreview(context, item),
-                            onToggleSelect: () =>
-                                controller.toggleSelection(item.id),
-                            onLongPress: () =>
-                                controller.toggleSelection(item.id),
-                            onTogglePick: () => controller.togglePick(item),
-                          );
+                    : NotificationListener<ScrollNotification>(
+                        onNotification: (notification) {
+                          if (notification.metrics.extentAfter < 280 &&
+                              controller.hasMoreMedia &&
+                              !controller.isLoadingMoreMedia) {
+                            controller.loadMoreMedia();
+                          }
+                          return false;
                         },
+                        child: GridView.builder(
+                          scrollCacheExtent: ScrollCacheExtent.pixels(100),
+                          padding: const EdgeInsets.fromLTRB(12, 10, 12, 96),
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 3,
+                            mainAxisSpacing: 8,
+                            crossAxisSpacing: 8,
+                            childAspectRatio: 0.9,
+                          ),
+                          itemCount: items.length,
+                          itemBuilder: (context, index) {
+                            final item = items[index];
+                            return _GalleryTile(
+                              item: item,
+                              controller: controller,
+                              isActive: widget.isActive,
+                              isSelected:
+                                  controller.selectedIds.contains(item.id),
+                              isTransferred: controller.isTransferred(item),
+                              isPicked: controller.isPicked(item),
+                              onTap: isMultiSelectActive
+                                  ? () => controller.toggleSelection(item.id)
+                                  : () => _openPreview(context, item),
+                              onToggleSelect: () =>
+                                  controller.toggleSelection(item.id),
+                              onLongPress: () =>
+                                  controller.toggleSelection(item.id),
+                              onTogglePick: () => controller.togglePick(item),
+                            );
+                          },
+                        ),
                       ),
           ),
 
@@ -742,6 +757,7 @@ class _GalleryTile extends StatefulWidget {
   const _GalleryTile({
     required this.item,
     required this.controller,
+    required this.isActive,
     required this.isSelected,
     required this.isTransferred,
     required this.isPicked,
@@ -753,6 +769,7 @@ class _GalleryTile extends StatefulWidget {
 
   final CameraMediaItem item;
   final CameraSessionController controller;
+  final bool isActive;
   final bool isSelected;
   final bool isTransferred;
   final bool isPicked;
@@ -769,13 +786,16 @@ class _GalleryTileState extends State<_GalleryTile> {
   @override
   void initState() {
     super.initState();
-    widget.controller.ensureThumbnail(widget.item.id);
+    if (widget.isActive) {
+      widget.controller.ensureThumbnail(widget.item.id);
+    }
   }
 
   @override
   void didUpdateWidget(covariant _GalleryTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.item.id != widget.item.id) {
+    if (widget.isActive &&
+        (!oldWidget.isActive || oldWidget.item.id != widget.item.id)) {
       widget.controller.ensureThumbnail(widget.item.id);
     }
   }

@@ -829,6 +829,20 @@ LUT_1D_SIZE 3
       expect(header, isNotNull);
       expect(header!.sublist(0, 4), [0xFF, 0xD8, 0xFF, 0xE1]);
     });
+
+    test('listMediaPage skips whole-card GetObjectPropList (0x9805) when handles exceed 150', () async {
+      final transport = _FakePropListFallbackTransport(
+        mode: 'large_card',
+        handleCount: 160,
+      );
+      final engine = PtpEngine(transport);
+      await engine.connectAndOpenSession();
+
+      final media = await engine.listMediaPage(limit: 10);
+      expect(media.length, 10);
+      expect(transport.propListCalls, 0);
+      expect(transport.getObjectInfoCalls, 10);
+    });
   });
 
   group('Multi-brand real-world RAW classification, preview & EXIF', () {
@@ -1667,11 +1681,13 @@ Uint8List _buildOlympusOrf({
 }
 
 class _FakePropListFallbackTransport implements PtpTransport {
-  _FakePropListFallbackTransport({required this.mode});
+  _FakePropListFallbackTransport({required this.mode, this.handleCount = 1});
 
   final String mode;
+  final int handleCount;
   bool _connected = false;
   int getObjectInfoCalls = 0;
+  int propListCalls = 0;
 
   @override
   bool get isConnected => _connected;
@@ -1760,13 +1776,17 @@ class _FakePropListFallbackTransport implements PtpTransport {
           data: w.toBytes(),
         );
       case PtpOpcodes.getObjectHandles:
-        final w = PtpWriter()..writeUint32Array([0x00010001]);
+        final w = PtpWriter()
+          ..writeUint32Array([
+            for (var i = 0; i < handleCount; i++) 0x00010001 + i,
+          ]);
         return PtpCommandResult(
           responseCode: PtpResponseCodes.ok,
           params: const [],
           data: w.toBytes(),
         );
       case PtpOpcodes.getObjectPropList:
+        propListCalls++;
         if (mode == 'nikon_z5_unlisted_proplist') {
           final w = PtpWriter()
             ..writeUint32(6)

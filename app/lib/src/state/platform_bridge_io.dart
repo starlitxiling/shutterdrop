@@ -64,12 +64,24 @@ Future<CameraSession> connectWifiCameraSession({
   required WifiProtocol protocol,
   required String host,
   required int port,
+  String? clientName,
+  Uint8List? clientGuid,
 }) {
   return switch (protocol) {
-    WifiProtocol.nikonPtpIp => connectNikonWifi(host: host, port: port),
+    WifiProtocol.nikonPtpIp => connectNikonWifi(
+        host: host,
+        port: port,
+        clientName: clientName,
+        clientGuid: clientGuid,
+      ),
     WifiProtocol.canonCcapi => connectCanonCcapiWifi(host: host, port: port),
     WifiProtocol.sonyHttp => connectSonyHttpWifi(host: host, port: port),
-    WifiProtocol.fujifilmPtpIp => connectFujifilmWifi(host: host, port: port),
+    WifiProtocol.fujifilmPtpIp => connectFujifilmWifi(
+        host: host,
+        port: port,
+        clientName: clientName,
+        clientGuid: clientGuid,
+      ),
   };
 }
 

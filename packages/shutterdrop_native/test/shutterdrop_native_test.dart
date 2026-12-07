@@ -34,6 +34,19 @@ void main() {
     expect(PlatformCapabilities.webFallback.supportsUsbHostPtp, isFalse);
     expect(PlatformCapabilities.webFallback.supportsBleGatt, isFalse);
     expect(PlatformCapabilities.webFallback.supportsNativeShare, isFalse);
+    expect(PlatformCapabilities.webFallback.deviceName, isEmpty);
+
+    final parsed = PlatformCapabilities.fromMap({
+      'platform': 'android',
+      'supportsUsbHostPtp': true,
+      'supportsWifiNetworkBinding': true,
+      'supportsBleGatt': true,
+      'supportsNativeGallerySave': true,
+      'supportsNativeShare': true,
+      'deviceName': '  Xiaomi 14 Pro  ',
+    });
+    expect(parsed.deviceName, 'Xiaomi 14 Pro');
+    expect(PlatformCapabilities.fromMap(const {}).deviceName, isEmpty);
   });
 
   test('PickedTextFile and PickedBinaryFile parse filename and payload safely', () {

@@ -54,6 +54,8 @@ Future<CameraSession> connectWifiCameraSession({
   required WifiProtocol protocol,
   required String host,
   required int port,
+  String? clientName,
+  Uint8List? clientGuid,
 }) {
   return Future<CameraSession>.error(
     UnsupportedError(

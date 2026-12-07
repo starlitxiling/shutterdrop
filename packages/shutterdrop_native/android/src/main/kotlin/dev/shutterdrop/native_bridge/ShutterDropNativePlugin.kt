@@ -195,6 +195,22 @@ class ShutterDropNativePlugin :
     private lateinit var shareHelper: NativeShareHelper
     private lateinit var bleManager: BleGattManager
 
+    private fun resolveDeviceDisplayName(): String {
+        val friendly = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                Settings.Global.getString(
+                    context.contentResolver,
+                    Settings.Global.DEVICE_NAME,
+                )?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+        return friendly ?: Build.MODEL?.trim()?.takeIf { it.isNotEmpty() } ?: ""
+    }
+
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
         methodChannel = MethodChannel(binding.binaryMessenger, "dev.shutterdrop.app/camera")
@@ -256,6 +272,7 @@ class ShutterDropNativePlugin :
                         "supportsBleGatt" to true,
                         "supportsNativeGallerySave" to true,
                         "supportsNativeShare" to true,
+                        "deviceName" to resolveDeviceDisplayName(),
                     ),
                 )
             }

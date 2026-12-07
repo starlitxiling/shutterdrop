@@ -57,6 +57,7 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
                 "supportsBleGatt": true,
                 "supportsNativeGallerySave": true,
                 "supportsNativeShare": true,
+                "deviceName": UIDevice.current.name,
             ])
 
         case "listUsbCameras":

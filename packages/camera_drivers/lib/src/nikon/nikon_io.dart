@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:camera_core/io.dart';
 
 import '../common/ptp_camera_session.dart';
@@ -21,8 +23,18 @@ class NikonZ5PtpIpServer extends VirtualPtpIpServer {
 Future<PtpCameraSession> connectNikonWifi({
   required String host,
   int port = CameraProtocolConstants.defaultPtpIpPort,
+  String? clientName,
+  Uint8List? clientGuid,
 }) async {
-  final transport = PtpIpTransport(host: host, port: port);
+  final effectiveName = (clientName != null && clientName.trim().isNotEmpty)
+      ? clientName.trim()
+      : 'ShutterDrop';
+  final transport = PtpIpTransport(
+    host: host,
+    port: port,
+    clientName: effectiveName,
+    clientGuid: clientGuid,
+  );
   final session = createNikonPtpIpSession(
     transport,
     connectionKind: CameraConnectionKind.wifiPtpIp,

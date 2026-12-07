@@ -1419,11 +1419,11 @@ class BleGattManager(
                 cancelledOps = emptyList()
             }
         }
-        pendingConnect?.invoke(false)
-        failOps(cancelledOps)
         if (shouldEmitDisconnected) {
             emitEvent(mapOf("type" to "ble_state", "state" to "disconnected"))
         }
+        pendingConnect?.invoke(false)
+        failOps(cancelledOps)
     }
 
     fun enableNotifications(

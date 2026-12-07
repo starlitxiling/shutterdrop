@@ -36,6 +36,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        manifestPlaceholders["appName"] = "ShutterDrop"
     }
 
     signingConfigs {
@@ -52,6 +53,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appName"] = "ShutterDrop Debug"
+        }
         release {
             // Use release keystore from app/android/key.properties when present;
             // fall back to debug keys for local sideload convenience.

@@ -11,6 +11,7 @@ import '../state/platform_bridge.dart';
 import '../state/saved_camera_store.dart';
 import '../theme/shutterdrop_theme.dart';
 import 'app_update_sheet.dart';
+import 'ble_gps_screen.dart';
 import 'camera_qr_scan_sheet.dart';
 
 class ConnectScreen extends StatefulWidget {
@@ -20,12 +21,14 @@ class ConnectScreen extends StatefulWidget {
     this.bleController,
     required this.onConnectedGoGallery,
     required this.onConnectedGoTransfers,
+    this.onOpenBleCompanion,
   });
 
   final CameraSessionController controller;
   final BleGpsController? bleController;
   final VoidCallback onConnectedGoGallery;
   final VoidCallback onConnectedGoTransfers;
+  final VoidCallback? onOpenBleCompanion;
 
   @override
   State<ConnectScreen> createState() => _ConnectScreenState();
@@ -240,6 +243,63 @@ class _ConnectScreenState extends State<ConnectScreen> {
     );
   }
 
+  void _openBleCompanionSheet() {
+    final onOpen = widget.onOpenBleCompanion;
+    if (onOpen != null) {
+      onOpen();
+      return;
+    }
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: ShutterDropColors.canvas,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) {
+        return SizedBox(
+          height: MediaQuery.of(sheetContext).size.height * 0.85,
+          child: Column(
+            children: [
+              const SizedBox(height: 10),
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: ShutterDropColors.borderStrong,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 12, 8),
+                child: Row(
+                  children: [
+                    const Text(
+                      '蓝牙伴侣',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        color: ShutterDropColors.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                      icon: const Icon(Icons.close_rounded),
+                      tooltip: '关闭',
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(child: BleGpsScreen(controller: _effectiveBle)),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   void _openPowerOffGuideSheet() {
     final cam = widget.controller;
     final brand = _selectedBrand;
@@ -394,6 +454,19 @@ class _ConnectScreenState extends State<ConnectScreen> {
                   ),
                 ),
                 const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    key: const Key('btn_guide_open_ble_pairing'),
+                    onPressed: () {
+                      Navigator.of(sheetContext).pop();
+                      _openBleCompanionSheet();
+                    },
+                    icon: const Icon(Icons.bluetooth_searching_rounded, size: 18),
+                    label: const Text('打开蓝牙配对'),
+                  ),
+                ),
+                const SizedBox(height: 10),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton(
@@ -1477,6 +1550,92 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     ),
                   ),
                 ],
+              ),
+            ),
+            const SizedBox(height: 10),
+
+            // Prominent BLE pairing entry right inside the main connection card
+            Material(
+              color: ShutterDropColors.surfaceElevated,
+              borderRadius: BorderRadius.circular(10),
+              child: InkWell(
+                key: const Key('row_hero_ble_pairing'),
+                borderRadius: BorderRadius.circular(10),
+                onTap: cam.isConnecting ? null : _openBleCompanionSheet,
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: (ble?.isConnected == true)
+                          ? ShutterDropColors.success.withValues(alpha: 0.45)
+                          : (saved != null && saved.hasBleDevice)
+                              ? ShutterDropColors.border
+                              : ShutterDropColors.cyan.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        (ble?.isConnected == true)
+                            ? Icons.bluetooth_connected_rounded
+                            : Icons.bluetooth_searching_rounded,
+                        size: 18,
+                        color: (ble?.isConnected == true)
+                            ? ShutterDropColors.success
+                            : (saved != null && saved.hasBleDevice)
+                                ? ShutterDropColors.cyan
+                                : ShutterDropColors.ink,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              (ble?.isConnected == true)
+                                  ? '蓝牙伴侣：${(ble?.connectedDeviceName?.isNotEmpty == true) ? ble!.connectedDeviceName! : '已连接'}'
+                                  : (saved != null && saved.hasBleDevice)
+                                      ? '蓝牙伴侣：${(saved.bleDeviceName?.isNotEmpty == true) ? saved.bleDeviceName! : '已绑定（支持关机唤醒）'}'
+                                      : '第一步：配对相机蓝牙（推荐）',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: ShutterDropColors.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              (ble?.isConnected == true)
+                                  ? '已就绪 · 支持关机唤醒 Wi-Fi 与时钟校准'
+                                  : (saved != null && saved.hasBleDevice)
+                                      ? '本机已独立绑定 · 支持关机唤醒与一键拉图（点此管理）'
+                                      : '先完成蓝牙配对，解锁关机状态一键唤醒与拉图',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                color: ShutterDropColors.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      const Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: ShutterDropColors.textMuted,
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
             const SizedBox(height: 10),

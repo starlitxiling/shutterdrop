@@ -79,6 +79,8 @@ class TransferTaskItem {
 }
 
 class CameraSessionController extends ChangeNotifier {
+  static const int mediaPageSize = 36;
+
   CameraSessionController({
     TransferLedger? ledger,
     SavedCameraStore? savedCameras,
@@ -92,6 +94,7 @@ class CameraSessionController extends ChangeNotifier {
       required String host,
       required int port,
     })? wifiConnector,
+    Duration thumbnailPacing = const Duration(milliseconds: 25),
   })  : _ledger = ledger ?? TransferLedger(native: native),
         _native = native ?? ShutterDropNative.instance,
         _savedCameras = savedCameras ?? SavedCameraStore(native: native),
@@ -100,7 +103,8 @@ class CameraSessionController extends ChangeNotifier {
         _ftpStarter = ftpStarter ?? startPlatformFtpReceiver,
         _localFilePicker = localFilePicker,
         _localMediaPicker = localMediaPicker,
-        _wifiConnector = wifiConnector ?? connectWifiCameraSession {
+        _customWifiConnector = wifiConnector,
+        _thumbnailPacing = thumbnailPacing {
     _savedCameras.addListener(_safeNotify);
   }
 
@@ -117,7 +121,27 @@ class CameraSessionController extends ChangeNotifier {
     required WifiProtocol protocol,
     required String host,
     required int port,
-  }) _wifiConnector;
+  })? _customWifiConnector;
+  final Duration _thumbnailPacing;
+
+  Future<CameraSession> _openWifiProtocolSession({
+    required WifiProtocol protocol,
+    required String host,
+    required int port,
+  }) async {
+    final custom = _customWifiConnector;
+    if (custom != null) {
+      return custom(protocol: protocol, host: host, port: port);
+    }
+    final identity = await _savedCameras.getOrCreateClientIdentity();
+    return connectWifiCameraSession(
+      protocol: protocol,
+      host: host,
+      port: port,
+      clientName: identity.clientName,
+      clientGuid: identity.ptpIpGuid,
+    );
+  }
 
   CameraSession? _session;
   StreamSubscription<NativeEvent>? _nativeSub;
@@ -125,6 +149,8 @@ class CameraSessionController extends ChangeNotifier {
 
   bool _isConnecting = false;
   bool _isLoadingMedia = false;
+  bool _isLoadingMoreMedia = false;
+  bool _hasMoreMedia = false;
   bool _isSharing = false;
   bool _isPowerOffSession = false;
   bool _vpnHijackDetected = false;
@@ -143,6 +169,8 @@ class CameraSessionController extends ChangeNotifier {
   List<CameraMediaItem> _allMedia = const [];
   final Map<String, Uint8List> _thumbCache = {};
   final Set<String> _thumbInFlight = {};
+  final Set<String> _thumbFailedIds = {};
+  Future<void> _thumbQueue = Future<void>.value();
   final Map<String, InstantPreviewData> _largePreviewCache = {};
 
   String? _selectedStorageId;
@@ -165,6 +193,8 @@ class CameraSessionController extends ChangeNotifier {
   bool get isConnected => _session?.isConnected == true;
   bool get isConnecting => _isConnecting;
   bool get isLoadingMedia => _isLoadingMedia;
+  bool get isLoadingMoreMedia => _isLoadingMoreMedia;
+  bool get hasMoreMedia => _hasMoreMedia;
   bool get isSharing => _isSharing;
   bool get isPowerOffSession => _isPowerOffSession;
   bool get vpnHijackDetected => _vpnHijackDetected;
@@ -501,7 +531,7 @@ class CameraSessionController extends ChangeNotifier {
     if (trimmedHost.isEmpty) return null;
     final sw = Stopwatch()..start();
     try {
-      final session = await _wifiConnector(
+      final session = await _openWifiProtocolSession(
         protocol: protocol,
         host: trimmedHost,
         port: port,
@@ -863,25 +893,16 @@ class CameraSessionController extends ChangeNotifier {
         _wakeupPhase = WakeupPhase.bleWaking;
         _safeNotify();
 
-        if (!ble.isConnected && saved != null && saved.hasBleDevice) {
-          await _reconnectSavedBle(
-            brand: brand,
-            ble: ble,
-            saved: saved,
-            serviceUuid: profile.bleServiceUuid,
-            scanTimeout: const Duration(seconds: 4),
-            connectTimeout: const Duration(seconds: 12),
-            generation: gen,
-          );
-          if (_isConnectCancelled(gen)) return false;
-        }
+        final outcome = await _wakeupSavedCameraWithSingleRetry(
+          brand: brand,
+          ble: ble,
+          saved: saved,
+          serviceUuid: profile.bleServiceUuid,
+          generation: gen,
+        );
+        if (_isConnectCancelled(gen)) return false;
 
-        if (ble.isConnected) {
-          final outcome = await ble.wakeupCameraWifi(
-            brand: brand,
-            savedCameras: _savedCameras,
-          );
-          if (_isConnectCancelled(gen)) return false;
+        if (outcome != null) {
           bleWakeTriggered = outcome.succeeded;
           if (cleanOverrideSsid.isEmpty &&
               outcome.ssid != null &&
@@ -1410,7 +1431,7 @@ class CameraSessionController extends ChangeNotifier {
       final sw = Stopwatch()..start();
       late final CameraSession session;
       try {
-        session = await _wifiConnector(
+        session = await _openWifiProtocolSession(
           protocol: protocol,
           host: resolvedHost,
           port: port,
@@ -1631,31 +1652,24 @@ class CameraSessionController extends ChangeNotifier {
       final gen = ++_connectGeneration;
       _lastWifiProbeError = null;
 
-      // Step 1: If BLE is not connected, scan for fresh RPA and reconnect saved BLE camera.
+      // Step 1 & 2: Reconnect saved BLE camera if needed and run brand-verified BLE Wi-Fi wakeup (1 fast Nikon retry on pre-auth drop).
       if (!ble.isConnected && saved != null && saved.hasBleDevice) {
         _wakeupStatusMessage =
             '正在重连已保存的蓝牙相机（${saved.bleDeviceName ?? saved.bleDeviceId}）…';
         notifyListeners();
-        await _reconnectSavedBle(
-          brand: brand,
-          ble: ble,
-          saved: saved,
-          serviceUuid: profile.bleServiceUuid,
-          scanTimeout: const Duration(seconds: 4),
-          connectTimeout: const Duration(seconds: 12),
-          generation: gen,
-        );
-        if (_isConnectCancelled(gen)) return false;
       }
-
-      // Step 2: Run brand-verified BLE Wi-Fi wakeup honestly.
       var bleWakeSucceeded = false;
       String? bleDiagnosticNote;
-      if (ble.isConnected) {
-        final outcome = await ble.wakeupCameraWifi(
-          brand: brand,
-          savedCameras: _savedCameras,
-        );
+      final outcome = await _wakeupSavedCameraWithSingleRetry(
+        brand: brand,
+        ble: ble,
+        saved: saved,
+        serviceUuid: profile.bleServiceUuid,
+        generation: gen,
+      );
+      if (_isConnectCancelled(gen)) return false;
+
+      if (outcome != null) {
         bleWakeSucceeded = outcome.succeeded;
         if (ssid.trim().isEmpty &&
             outcome.ssid != null &&
@@ -1872,18 +1886,159 @@ class CameraSessionController extends ChangeNotifier {
   /// Cuts the Wi-Fi link after finishing a transfer; sends a real BLE sleep
   /// signal only when BLE is connected and verified for the brand, otherwise
   /// honestly reports that Wi-Fi is disconnected and the camera will auto-sleep.
-  Future<bool> _reconnectSavedBle({
+  Future<BleWakeupOutcome?> _wakeupSavedCameraWithSingleRetry({
+    required CameraBrand brand,
+    required BleGpsController ble,
+    SavedCameraProfile? saved,
+    required String serviceUuid,
+    required int generation,
+    Duration scanTimeout = const Duration(seconds: 4),
+    Duration connectTimeout = const Duration(seconds: 12),
+    Duration retryDelay = const Duration(milliseconds: 450),
+  }) async {
+    var usedRetry = false;
+    var connectedId = ble.connectedDeviceId?.trim();
+    var connectedName = ble.connectedDeviceName;
+
+    if (!ble.isConnected && saved != null && saved.hasBleDevice) {
+      final rec = await _reconnectSavedBle(
+        brand: brand,
+        ble: ble,
+        saved: saved,
+        serviceUuid: serviceUuid,
+        scanTimeout: scanTimeout,
+        connectTimeout: connectTimeout,
+        generation: generation,
+      );
+      if (_isConnectCancelled(generation)) return null;
+      connectedId = rec.deviceId?.trim() ?? connectedId;
+      connectedName = rec.deviceName ?? connectedName;
+
+      if (!rec.connected && brand == CameraBrand.nikon) {
+        if (ble.lastError == null) {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          if (_isConnectCancelled(generation)) return null;
+        }
+        if (ble.lastError?.contains('status=19') ?? false) {
+          usedRetry = true;
+          if (retryDelay > Duration.zero) {
+            await Future<void>.delayed(retryDelay);
+            if (_isConnectCancelled(generation)) return null;
+          }
+          if (connectedId != null && connectedId.isNotEmpty) {
+            try {
+              await ble
+                  .connectByDeviceId(
+                    connectedId,
+                    deviceName: connectedName,
+                    serviceUuid: serviceUuid,
+                  )
+                  .timeout(connectTimeout);
+            } catch (e, st) {
+              debugPrint(
+                'CameraSessionController._wakeupSavedCameraWithSingleRetry(discoveryRetry, $brand, $connectedId) failed: $e\n$st',
+              );
+              unawaited(ble.disconnect());
+            }
+          } else {
+            await _reconnectSavedBle(
+              brand: brand,
+              ble: ble,
+              saved: saved,
+              serviceUuid: serviceUuid,
+              scanTimeout: scanTimeout,
+              connectTimeout: connectTimeout,
+              generation: generation,
+            );
+          }
+          if (_isConnectCancelled(generation)) return null;
+        }
+      }
+    }
+    if (!ble.isConnected) return null;
+
+    connectedId = ble.connectedDeviceId?.trim() ?? connectedId;
+    connectedName = ble.connectedDeviceName ?? connectedName;
+    var outcome = await ble.wakeupCameraWifi(
+      brand: brand,
+      savedCameras: _savedCameras,
+    );
+    if (_isConnectCancelled(generation)) return null;
+
+    if (!usedRetry && !outcome.succeeded && brand == CameraBrand.nikon) {
+      if (ble.isConnected) {
+        // Allow EventChannel ble_state=disconnected to settle before checking
+        // !ble.isConnected for the 1-time Nikon retry.
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        if (_isConnectCancelled(generation)) return null;
+      }
+      if (!ble.isConnected) {
+        if (retryDelay > Duration.zero) {
+          await Future<void>.delayed(retryDelay);
+          if (_isConnectCancelled(generation)) return null;
+        }
+        var reconnected = false;
+        if (connectedId != null && connectedId.isNotEmpty) {
+          try {
+            reconnected = await ble
+                .connectByDeviceId(
+                  connectedId,
+                  deviceName: connectedName,
+                  serviceUuid: serviceUuid,
+                )
+                .timeout(connectTimeout);
+          } catch (e, st) {
+            debugPrint(
+              'CameraSessionController._wakeupSavedCameraWithSingleRetry($brand, $connectedId) failed: $e\n$st',
+            );
+            unawaited(ble.disconnect());
+          }
+        } else if (saved != null && saved.hasBleDevice) {
+          final rec = await _reconnectSavedBle(
+            brand: brand,
+            ble: ble,
+            saved: saved,
+            serviceUuid: serviceUuid,
+            scanTimeout: scanTimeout,
+            connectTimeout: connectTimeout,
+            generation: generation,
+          );
+          reconnected = rec.connected;
+        }
+        if (_isConnectCancelled(generation)) return null;
+        if (reconnected && ble.isConnected) {
+          outcome = await ble.wakeupCameraWifi(
+            brand: brand,
+            savedCameras: _savedCameras,
+          );
+        }
+      }
+    }
+    return outcome;
+  }
+
+  Future<({bool connected, String? deviceId, String? deviceName})>
+      _reconnectSavedBle({
     required CameraBrand brand,
     required BleGpsController ble,
     required SavedCameraProfile saved,
     required String serviceUuid,
     Duration scanTimeout = const Duration(seconds: 4),
     Duration connectTimeout = const Duration(seconds: 12),
+    bool allowCachedIdFallback = true,
     int? generation,
   }) async {
-    if (ble.isConnected) return true;
+    if (ble.isConnected) {
+      return (
+        connected: true,
+        deviceId: ble.connectedDeviceId,
+        deviceName: ble.connectedDeviceName,
+      );
+    }
     final cachedId = saved.bleDeviceId?.trim();
-    if (cachedId == null || cachedId.isEmpty) return false;
+    if (cachedId == null || cachedId.isEmpty) {
+      return (connected: false, deviceId: null, deviceName: null);
+    }
 
     final freshDevice = await ble.scanForSavedCamera(
       brand: brand,
@@ -1891,7 +2046,10 @@ class CameraSessionController extends ChangeNotifier {
       timeout: scanTimeout,
     );
     if (generation != null && _isConnectCancelled(generation)) {
-      return false;
+      return (connected: false, deviceId: null, deviceName: null);
+    }
+    if (freshDevice == null && !allowCachedIdFallback) {
+      return (connected: false, deviceId: null, deviceName: null);
     }
 
     final targetDeviceId = freshDevice?.deviceId ?? cachedId;
@@ -1906,26 +2064,35 @@ class CameraSessionController extends ChangeNotifier {
             : rawFreshName);
 
     try {
-      return await ble
+      final ok = await ble
           .connectByDeviceId(
             targetDeviceId,
             deviceName: targetDeviceName,
             serviceUuid: serviceUuid,
           )
           .timeout(connectTimeout);
+      return (
+        connected: ok,
+        deviceId: targetDeviceId,
+        deviceName: targetDeviceName,
+      );
     } catch (e, st) {
       debugPrint(
         'CameraSessionController._reconnectSavedBle($brand, $targetDeviceId) failed: $e\n$st',
       );
       unawaited(ble.disconnect());
-      return false;
+      return (
+        connected: false,
+        deviceId: targetDeviceId,
+        deviceName: targetDeviceName,
+      );
     }
   }
 
   Future<void> sleepBackAndDisconnect({
     BleGpsController? ble,
-    Duration scanTimeout = const Duration(seconds: 4),
-    Duration connectTimeout = const Duration(seconds: 12),
+    Duration scanTimeout = const Duration(seconds: 2),
+    Duration connectTimeout = const Duration(seconds: 4),
   }) async {
     final brand = activeBrand;
     final profile = PowerOffWakeupCatalog.forBrand(brand);
@@ -1942,6 +2109,7 @@ class CameraSessionController extends ChangeNotifier {
             serviceUuid: profile.bleServiceUuid,
             scanTimeout: scanTimeout,
             connectTimeout: connectTimeout,
+            allowCachedIdFallback: false,
           );
         }
       }
@@ -1970,6 +2138,9 @@ class CameraSessionController extends ChangeNotifier {
     _storages = const [];
     _thumbCache.clear();
     _thumbInFlight.clear();
+    _thumbFailedIds.clear();
+    _hasMoreMedia = false;
+    _isLoadingMoreMedia = false;
     _largePreviewCache.clear();
     _selectedIds.clear();
     _selectedStorageId = null;
@@ -1997,17 +2168,54 @@ class CameraSessionController extends ChangeNotifier {
     final session = _session;
     if (session == null || !session.isConnected) return;
     _isLoadingMedia = true;
+    _thumbFailedIds.clear();
     notifyListeners();
     try {
       _allMedia = await session.listMedia(
         storageId: _selectedStorageId,
-        limit: 120,
+        limit: mediaPageSize,
       );
+      _hasMoreMedia = _allMedia.length >= mediaPageSize;
     } catch (e) {
       _statusError = '读取媒体列表失败: $e';
+      _hasMoreMedia = false;
     } finally {
       _isLoadingMedia = false;
       notifyListeners();
+    }
+  }
+
+  Future<void> loadMoreMedia() async {
+    final session = _session;
+    if (_isLoadingMedia ||
+        _isLoadingMoreMedia ||
+        !_hasMoreMedia ||
+        session == null ||
+        !session.isConnected) {
+      return;
+    }
+    _isLoadingMoreMedia = true;
+    notifyListeners();
+    try {
+      final nextPage = await session.listMedia(
+        storageId: _selectedStorageId,
+        offset: _allMedia.length,
+        limit: mediaPageSize,
+      );
+      if (_disposed || _session != session || !session.isConnected) return;
+      final seenIds = _allMedia.map((m) => m.id).toSet();
+      final appended = <CameraMediaItem>[
+        ..._allMedia,
+        for (final item in nextPage)
+          if (seenIds.add(item.id)) item,
+      ];
+      _allMedia = appended;
+      _hasMoreMedia = nextPage.length >= mediaPageSize;
+    } catch (_) {
+      // Keep already-loaded media visible; avoid noisy transient error banners.
+    } finally {
+      _isLoadingMoreMedia = false;
+      _safeNotify();
     }
   }
 
@@ -2057,26 +2265,52 @@ class CameraSessionController extends ChangeNotifier {
 
   Uint8List? cachedThumbnail(String id) => _thumbCache[id];
 
-  Future<Uint8List?> ensureThumbnail(String id) async {
+  Future<Uint8List?> ensureThumbnail(String id) {
     final existing = _thumbCache[id];
-    if (existing != null) return existing;
-    if (_thumbInFlight.contains(id)) return null;
-    final session = _session;
-    if (session == null) return null;
-    _thumbInFlight.add(id);
-
-    try {
-      final data = await session.getThumbnail(id);
-      if (data != null && data.isNotEmpty) {
-        _thumbCache[id] = data;
-        notifyListeners();
-      }
-      return data;
-    } catch (_) {
-      return null;
-    } finally {
-      _thumbInFlight.remove(id);
+    if (existing != null) return Future.value(existing);
+    if (_thumbInFlight.contains(id) || _thumbFailedIds.contains(id)) {
+      return Future.value(null);
     }
+    final session = _session;
+    if (session == null || !session.isConnected) return Future.value(null);
+
+    _thumbInFlight.add(id);
+    final completer = Completer<Uint8List?>();
+    _thumbQueue = _thumbQueue.catchError((_) {}).then((_) async {
+      Uint8List? result;
+      try {
+        if (!_disposed &&
+            _session == session &&
+            session.isConnected &&
+            !_thumbCache.containsKey(id)) {
+          final data = await session.getThumbnail(id);
+          if (data != null && data.isNotEmpty) {
+            _thumbCache[id] = data;
+            result = data;
+            _safeNotify();
+          } else {
+            _thumbFailedIds.add(id);
+          }
+        } else {
+          result = _thumbCache[id];
+        }
+      } catch (_) {
+        _thumbFailedIds.add(id);
+        result = null;
+      } finally {
+        _thumbInFlight.remove(id);
+      }
+      if (!completer.isCompleted) {
+        completer.complete(result);
+      }
+      if (_thumbnailPacing > Duration.zero &&
+          !_disposed &&
+          _session == session &&
+          session.isConnected) {
+        await Future<void>.delayed(_thumbnailPacing);
+      }
+    });
+    return completer.future;
   }
 
   Future<InstantPreviewData?> fetchInstantPreview(CameraMediaItem item) async {

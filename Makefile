@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f docker-compose.yml
 
-.PHONY: docker-build shell test-core test-drivers test-native test-app test-android test-swift analyze build-apk build-apk-release build-apk-prod build-web sim-server audit-apk smoke-mumu verify-fast verify-release verify-all
+.PHONY: docker-build shell test-core test-drivers test-native test-app test-android test-swift analyze build-apk build-apk-release build-apk-prod build-web sim-server audit-apk smoke-mumu dev-run dev-reload dev-restart dev-install-debug dev-stop verify-fast verify-release verify-all
 
 docker-build:
 	$(COMPOSE) build dev
@@ -49,6 +49,21 @@ audit-apk:
 
 smoke-mumu:
 	./scripts/smoke_mumu.sh
+
+dev-run:
+	./scripts/dev_hot_reload.sh run
+
+dev-reload:
+	./scripts/dev_hot_reload.sh reload
+
+dev-restart:
+	./scripts/dev_hot_reload.sh restart
+
+dev-install-debug:
+	./scripts/dev_hot_reload.sh install
+
+dev-stop:
+	./scripts/dev_hot_reload.sh stop
 
 verify-fast: test-core test-drivers test-native test-app
 

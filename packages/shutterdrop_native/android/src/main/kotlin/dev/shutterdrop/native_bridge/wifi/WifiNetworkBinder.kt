@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicReference
 class WifiNetworkBinder(private val context: Context) {
     companion object {
         private const val REQUEST_TIMEOUT_MS = 25_000L
-        private const val BSSID_REQUEST_TIMEOUT_MS = 9_000L
+        private const val BSSID_REQUEST_TIMEOUT_MS = 18_000L
         private const val CELLULAR_REQUEST_TIMEOUT_MS = 4_000L
         private const val LINK_PROPERTIES_WAIT_MS = 600L
         private const val EXACT_LINK_PROPERTIES_WAIT_MS = 1_200L
