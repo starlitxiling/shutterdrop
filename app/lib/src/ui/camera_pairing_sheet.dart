@@ -142,7 +142,10 @@ class _CameraPairingSheetState extends State<CameraPairingSheet> {
     if (_connectingId != null) return;
     setState(() => _connectingId = device.deviceId);
     widget.bleController.clearError();
-    final ok = await widget.bleController.connectDevice(device);
+    final ok = await widget.bleController.connectDevice(
+      device,
+      freshPairing: true,
+    );
     if (!mounted) return;
     setState(() => _connectingId = null);
     if (ok) {
@@ -161,7 +164,8 @@ class _CameraPairingSheetState extends State<CameraPairingSheet> {
       builder: (context, _) {
         final ble = widget.bleController;
         final candidates = ble.discovered
-            .where((d) => d.isCamera || d.name.trim().isNotEmpty)
+            .where((d) =>
+                d.fromLiveScan && (d.isCamera || d.name.trim().isNotEmpty))
             .toList(growable: false);
         final lastError = ble.lastError;
 

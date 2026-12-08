@@ -2,7 +2,9 @@ package dev.shutterdrop.native_bridge.ble
 
 import android.bluetooth.BluetoothGattCharacteristic
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -139,5 +141,37 @@ class BleGattManagerTest {
             expectedNotify,
             BleGattManager.resolveCccdEnableValue(0, preferIndication = false),
         )
+    }
+
+    @Test
+    fun `fallbackCameraNameForServiceUuids recognizes Nikon Canon and Sony pairing services`() {
+        assertEquals(
+            "Nikon Camera",
+            BleGattManager.fallbackCameraNameForServiceUuids(
+                listOf("0000DE00-3DD4-4255-8D62-6DC7B9BD5561"),
+            ),
+        )
+        assertEquals(
+            "Canon Camera",
+            BleGattManager.fallbackCameraNameForServiceUuids(
+                listOf("00010000-0000-1000-0000-d8492fffa821"),
+            ),
+        )
+        assertEquals(
+            "Sony Camera",
+            BleGattManager.fallbackCameraNameForServiceUuids(
+                listOf("8000ff00-ff00-ffff-ffff-ffffffffffff"),
+            ),
+        )
+        assertNull(
+            BleGattManager.fallbackCameraNameForServiceUuids(
+                listOf("0000180f-0000-1000-8000-00805f9b34fb"),
+            ),
+        )
+    }
+
+    @Test
+    fun `describeGattStatus formats timeout 147 cleanly`() {
+        assertEquals("GATT_CONNECTION_TIMEOUT(147)", BleGattManager.describeGattStatus(147))
     }
 }

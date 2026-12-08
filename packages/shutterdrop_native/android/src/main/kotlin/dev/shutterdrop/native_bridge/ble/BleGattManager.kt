@@ -118,36 +118,43 @@ class BleGattManager(
             val canonMfgBytes = scanRecord?.getManufacturerSpecificData(CANON_MANUFACTURER_ID)
             val matchedCompanyId: Int?
             val matchedMfgBytes: ByteArray?
-            val fallbackCameraName: String?
+            val mfgFallbackCameraName: String?
             when {
                 nikonMfgBytes != null -> {
                     matchedCompanyId = NIKON_MANUFACTURER_ID
                     matchedMfgBytes = nikonMfgBytes
-                    fallbackCameraName = "Nikon Camera"
+                    mfgFallbackCameraName = "Nikon Camera"
                 }
                 isSonyCameraMfg && sonyMfgBytes != null -> {
                     matchedCompanyId = SONY_MANUFACTURER_ID
                     matchedMfgBytes = sonyMfgBytes
-                    fallbackCameraName = "Sony Camera"
+                    mfgFallbackCameraName = "Sony Camera"
                 }
                 canonMfgBytes != null -> {
                     matchedCompanyId = CANON_MANUFACTURER_ID
                     matchedMfgBytes = canonMfgBytes
-                    fallbackCameraName = "Canon Camera"
+                    mfgFallbackCameraName = "Canon Camera"
                 }
                 else -> {
                     matchedCompanyId = null
                     matchedMfgBytes = null
-                    fallbackCameraName = null
+                    mfgFallbackCameraName = null
                 }
             }
+            val advertisedServiceUuids = scanRecord?.serviceUuids
+                ?.map { it.uuid.toString() }
+                .orEmpty()
+            val serviceFallbackCameraName =
+                fallbackCameraNameForServiceUuids(advertisedServiceUuids)
+            val fallbackCameraName = mfgFallbackCameraName ?: serviceFallbackCameraName
             val hasCameraMfgData = matchedCompanyId != null
             val requestedService = activeScanServiceUuid
             val matchesRequestedService = requestedService.isNullOrBlank() ||
-                scanRecord?.serviceUuids?.any {
-                    it.uuid.toString().equals(requestedService, ignoreCase = true)
-                } == true
+                advertisedServiceUuids.any {
+                    it.equals(requestedService, ignoreCase = true)
+                }
             val isCamera = hasCameraMfgData ||
+                serviceFallbackCameraName != null ||
                 isCameraDeviceName(rawName) ||
                 (!requestedService.isNullOrBlank() && matchesRequestedService)
 
@@ -1688,6 +1695,10 @@ class BleGattManager(
         const val DEFAULT_WIFI_CONTROL_UUID = "00002005-3dd4-4255-8d62-6dc7b9bd5561"
         const val NIKON_AUTH_CHAR_UUID = "00002000-3dd4-4255-8d62-6dc7b9bd5561"
         const val NIKON_WAKEUP_CHAR_UUID = "00002005-3dd4-4255-8d62-6dc7b9bd5561"
+        const val NIKON_SMART_DEVICE_SERVICE_UUID = "0000de00-3dd4-4255-8d62-6dc7b9bd5561"
+        const val CANON_WIFI_SERVICE_UUID = "00010000-0000-1000-0000-d8492fffa821"
+        const val CANON_HANDSHAKE_SERVICE_UUID = "00020000-0000-1000-0000-d8492fffa821"
+        const val SONY_CAMERA_CONTROL_SERVICE_UUID = "8000ff00-ff00-ffff-ffff-ffffffffffff"
         const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
         const val NIKON_MANUFACTURER_ID = 0x0399
         const val SONY_MANUFACTURER_ID = 0x012D
@@ -1758,6 +1769,17 @@ class BleGattManager(
             }
         }
 
+        internal fun fallbackCameraNameForServiceUuids(serviceUuids: Collection<String>): String? {
+            for (raw in serviceUuids) {
+                when (raw.trim().lowercase()) {
+                    NIKON_SMART_DEVICE_SERVICE_UUID -> return "Nikon Camera"
+                    CANON_WIFI_SERVICE_UUID, CANON_HANDSHAKE_SERVICE_UUID -> return "Canon Camera"
+                    SONY_CAMERA_CONTROL_SERVICE_UUID -> return "Sony Camera"
+                }
+            }
+            return null
+        }
+
         internal fun describeGattStatus(status: Int): String = when (status) {
             BluetoothGatt.GATT_SUCCESS -> "GATT_SUCCESS(0)"
             BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ->
@@ -1765,6 +1787,7 @@ class BleGattManager(
             BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ->
                 "GATT_INSUFFICIENT_ENCRYPTION(15: encryption required)"
             133 -> "GATT_ERROR(133)"
+            147 -> "GATT_CONNECTION_TIMEOUT(147)"
             else -> "GATT_STATUS($status)"
         }
     }

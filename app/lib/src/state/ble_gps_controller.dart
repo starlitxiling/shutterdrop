@@ -329,6 +329,11 @@ class BleGpsController extends ChangeNotifier {
     if (status == 133) {
       return '蓝牙底层连接异常（GATT_ERROR 133）：请关闭再开启手机蓝牙或重启相机后重试';
     }
+    if (status == 147 ||
+        rawMessage.contains('GATT_STATUS(147)') ||
+        rawMessage.contains('GATT_CONNECTION_TIMEOUT')) {
+      return '蓝牙连接超时（GATT status=147）：未收到相机响应，请确认相机停留在「配对（蓝牙）→ 开始配对」界面并靠近手机后重新搜索重试';
+    }
     if (rawMessage.isNotEmpty) {
       return '蓝牙操作失败：$rawMessage';
     }
@@ -841,6 +846,7 @@ class BleGpsController extends ChangeNotifier {
     int? clientDeviceIdOverride,
     int? clientNonceOverride,
     bool deferPostAuthReads = false,
+    bool forceFreshIdentity = false,
     String? advertisedDeviceName,
   }) async {
     final effectiveStore = savedCameras ?? _savedCameras;
@@ -850,8 +856,10 @@ class BleGpsController extends ChangeNotifier {
     final existingNikon = effectiveStore?.forBrand(CameraBrand.nikon);
     final savedClientId =
         clientDeviceIdOverride ?? existingNikon?.bleClientDeviceId;
+    final useSavedIdentity =
+        !forceFreshIdentity || clientDeviceIdOverride != null;
     final hasValidSavedId =
-        savedClientId != null && (savedClientId & 0xFF) == 0x01;
+        useSavedIdentity && savedClientId != null && (savedClientId & 0xFF) == 0x01;
     final clientDeviceId =
         hasValidSavedId ? savedClientId : _generateNikonClientDeviceId();
     final clientNonce = hasValidSavedId
@@ -1078,7 +1086,10 @@ class BleGpsController extends ChangeNotifier {
     );
   }
 
-  Future<bool> connectDevice(NativeBleDevice device) async {
+  Future<bool> connectDevice(
+    NativeBleDevice device, {
+    bool freshPairing = false,
+  }) async {
     if (_connecting) {
       return false;
     }
@@ -1156,6 +1167,7 @@ class BleGpsController extends ChangeNotifier {
           try {
             final authRes = await _runNikonBlowfishAuth(
               deferPostAuthReads: !alreadyClassicBonded,
+              forceFreshIdentity: freshPairing,
               advertisedDeviceName: device.name,
             );
             authSucceeded = authRes.authenticated;
@@ -1201,6 +1213,7 @@ class BleGpsController extends ChangeNotifier {
                 try {
                   final retryAuth = await _runNikonBlowfishAuth(
                     deferPostAuthReads: false,
+                    forceFreshIdentity: freshPairing,
                     advertisedDeviceName: device.name,
                   );
                   authSucceeded = retryAuth.authenticated;
