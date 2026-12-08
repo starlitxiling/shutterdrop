@@ -404,8 +404,7 @@ class CameraSessionController extends ChangeNotifier {
   }
 
   static const String _vpnHijackErrorMessage =
-      '检测到手机 VPN / 代理（如 FlClash）正在劫持相机内网路由，导致 PTP/IP 握手被立即重置。'
-      '请在 VPN 访问控制中排除 ShutterDrop，或先关闭 VPN 后重试，也可改用 USB-C 数据线直连。';
+      '检测到代理 / VPN（如 FlClash）拦截了相机局域网连接：请暂时关闭代理，或在代理里打开「绕过局域网」（或将 ShutterDrop 加入绕过列表）后重试。';
 
   static String? _matchingSavedBssid(
     SavedCameraProfile? saved,
@@ -542,6 +541,10 @@ class CameraSessionController extends ChangeNotifier {
     } on TimeoutException catch (e) {
       _lastProbeElapsed = sw.elapsed;
       _lastWifiProbeError = _summarizeConnectError(e);
+      if (checkVpnOnFastFailure && await _native.isVpnActive()) {
+        _vpnHijackDetected = true;
+        _statusError = _vpnHijackErrorMessage;
+      }
       return null;
     } on UnsupportedError catch (e) {
       _lastProbeElapsed = sw.elapsed;
@@ -1128,10 +1131,10 @@ class CameraSessionController extends ChangeNotifier {
           ? '（原因：$_lastWifiProbeError）'
           : '';
       _statusError = usbAttemptFailed
-          ? '数据线授权未完成，且未发现$brandLabel相机热点$probeReason。请重新插拔数据线并点“允许”，或先填写相机热点与密码 / 打开系统 Wi-Fi 面板。'
+          ? '数据线授权未完成，且未发现$brandLabel相机热点$probeReason。请重新插拔数据线并点“允许”，或先点击「添加相机」完成蓝牙配对。'
           : skippedPrefixDueToEmptyPass
-              ? '未检测到已连接的$brandLabel相机热点$probeReason。WPA2 加密热点请先点击「填写相机热点与密码」输入热点与密码，或点击「打开系统 Wi-Fi 面板」手动连接。'
-              : '未自动发现$brandLabel相机$probeReason。请先打开相机 Wi-Fi 或插上数据线，也可以点击上方热点配置或「打开系统 Wi-Fi 面板」。';
+              ? '未检测到已连接的$brandLabel相机热点$probeReason。请先点击「添加相机」完成蓝牙一次配对，或在手机系统设置 → WLAN 手动连上相机 Wi-Fi 后重试。'
+              : '未自动发现$brandLabel相机$probeReason。请点击「添加相机」蓝牙配对唤醒，或确认手机系统 WLAN 已连上相机热点。';
       await disconnect();
       return false;
     } catch (e) {
@@ -1139,7 +1142,7 @@ class CameraSessionController extends ChangeNotifier {
       _wakeupPhase = WakeupPhase.idle;
       _lastWifiProbeError ??= _summarizeConnectError(e);
       _statusError =
-          '连接$brandLabel相机时未能完成握手（原因：$_lastWifiProbeError）。请核对相机热点与密码，或先点「打开系统 Wi-Fi 面板」后再试。';
+          '连接$brandLabel相机时未能完成握手（原因：$_lastWifiProbeError）。请确认相机 Wi-Fi 已开启后重试。';
       await disconnect();
       return false;
     } finally {
@@ -1304,7 +1307,7 @@ class CameraSessionController extends ChangeNotifier {
             ? '（$_lastWifiProbeError）'
             : '';
         _statusError =
-            '已记住热点「$ssid」，但系统未能自动接入$reason。请确认相机仍开启 Wi-Fi，或先点「打开系统 Wi-Fi 面板」手动连接后再点「下载照片」。';
+            '已记住热点「$ssid」，但系统未能自动接入$reason。请确认相机仍开启 Wi-Fi，或在系统设置 → WLAN 手动连上后再试。';
         await disconnect();
         return false;
       }
@@ -1356,7 +1359,7 @@ class CameraSessionController extends ChangeNotifier {
       if (_isConnectCancelled(gen)) return false;
       _lastWifiProbeError ??= _summarizeConnectError(e);
       _statusError =
-          '已记住「$ssid」，但连接未成功（原因：$_lastWifiProbeError）。请核对相机热点与密码，或先通过「打开系统 Wi-Fi 面板」手动连接。';
+          '已记住「$ssid」，但连接未成功（原因：$_lastWifiProbeError）。请核对相机热点状态，或在系统设置 → WLAN 手动连接后再试。';
       await disconnect();
       return false;
     } finally {
@@ -1705,7 +1708,7 @@ class CameraSessionController extends ChangeNotifier {
           _wakeupPhase = WakeupPhase.idle;
           _wakeupStatusMessage = null;
           _statusError =
-              '$bleDiagnosticNote请先在相机菜单手动开启「连接至智能设备 → Wi-Fi 连接」，再填写相机热点与密码或点「下载照片」直连。';
+              '$bleDiagnosticNote请先点击「添加相机」完成蓝牙配对，或在相机菜单开启「连接至智能设备 → Wi-Fi 连接」后在系统 WLAN 连接。';
           await disconnect();
           return false;
         }
@@ -1783,7 +1786,7 @@ class CameraSessionController extends ChangeNotifier {
           _wakeupPhase = WakeupPhase.idle;
           _wakeupStatusMessage = null;
           _statusError =
-              '${bleDiagnosticNote ?? ''}未能接入相机热点「$targetSsid」。请先在相机菜单手动开启 Wi-Fi 连接界面，或点击「打开系统 Wi-Fi 面板」手动连接。';
+              '${bleDiagnosticNote ?? ''}未能接入相机热点「$targetSsid」。请确认相机无线功能处于开启状态，或在系统设置 → WLAN 中手动切换至该热点。';
           await disconnect();
           return false;
         }
