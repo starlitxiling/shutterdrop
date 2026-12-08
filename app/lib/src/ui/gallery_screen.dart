@@ -261,13 +261,13 @@ class _GalleryScreenState extends State<GalleryScreen> {
                       children: [
                         Padding(
                           padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-                          child: Row(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
                                       'FILM ROLL · $cleanModel',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
@@ -278,132 +278,147 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                         color: ShutterDropPalette.honey,
                                       ),
                                     ),
-                                    const SizedBox(height: 2),
-                                    Text.rich(
-                                      TextSpan(
-                                        style: const TextStyle(
-                                          fontSize: 12,
-                                          color: Color(0xCCFFF8EA),
-                                          fontFeatures: [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                        ),
-                                        children: [
+                                  ),
+                                  const SizedBox(width: 8),
+                                  _ViewModeSegmentedPill(
+                                    isContactSheet: _isContactSheetView,
+                                    onSelectGrid: () => setState(
+                                        () => _isContactSheetView = false),
+                                    onSelectContactSheet: () => setState(
+                                        () => _isContactSheetView = true),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        alignment: Alignment.centerLeft,
+                                        child: Text.rich(
                                           TextSpan(
-                                            text: '共 ${items.length} 张',
                                             style: const TextStyle(
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.w800,
-                                              color: Colors.white,
+                                              fontSize: 12,
+                                              color: Color(0xCCFFF8EA),
+                                              fontFeatures: [
+                                                FontFeature.tabularFigures(),
+                                              ],
+                                            ),
+                                            children: [
+                                              TextSpan(
+                                                text: '共 ${items.length} 张',
+                                                style: const TextStyle(
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                              TextSpan(
+                                                text:
+                                                    ' · 精选 ${controller.pickedCount} · 已导入 ${controller.completedTransferCount}',
+                                              ),
+                                            ],
+                                          ),
+                                          maxLines: 1,
+                                          softWrap: false,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    height: 30,
+                                    decoration: BoxDecoration(
+                                      color: const Color(0x28FFFFFF),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color: const Color(0x30FFFFFF),
+                                        width: 1,
+                                      ),
+                                    ),
+                                    clipBehavior: Clip.antiAlias,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        InkWell(
+                                          key: const Key(
+                                              'btn_toggle_select_mode'),
+                                          onTap: () => _toggleSelectionMode(
+                                              isMultiSelectActive),
+                                          child: Container(
+                                            height: 30,
+                                            alignment: Alignment.center,
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 9),
+                                            color: isMultiSelectActive
+                                                ? (c.isDark
+                                                    ? ShutterDropPalette.ember
+                                                    : ShutterDropPalette.amber)
+                                                : Colors.transparent,
+                                            child: Text(
+                                              isMultiSelectActive ? '完成' : '多选',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: isMultiSelectActive
+                                                    ? const Color(0xFF1D0700)
+                                                    : Colors.white,
+                                              ),
                                             ),
                                           ),
-                                          TextSpan(
-                                            text:
-                                                ' · 精选 ${controller.pickedCount} · 已导入 ${controller.completedTransferCount}',
+                                        ),
+                                        Container(
+                                          width: 1,
+                                          height: 14,
+                                          color: const Color(0x2EFFFFFF),
+                                        ),
+                                        InkWell(
+                                          onTap:
+                                              controller.selectAllUntransferred,
+                                          child: Container(
+                                            height: 30,
+                                            alignment: Alignment.center,
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 8),
+                                            child: const Text(
+                                              '全选未传',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: Color(0xE8FFF8EA),
+                                              ),
+                                            ),
                                           ),
-                                        ],
-                                      ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
+                                        ),
+                                        Container(
+                                          width: 1,
+                                          height: 14,
+                                          color: const Color(0x2EFFFFFF),
+                                        ),
+                                        Tooltip(
+                                          message: '刷新相机列表',
+                                          child: InkWell(
+                                            onTap: controller.isLoadingMedia
+                                                ? null
+                                                : controller.reloadMedia,
+                                            child: const SizedBox(
+                                              width: 30,
+                                              height: 30,
+                                              child: Icon(
+                                                Icons.refresh_rounded,
+                                                size: 15,
+                                                color: Color(0xE8FFF8EA),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              _ViewModeSegmentedPill(
-                                isContactSheet: _isContactSheetView,
-                                onSelectGrid: () => setState(
-                                    () => _isContactSheetView = false),
-                                onSelectContactSheet: () => setState(
-                                    () => _isContactSheetView = true),
-                              ),
-                              const SizedBox(width: 6),
-                              Container(
-                                height: 30,
-                                decoration: BoxDecoration(
-                                  color: const Color(0x28FFFFFF),
-                                  borderRadius: BorderRadius.circular(999),
-                                  border: Border.all(
-                                    color: const Color(0x30FFFFFF),
-                                    width: 1,
                                   ),
-                                ),
-                                clipBehavior: Clip.antiAlias,
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    InkWell(
-                                      key: const Key('btn_toggle_select_mode'),
-                                      onTap: () => _toggleSelectionMode(
-                                          isMultiSelectActive),
-                                      child: Container(
-                                        height: 30,
-                                        alignment: Alignment.center,
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 9),
-                                        color: isMultiSelectActive
-                                            ? (c.isDark
-                                                ? ShutterDropPalette.ember
-                                                : ShutterDropPalette.amber)
-                                            : Colors.transparent,
-                                        child: Text(
-                                          isMultiSelectActive ? '完成' : '多选',
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w700,
-                                            color: isMultiSelectActive
-                                                ? const Color(0xFF1D0700)
-                                                : Colors.white,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    Container(
-                                      width: 1,
-                                      height: 14,
-                                      color: const Color(0x2EFFFFFF),
-                                    ),
-                                    InkWell(
-                                      onTap: controller.selectAllUntransferred,
-                                      child: Container(
-                                        height: 30,
-                                        alignment: Alignment.center,
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 8),
-                                        child: const Text(
-                                          '全选未传',
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: Color(0xE8FFF8EA),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    Container(
-                                      width: 1,
-                                      height: 14,
-                                      color: const Color(0x2EFFFFFF),
-                                    ),
-                                    Tooltip(
-                                      message: '刷新相机列表',
-                                      child: InkWell(
-                                        onTap: controller.isLoadingMedia
-                                            ? null
-                                            : controller.reloadMedia,
-                                        child: const SizedBox(
-                                          width: 30,
-                                          height: 30,
-                                          child: Icon(
-                                            Icons.refresh_rounded,
-                                            size: 15,
-                                            color: Color(0xE8FFF8EA),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                                ],
                               ),
                             ],
                           ),
