@@ -34,6 +34,7 @@ abstract final class ExifWatermarkRenderer {
     ColorFilterPreset? filterPreset,
     double filterIntensity = 1.0,
     bool crossBrandMatch = true,
+    PhotographerCard? photographerCard,
   }) async {
     var workingBytes = sourceImageBytes;
     if (filterPreset != null &&
@@ -323,6 +324,34 @@ abstract final class ExifWatermarkRenderer {
 
       case WatermarkStyle.none:
         return workingBytes;
+    }
+
+    // Optional photographer corner stamp when user enabled `在画框上落款` (Opus v0.5.1 §4.2).
+    final creditText = (photographerCard != null &&
+            photographerCard.enabled &&
+            photographerCard.stampOnWatermarkFrame &&
+            photographerCard.hasVisibleContent)
+        ? photographerCard.watermarkCreditText
+        : '';
+    if (creditText.isNotEmpty) {
+      final isDarkFrame = style == WatermarkStyle.darkFilm ||
+          style == WatermarkStyle.minimalBadge;
+      final padX = math.max(12.0, outW * 0.032);
+      final creditFontSize = (math.min(outW, outH) * 0.017).clamp(9.0, 14.0);
+      final creditMaxW = outW * 0.62;
+      final creditY = outH - creditFontSize - math.max(6.0, outH * 0.012);
+      _paintText(
+        canvas,
+        creditText,
+        Offset(outW - padX - creditMaxW, creditY),
+        color: isDarkFrame
+            ? const Color(0xBBF3EDE0)
+            : const Color(0x994B5563),
+        fontSize: creditFontSize,
+        fontWeight: FontWeight.w600,
+        maxWidth: creditMaxW,
+        align: TextAlign.right,
+      );
     }
 
     final picture = recorder.endRecording();

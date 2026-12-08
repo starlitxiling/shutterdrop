@@ -1304,64 +1304,67 @@ class WildlightGradientButton extends StatelessWidget {
 
     return Opacity(
       opacity: enabled ? 1.0 : 0.45,
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(borderRadius),
-        child: InkWell(
-          onTap: onPressed,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [topColor, bottomColor],
+          ),
           borderRadius: BorderRadius.circular(borderRadius),
-          child: Ink(
-            height: height,
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [topColor, bottomColor],
-              ),
-              borderRadius: BorderRadius.circular(borderRadius),
-              border: Border.all(
-                color: tone == WildlightButtonTone.moss
-                    ? const Color(0x26FFFFFF)
-                    : const Color(0x55FFFFFF),
-                width: 0.9,
-              ),
-              boxShadow: enabled
-                  ? [
-                      BoxShadow(
-                        color: glowColor,
-                        blurRadius: 16,
-                        offset: const Offset(0, 6),
-                      ),
-                    ]
-                  : null,
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (icon != null) ...[
-                    IconTheme(
-                      data: IconThemeData(color: fgColor, size: 18),
-                      child: icon!,
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.2,
-                        color: fgColor,
-                      ),
-                    ),
+          border: Border.all(
+            color: tone == WildlightButtonTone.moss
+                ? const Color(0x26FFFFFF)
+                : const Color(0x55FFFFFF),
+            width: 0.9,
+          ),
+          boxShadow: enabled
+              ? [
+                  BoxShadow(
+                    color: glowColor,
+                    blurRadius: 16,
+                    offset: const Offset(0, 6),
                   ),
-                ],
+                ]
+              : null,
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          borderRadius: BorderRadius.circular(borderRadius),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onPressed,
+            borderRadius: BorderRadius.circular(borderRadius),
+            child: SizedBox(
+              height: height,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (icon != null) ...[
+                      IconTheme(
+                        data: IconThemeData(color: fgColor, size: 18),
+                        child: icon!,
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.2,
+                          color: fgColor,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1568,4 +1571,58 @@ class FilmSprocketRowPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant FilmSprocketRowPainter oldDelegate) =>
       oldDelegate.holeColor != holeColor || oldDelegate.inset != inset;
+}
+
+/// Unified Wildlight floating SnackBar (Opus v0.5.1 §1.3):
+/// floats above the bottom dock and Activity Pill, 2.5s single-line copy,
+/// optional single action button.
+void showWildlightSnackBar(
+  BuildContext context,
+  String message, {
+  String? actionLabel,
+  VoidCallback? onAction,
+  bool isError = false,
+  double bottomMargin = 92,
+}) {
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  if (messenger == null) return;
+  final c = context.sdColors;
+  messenger.hideCurrentSnackBar();
+  messenger.showSnackBar(
+    SnackBar(
+      behavior: SnackBarBehavior.floating,
+      duration: const Duration(milliseconds: 2500),
+      margin: EdgeInsets.fromLTRB(16, 0, 16, bottomMargin),
+      elevation: 6,
+      backgroundColor: isError
+          ? c.danger
+          : (c.isDark ? const Color(0xFF26231D) : const Color(0xFF1A2820)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: isError
+              ? Colors.white24
+              : (c.isDark ? const Color(0x33FF6A2C) : const Color(0x26FFF8EA)),
+          width: 1,
+        ),
+      ),
+      content: Text(
+        message,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          color: Color(0xFFFFF8EA),
+        ),
+      ),
+      action: (actionLabel != null && onAction != null)
+          ? SnackBarAction(
+              label: actionLabel,
+              textColor: ShutterDropPalette.honey,
+              onPressed: onAction,
+            )
+          : null,
+    ),
+  );
 }

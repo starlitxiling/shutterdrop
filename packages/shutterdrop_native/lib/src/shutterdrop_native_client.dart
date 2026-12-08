@@ -596,4 +596,24 @@ class ShutterDropNative {
     final ok = await _invokeSafe<bool>('openExternalUrl', {'url': trimmed});
     return ok == true;
   }
+
+  // --- Fast Native Image Compression (Guest Drop) ---
+
+  /// Re-encodes [bytes] (PNG or oversized JPEG) to a crisp JPEG scaled to
+  /// [maxEdge] on a native background thread. Returns `null` on unsupported
+  /// platforms (Web / unit tests), allowing safe fallback to original bytes.
+  Future<Uint8List?> encodeJpeg({
+    required Uint8List bytes,
+    int maxEdge = 2048,
+    int quality = 88,
+    int skipReencodeMaxBytes = 550 * 1024,
+  }) async {
+    if (bytes.isEmpty) return null;
+    return _invokeSafe<Uint8List>('encodeJpeg', {
+      'bytes': bytes,
+      'maxEdge': maxEdge,
+      'quality': quality,
+      'skipReencodeMaxBytes': skipReencodeMaxBytes,
+    });
+  }
 }

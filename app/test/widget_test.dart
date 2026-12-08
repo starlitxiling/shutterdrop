@@ -19,6 +19,7 @@ import 'package:shutterdrop_app/src/theme/shutterdrop_theme.dart';
 import 'package:shutterdrop_app/src/ui/app_update_sheet.dart';
 import 'package:shutterdrop_app/src/ui/ble_gps_screen.dart';
 import 'package:shutterdrop_app/src/ui/media_preview_dialog.dart';
+import 'package:shutterdrop_app/src/ui/shell_sheets.dart';
 import 'package:shutterdrop_app/src/ui/widgets/optical_craft_widgets.dart';
 
 void main() {
@@ -332,9 +333,26 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // 1. Open Developer Tools sheet and connect Hasselblad X2D 100C simulator
-    await tester.tap(find.byKey(const Key('btn_open_debug_tools')));
-    await tester.pumpAndSettle();
+    Future<void> openDebugTools() async {
+      await tester.tap(find.byKey(const Key('btn_open_settings')));
+      await tester.pumpAndSettle();
+      final devRow = find.byKey(const Key('btn_open_debug_tools'));
+      final settingsScroll = find.descendant(
+        of: find.byType(ShellSettingsSheet),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        devRow,
+        240,
+        scrollable: settingsScroll.first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(devRow);
+      await tester.pumpAndSettle();
+    }
+
+    // 1. Open Developer Tools sheet (from Settings -> About) and connect Hasselblad X2D 100C simulator
+    await openDebugTools();
 
     expect(find.text('五品牌离线虚拟相机'), findsOneWidget);
     final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
@@ -346,15 +364,14 @@ void main() {
     await tester.tap(hasselbladBtn);
     await tester.pumpAndSettle();
 
-    expect(find.text('内置 1TB SSD'), findsOneWidget);
     expect(find.text('B000101.3FR'), findsOneWidget);
 
-    // 2. Open .3FR preview -> switch watermark preset -> download original (opens Transfers sheet)
+    // 2. Open .3FR preview -> switch watermark preset -> download original (stays in preview per v0.5.1 §3.3)
     await tester.tap(find.text('B000101.3FR'));
     await tester.pumpAndSettle();
 
     expect(find.text('3FR 内嵌高清预览'), findsOneWidget);
-    expect(find.byKey(const Key('btn_preview_guest_drop')), findsOneWidget);
+    expect(find.byKey(const Key('btn_graded_actions')), findsOneWidget);
     final wmDarkFilm = find.byKey(const Key('wm_darkFilm'));
     await tester.ensureVisible(wmDarkFilm);
     await tester.pumpAndSettle();
@@ -366,29 +383,31 @@ void main() {
     await tester.ensureVisible(dlOrigBtn);
     await tester.pumpAndSettle();
     await tester.tap(dlOrigBtn);
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 120)));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('sheet_transfer_progress')), findsOneWidget);
-    if (find.byKey(const Key('btn_transfer_sheet_queue')).evaluate().isNotEmpty) {
-      await tester.tap(find.byKey(const Key('btn_transfer_sheet_queue')));
-    } else {
-      await tester.tap(find.byKey(const Key('btn_transfer_done_close')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('btn_open_transfers')));
+    for (var i = 0; i < 40 && !cam.isTransferred(cam.allMedia.first); i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
     }
     await tester.pumpAndSettle();
-    expect(find.textContaining('传输队列'), findsWidgets);
+    // Stays in preview and button shows ✓ 原片已导入
+    expect(find.text('✓ 原片已导入'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭预览'));
+    await tester.pumpAndSettle();
+
+    // Unified TransferSheet now reachable from AppBar ⇅ button
+    await tester.tap(find.byKey(const Key('btn_open_transfers')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('sheet_transfer_progress')), findsOneWidget);
     expect(find.textContaining('B000101.3FR'), findsWidgets);
 
-    await tester.tap(find.byTooltip('关闭'));
+    await tester.tap(find.byKey(const Key('btn_transfer_done_close')));
     await tester.pumpAndSettle();
 
-    // 3. Switch back to 相机 tab -> trigger Simulated Power-Off Wake -> verify 远程休眠
+    // 3. Switch back to 相机 tab -> trigger Simulated Power-Off Wake -> verify 休眠相机
     await tester.tap(find.text('相机'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('btn_open_debug_tools')));
-    await tester.pumpAndSettle();
+    await openDebugTools();
     final powerOffBtn = find.byKey(const Key('btn_sim_power_off_wake'));
     await tester.ensureVisible(powerOffBtn);
     await tester.pumpAndSettle();
@@ -411,10 +430,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(cam.isPowerOffSession, isFalse);
     expect(cam.lastSleepNotice, isNotNull);
-    expect(find.byKey(const Key('banner_sleep_notice')), findsOneWidget);
 
     // 4. Open BLE Companion from Developer Tools, disconnect power-off BLE link, then verify simulated pair + GPS push
-    await tester.tap(find.byKey(const Key('btn_open_debug_tools')));
+    await openDebugTools();
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('btn_open_ble_gps')));
     await tester.pumpAndSettle();
@@ -517,8 +535,21 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Connect Hasselblad simulator via Debug Tools
-    await tester.tap(find.byKey(const Key('btn_open_debug_tools')));
+    // Connect Hasselblad simulator via Settings -> Developer Tools
+    await tester.tap(find.byKey(const Key('btn_open_settings')));
+    await tester.pumpAndSettle();
+    final devToolsRow = find.byKey(const Key('btn_open_debug_tools'));
+    final settingsScroll = find.descendant(
+      of: find.byType(ShellSettingsSheet),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      devToolsRow,
+      240,
+      scrollable: settingsScroll.first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(devToolsRow);
     await tester.pumpAndSettle();
     final hasselbladBtn = find.byKey(const Key('btn_sim_hasselblad'));
     await Scrollable.ensureVisible(
@@ -605,25 +636,24 @@ void main() {
 
     await cam.connectBrandSimulator(CameraBrand.hasselblad);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('去看照片'));
+    await tester.tap(find.text('浏览照片'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('B000101.3FR'));
     await tester.pumpAndSettle();
 
     final pinnedBar = find.byKey(const Key('preview_pinned_action_bar'));
-    final exportBtn = find.byKey(const Key('btn_export_graded'));
+    final gradedBtn = find.byKey(const Key('btn_graded_actions'));
     final dlBtn = find.byKey(const Key('btn_download_original'));
     expect(pinnedBar, findsOneWidget);
-    expect(exportBtn, findsOneWidget);
+    expect(gradedBtn, findsOneWidget);
     expect(dlBtn, findsOneWidget);
-    expect(find.byKey(const Key('btn_preview_guest_drop')), findsOneWidget);
-    expect(find.text('导出成片'), findsOneWidget);
+    expect(find.text('成片 ···'), findsOneWidget);
 
-    final exportRect = tester.getRect(exportBtn);
+    final gradedRect = tester.getRect(gradedBtn);
     final dlRect = tester.getRect(dlBtn);
-    expect(exportRect.top, greaterThanOrEqualTo(0));
-    expect(exportRect.bottom, lessThanOrEqualTo(640));
+    expect(gradedRect.top, greaterThanOrEqualTo(0));
+    expect(gradedRect.bottom, lessThanOrEqualTo(640));
     expect(dlRect.bottom, lessThanOrEqualTo(640));
 
     await tester.runAsync(() => cam.disconnect());
@@ -773,7 +803,7 @@ void main() {
 
     await cam.connectBrandSimulator(CameraBrand.nikon);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('去看照片'));
+    await tester.tap(find.text('浏览照片'));
     await tester.pumpAndSettle();
 
     expect(cam.filteredMedia.length, greaterThanOrEqualTo(2));
@@ -799,13 +829,13 @@ void main() {
     expect(find.byType(MediaPreviewDialog), findsNothing);
     expect(find.text('已选 2 项'), findsOneWidget);
 
-    // 3. Tapping 完成 exits multi-select mode and clears selection
+    // 3. Tapping ✕ exits multi-select mode and clears selection
     final toggleSelectBtn = find.byKey(const Key('btn_toggle_select_mode'));
-    expect(find.text('完成'), findsOneWidget);
+    expect(find.text('全选未导入'), findsOneWidget);
     await tester.tap(toggleSelectBtn);
     await tester.pumpAndSettle();
     expect(cam.selectedIds, isEmpty);
-    expect(find.text('多选'), findsOneWidget);
+    expect(find.text('全选未导入'), findsNothing);
 
     // 4. Explicit 多选 mode prevents accidental preview popup on tile tap
     await tester.tap(toggleSelectBtn);
@@ -910,20 +940,14 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // 1. Settings sheet exposes '从系统相册选原片', and Photos empty state has 'btn_open_local_raw'
-    await tester.tap(find.byKey(const Key('btn_open_settings')));
-    await tester.pumpAndSettle();
-    final connectLocalRow = find.byKey(const Key('row_open_local_raw'));
-    await tester.ensureVisible(connectLocalRow);
-    await tester.pumpAndSettle();
-    expect(connectLocalRow, findsOneWidget);
-    await tester.tap(find.byTooltip('关闭'));
-    await tester.pumpAndSettle();
-
+    // 1. Gallery empty state exposes `从手机导入原片` sheet (no longer duplicated in Settings)
     await tester.tap(find.text('照片'));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('btn_open_local_raw')), findsOneWidget);
     await tester.tap(find.byKey(const Key('btn_open_local_raw')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('row_local_import_gallery')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('row_local_import_gallery')));
     for (var i = 0;
         i < 40 && !cam.isConnected && cam.statusError == null;
         i++) {
@@ -939,13 +963,13 @@ void main() {
     expect(cam.cameraModel, 'NIKON Z 5');
     expect(find.text('DSC_9001.NEF'), findsOneWidget);
 
-    // 2. Open preview -> verify 'Nikon NEF 原生 RAW', EXIF, '存 RAW (.NEF)', Nikon Official watermark
+    // 2. Open preview -> verify 'Nikon NEF 原生 RAW', EXIF, '存原片 · NEF', Nikon Official watermark
     await tester.tap(find.text('DSC_9001.NEF'));
     await tester.pumpAndSettle();
 
     expect(find.text('Nikon NEF 原生 RAW'), findsOneWidget);
     expect(find.text('NEF 内嵌高清预览'), findsOneWidget);
-    expect(find.text('存 RAW (.NEF)'), findsOneWidget);
+    expect(find.text('存原片 · NEF'), findsOneWidget);
     expect(find.textContaining('35mm'), findsWidgets);
 
     final wmNikon = find.byKey(const Key('wm_nikonOfficial'));
@@ -959,7 +983,7 @@ void main() {
     expect(previewFrameNikon.style, WatermarkStyle.nikonOfficial);
     expect(find.textContaining('NIKON'), findsWidgets);
 
-    // 3. Download original RAW -> completes in Download/ShutterDrop -> test Transfers RAW share sheet
+    // 3. Download original RAW -> stays in preview -> completes in Download/ShutterDrop -> test TransferSheet RAW share
     final dlBtn = find.byKey(const Key('btn_download_original'));
     await tester.ensureVisible(dlBtn);
     await tester.pumpAndSettle();
@@ -974,12 +998,13 @@ void main() {
 
     expect(cam.completedTransferCount, 1);
     expect(cam.tasks.first.savedLocation, 'Download/ShutterDrop');
-    expect(find.byKey(const Key('sheet_transfer_progress')), findsOneWidget);
-    await tester.tap(find.byKey(const Key('btn_transfer_done_close')));
+    expect(find.text('✓ 原片已导入'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭预览'));
     await tester.pumpAndSettle();
+
     await tester.tap(find.byKey(const Key('btn_open_transfers')));
     await tester.pumpAndSettle();
-    expect(find.text('Download/ShutterDrop'), findsOneWidget);
+    expect(find.textContaining('Download/ShutterDrop'), findsOneWidget);
 
     recordedNativeCalls.clear();
     await tester.tap(find.byTooltip('分享').first);
@@ -1000,7 +1025,7 @@ void main() {
     expect(shareArgs['filePath'].toString(), endsWith('DSC_9001.NEF'));
     expect(shareArgs['mimeType'], 'image/x-nikon-nef');
 
-    await tester.tap(find.byTooltip('关闭'));
+    await tester.tap(find.byKey(const Key('btn_transfer_done_close')));
     await tester.pumpAndSettle();
 
     await tester.runAsync(() => cam.disconnect());

@@ -1,5 +1,6 @@
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
+import 'package:shutterdrop_native/shutterdrop_native.dart';
 
 import '../share/exif_watermark_renderer.dart';
 import '../state/camera_session_controller.dart';
@@ -16,6 +17,8 @@ class MediaPreviewDialog extends StatefulWidget {
     required this.filterController,
     required this.onQueuedDownload,
     this.onOpenGuestDrop,
+    this.photographerCard,
+    this.photographerCardEnabled = false,
   });
 
   final CameraMediaItem item;
@@ -23,22 +26,300 @@ class MediaPreviewDialog extends StatefulWidget {
   final FilterLibraryController filterController;
   final VoidCallback onQueuedDownload;
   final ValueChanged<CameraMediaItem>? onOpenGuestDrop;
+  final PhotographerCard? photographerCard;
+  final bool photographerCardEnabled;
 
   @override
   State<MediaPreviewDialog> createState() => _MediaPreviewDialogState();
 }
 
 class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
+  static const String _hintPrefKey = 'shutterdrop_preview_hint_seen_v1';
+  static bool _sessionHintShown = false;
+
   late Future<InstantPreviewData?> _previewFuture;
   WatermarkStyle _watermarkStyle = WatermarkStyle.none;
   bool _compareOriginal = false;
-  String? _shareFeedback;
-  bool _shareFeedbackIsError = false;
+  bool _showFirstTimeHint = false;
 
   @override
   void initState() {
     super.initState();
     _previewFuture = widget.controller.fetchInstantPreview(widget.item);
+    _loadFirstTimeHint();
+  }
+
+  Future<void> _loadFirstTimeHint() async {
+    if (_sessionHintShown) return;
+    _sessionHintShown = true;
+    try {
+      final seen = await ShutterDropNative.instance.getStringList(_hintPrefKey);
+      if (seen.isNotEmpty) return;
+      if (mounted) {
+        setState(() => _showFirstTimeHint = true);
+      }
+      await ShutterDropNative.instance.setStringList(_hintPrefKey, const ['1']);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _showFirstTimeHint = true);
+      }
+    }
+  }
+
+  void _openGradedDestinationSheet(
+    BuildContext rootContext,
+    CameraSessionController cam,
+    FilterLibraryController flt,
+  ) {
+    final recipeName = flt.activePreset.isIdentity
+        ? '原色直出'
+        : '${flt.activePreset.name} ${(flt.intensity * 100).round()}%';
+    final card = widget.photographerCard;
+    final hasWatermarkStamp = ((card != null &&
+                card.enabled &&
+                card.stampOnWatermarkFrame &&
+                card.hasVisibleContent) ||
+            (card == null && widget.photographerCardEnabled)) &&
+        _watermarkStyle != WatermarkStyle.none;
+    final parts = <String>[
+      recipeName,
+      _watermarkStyle.label,
+      if (hasWatermarkStamp) '名片落款',
+    ];
+    final summary = parts.join(' · ');
+    final thumbBytes = cam.cachedThumbnail(widget.item.id);
+
+    showModalBottomSheet<void>(
+      context: rootContext,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        final sc = sheetCtx.sdColors;
+        return EditorialModalSheetScaffold(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            child: Column(
+              key: const Key('sheet_graded_destination'),
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: sc.borderStrong,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        width: 48,
+                        height: 48,
+                        color: sc.surfaceSunken,
+                        child: thumbBytes != null
+                            ? Image.memory(
+                                thumbBytes,
+                                fit: BoxFit.cover,
+                                gaplessPlayback: true,
+                              )
+                            : Icon(
+                                Icons.auto_awesome_rounded,
+                                size: 22,
+                                color: sc.accent,
+                              ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '成片去向',
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800,
+                              fontFamilyFallback:
+                                  ShutterDropPalette.serifFontFallback,
+                              color: sc.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            summary,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: sc.textSecondary,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                TactileSurfaceCard(
+                  radius: 16,
+                  child: Column(
+                    children: [
+                      ListTile(
+                        key: const Key('btn_export_graded'),
+                        leading: Icon(
+                          Icons.download_rounded,
+                          color: sc.accent,
+                        ),
+                        title: Text(
+                          '存入相册',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: sc.textPrimary,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '套用配方与画框的高清 JPEG',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: sc.textSecondary,
+                          ),
+                        ),
+                        trailing: Icon(
+                          Icons.chevron_right_rounded,
+                          color: sc.textMuted,
+                        ),
+                        onTap: () async {
+                          Navigator.of(sheetCtx).pop();
+                          try {
+                            await cam.saveFilteredExportToGallery(
+                              item: widget.item,
+                              style: _watermarkStyle,
+                              filterPreset: flt.exportPreset,
+                              filterIntensity: flt.intensity,
+                              crossBrandMatch: flt.crossBrandMatch,
+                              photographerCard: widget.photographerCard,
+                            );
+                            if (mounted) {
+                              showWildlightSnackBar(
+                                context,
+                                '成片已存入相册',
+                                bottomMargin: 24,
+                              );
+                            }
+                          } catch (e) {
+                            if (mounted) {
+                              showWildlightSnackBar(
+                                context,
+                                '存入相册失败：$e',
+                                isError: true,
+                                bottomMargin: 24,
+                              );
+                            }
+                          }
+                        },
+                      ),
+                      Divider(height: 1, indent: 56, color: sc.border),
+                      ListTile(
+                        key: const Key('btn_share_watermark'),
+                        leading: Icon(
+                          Icons.ios_share_rounded,
+                          color: sc.accent,
+                        ),
+                        title: Text(
+                          '分享到…',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: sc.textPrimary,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '微信、小红书、附近互传',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: sc.textSecondary,
+                          ),
+                        ),
+                        trailing: Icon(
+                          Icons.chevron_right_rounded,
+                          color: sc.textMuted,
+                        ),
+                        onTap: () async {
+                          Navigator.of(sheetCtx).pop();
+                          try {
+                            await cam.sharePreviewWithWatermark(
+                              item: widget.item,
+                              style: _watermarkStyle,
+                              filterPreset: flt.exportPreset,
+                              filterIntensity: flt.intensity,
+                              crossBrandMatch: flt.crossBrandMatch,
+                              photographerCard: widget.photographerCard,
+                            );
+                          } catch (e) {
+                            if (mounted) {
+                              showWildlightSnackBar(
+                                context,
+                                '分享失败：$e',
+                                isError: true,
+                                bottomMargin: 24,
+                              );
+                            }
+                          }
+                        },
+                      ),
+                      if (widget.onOpenGuestDrop != null) ...[
+                        Divider(height: 1, indent: 56, color: sc.border),
+                        ListTile(
+                          key: const Key('btn_preview_guest_drop'),
+                          leading: Icon(
+                            Icons.qr_code_2_rounded,
+                            color: sc.accent,
+                          ),
+                          title: Text(
+                            '扫码送给路人',
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                              color: sc.textPrimary,
+                            ),
+                          ),
+                          subtitle: Text(
+                            '对方扫码即可保存，免加好友',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: sc.textSecondary,
+                            ),
+                          ),
+                          trailing: Icon(
+                            Icons.chevron_right_rounded,
+                            color: sc.textMuted,
+                          ),
+                          onTap: () {
+                            Navigator.of(sheetCtx).pop();
+                            Navigator.of(rootContext).pop();
+                            widget.onOpenGuestDrop!(widget.item);
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -793,233 +1074,116 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                   ),
                 ),
 
-                // (c) Pinned bottom studio dock — burnished copper primary export CTA
-                Container(
-                  key: const Key('preview_pinned_action_bar'),
-                  decoration: BoxDecoration(
-                    color: c.surface,
-                    border: Border(
-                      top: BorderSide(color: c.border, width: 1),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: c.shadowColor,
-                        blurRadius: 12,
-                        offset: const Offset(0, -3),
-                      ),
-                    ],
-                  ),
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (_shareFeedback != null) ...[
-                        Container(
-                          margin: const EdgeInsets.only(bottom: 8),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            color: _shareFeedbackIsError
-                                ? c.dangerSoft
-                                : c.successSoft,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: (_shareFeedbackIsError
-                                      ? c.danger
-                                      : c.success)
-                                  .withValues(alpha: 0.25),
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                _shareFeedbackIsError
-                                    ? Icons.error_outline_rounded
-                                    : Icons.check_circle_outline_rounded,
-                                size: 15,
-                                color: _shareFeedbackIsError
-                                    ? c.danger
-                                    : c.success,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  _shareFeedback!,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: _shareFeedbackIsError
-                                        ? c.danger
-                                        : c.success,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
+                // (c) Pinned bottom dock (Opus §3.3): strictly 2 equal buttons (`存原片` / `成片 ···`)
+                Builder(
+                  builder: (barContext) {
+                    final alreadyImported = cam.isTransferred(widget.item);
+                    final activeTask = cam.tasks
+                        .where(
+                          (t) =>
+                              t.item.id == widget.item.id &&
+                              (t.status == TransferStatus.downloading ||
+                                  t.status == TransferStatus.queued),
+                        )
+                        .firstOrNull;
+                    final isImportingThis = activeTask != null;
+                    final leftLabel = isImportingThis
+                        ? '导入中 ${(activeTask.progress * 100).round().clamp(0, 99)}%'
+                        : (alreadyImported
+                            ? '✓ 原片已导入'
+                            : (widget.item.isRaw
+                                ? '存原片 · ${widget.item.formatTag}'
+                                : '存原片'));
+
+                    return Container(
+                      key: const Key('preview_pinned_action_bar'),
+                      decoration: BoxDecoration(
+                        color: c.surface,
+                        border: Border(
+                          top: BorderSide(color: c.border, width: 1),
                         ),
-                      ],
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              key: const Key('btn_download_original'),
-                              style: OutlinedButton.styleFrom(
-                                minimumSize: const Size(0, 44),
-                              ),
-                              onPressed: () {
-                                cam.enqueueItems([widget.item]);
-                                Navigator.of(context).pop();
-                                widget.onQueuedDownload();
-                              },
-                              icon:
-                                  const Icon(Icons.download_rounded, size: 17),
-                              label: Text(
-                                widget.item.isRaw
-                                    ? '存 RAW (.${widget.item.formatTag})'
-                                    : '存原图',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: WildlightGradientButton(
-                              key: const Key('btn_export_graded'),
-                              label: cam.isSharing ? '导出中…' : '导出成片',
-                              icon: const Icon(Icons.auto_awesome_rounded),
-                              tone: c.isDark
-                                  ? WildlightButtonTone.ember
-                                  : WildlightButtonTone.moss,
-                              height: 44,
-                              borderRadius: 13,
-                              onPressed: cam.isSharing
-                                  ? null
-                                  : () async {
-                                      try {
-                                        final msg = await cam
-                                            .saveFilteredExportToGallery(
-                                          item: widget.item,
-                                          style: _watermarkStyle,
-                                          filterPreset: flt.exportPreset,
-                                          filterIntensity: flt.intensity,
-                                          crossBrandMatch: flt.crossBrandMatch,
-                                        );
-                                        if (mounted) {
-                                          setState(() {
-                                            _shareFeedbackIsError = false;
-                                            _shareFeedback = msg;
-                                          });
-                                        }
-                                      } catch (e) {
-                                        if (mounted) {
-                                          setState(() {
-                                            _shareFeedbackIsError = true;
-                                            _shareFeedback = '导出成片失败: $e';
-                                          });
-                                        }
-                                      }
-                                    },
-                            ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: c.shadowColor,
+                            blurRadius: 12,
+                            offset: const Offset(0, -3),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 2),
-                      Center(
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            TextButton.icon(
-                              key: const Key('btn_share_watermark'),
-                              style: TextButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (_showFirstTimeHint) ...[
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Text(
+                                '原片 = 相机原文件 · 成片 = 套用配方与画框',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: c.textMuted,
                                 ),
-                                minimumSize: const Size(0, 30),
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              onPressed: cam.isSharing
-                                  ? null
-                                  : () async {
-                                      try {
-                                        final msg = await cam
-                                            .sharePreviewWithWatermark(
-                                          item: widget.item,
-                                          style: _watermarkStyle,
-                                          filterPreset: flt.exportPreset,
-                                          filterIntensity: flt.intensity,
-                                          crossBrandMatch: flt.crossBrandMatch,
-                                        );
-                                        if (mounted) {
-                                          setState(() {
-                                            _shareFeedbackIsError = false;
-                                            _shareFeedback = msg;
-                                          });
-                                        }
-                                      } catch (e) {
-                                        if (mounted) {
-                                          setState(() {
-                                            _shareFeedbackIsError = true;
-                                            _shareFeedback = '生成分享图失败: $e';
-                                          });
-                                        }
-                                      }
-                                    },
-                              icon:
-                                  const Icon(Icons.ios_share_rounded, size: 14),
-                              label: Text(
-                                cam.isSharing ? '合成中…' : '分享成片',
-                                style: const TextStyle(fontSize: 12),
                               ),
                             ),
-                            if (widget.onOpenGuestDrop != null) ...[
-                              Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 2),
-                                child: Text(
-                                  '·',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w700,
-                                    color: c.textMuted,
+                          ],
+                          Row(
+                            children: [
+                              Expanded(
+                                child: OutlinedButton(
+                                  key: const Key('btn_download_original'),
+                                  style: OutlinedButton.styleFrom(
+                                    minimumSize: const Size(0, 44),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(13),
+                                    ),
+                                  ),
+                                  onPressed: (alreadyImported || isImportingThis)
+                                      ? null
+                                      : () {
+                                          cam.enqueueItems([widget.item]);
+                                        },
+                                  child: Text(
+                                    leftLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
-                              TextButton.icon(
-                                key: const Key('btn_preview_guest_drop'),
-                                style: TextButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 4,
-                                  ),
-                                  minimumSize: const Size(0, 30),
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                onPressed: () {
-                                  Navigator.of(context).pop();
-                                  widget.onOpenGuestDrop!(widget.item);
-                                },
-                                icon: const Icon(
-                                  Icons.qr_code_2_rounded,
-                                  size: 14,
-                                ),
-                                label: const Text(
-                                  '送给路人',
-                                  style: TextStyle(fontSize: 12),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: WildlightGradientButton(
+                                  key: const Key('btn_graded_actions'),
+                                  label: cam.isSharing ? '合成中…' : '成片 ···',
+                                  icon: const Icon(Icons.auto_awesome_rounded),
+                                  tone: c.isDark
+                                      ? WildlightButtonTone.ember
+                                      : WildlightButtonTone.moss,
+                                  height: 44,
+                                  borderRadius: 13,
+                                  onPressed: cam.isSharing
+                                      ? null
+                                      : () => _openGradedDestinationSheet(
+                                            context,
+                                            cam,
+                                            flt,
+                                          ),
                                 ),
                               ),
                             ],
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               ],
             ),

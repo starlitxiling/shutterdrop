@@ -23,6 +23,7 @@ import androidx.core.content.ContextCompat
 import dev.shutterdrop.native_bridge.ble.BleGattManager
 import dev.shutterdrop.native_bridge.service.ShutterDropForegroundService
 import dev.shutterdrop.native_bridge.service.TaskRemovedContext
+import dev.shutterdrop.native_bridge.share.NativeImageCompressor
 import dev.shutterdrop.native_bridge.share.NativeShareHelper
 import dev.shutterdrop.native_bridge.storage.MediaStoreSaver
 import dev.shutterdrop.native_bridge.usb.AndroidUsbBulkChannel
@@ -182,6 +183,7 @@ class ShutterDropNativePlugin :
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val imageExecutor = Executors.newFixedThreadPool(2)
 
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
@@ -256,6 +258,7 @@ class ShutterDropNativePlugin :
         bleManager.disconnect()
         bleManager.cleanupClassicPairing()
         ioExecutor.shutdownNow()
+        imageExecutor.shutdownNow()
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
@@ -887,6 +890,31 @@ class ShutterDropNativePlugin :
                 val values = call.argument<List<String>>("values") ?: emptyList()
                 saveStringList(key, values)
                 result.success(null)
+            }
+
+            "encodeJpeg" -> {
+                val bytes = extractByteArray(call.argument<Any>("bytes"))
+                if (bytes == null || bytes.isEmpty()) {
+                    result.success(null)
+                    return
+                }
+                val maxEdge = call.argument<Number>("maxEdge")?.toInt() ?: 2048
+                val quality = call.argument<Number>("quality")?.toInt() ?: 88
+                val skipReencodeMaxBytes =
+                    call.argument<Number>("skipReencodeMaxBytes")?.toInt() ?: (550 * 1024)
+                imageExecutor.execute {
+                    val encoded = try {
+                        NativeImageCompressor.encodeJpeg(
+                            sourceBytes = bytes,
+                            maxEdge = maxEdge,
+                            quality = quality,
+                            skipReencodeMaxBytes = skipReencodeMaxBytes,
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+                    replyMain(result, encoded)
+                }
             }
 
             else -> result.notImplemented()

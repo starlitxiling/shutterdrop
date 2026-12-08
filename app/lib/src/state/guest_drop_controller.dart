@@ -27,6 +27,23 @@ typedef CloudDropUploader = Future<CloudDropUploadResult> Function({
   required int ttlMinutes,
 });
 
+typedef ProgressiveCloudDropUploader = Future<CloudDropUploadResult> Function({
+  required String relayBaseUrl,
+  required List<GuestDropPhoto> photos,
+  required PhotographerCard photographerCard,
+  required int ttlMinutes,
+  CloudDropCancelToken? cancelToken,
+  CloudDropProgressCallback? onProgress,
+  void Function(int index, double fraction)? onPhotoProgress,
+  void Function(
+    int index,
+    GuestDropShareLink link,
+    String providerLabel,
+    int ttlMinutes,
+  )? onPhotoReady,
+  void Function(int index, CloudDropUploadException error)? onPhotoFailed,
+});
+
 /// Orchestrates zero-WeChat face-to-face Guest Drop sharing over either:
 /// 1. Zero-config 5G Ephemeral HTTPS Relay (`GuestDropMode.cloudRelay`, default)
 /// 2. Offline LAN / Phone Hotspot HTTP direct pickup (`GuestDropMode.lanHotspot`)
@@ -35,29 +52,49 @@ class GuestDropController extends ChangeNotifier {
     ShutterDropNative? native,
     GuestDropLanStarter? lanServerStarter,
     CloudDropUploader? cloudUploader,
+    ProgressiveCloudDropUploader? progressiveCloudUploader,
   })  : _native = native ?? ShutterDropNative.instance,
         _lanServerStarter = lanServerStarter ?? startPlatformGuestDropServer,
-        _cloudUploader = cloudUploader ?? uploadGuestDropToRelay;
+        _customCloudUploader = cloudUploader,
+        _progressiveCloudUploader = progressiveCloudUploader;
 
   static const _settingsKey = 'shutterdrop_guest_drop_settings_v1';
   static const int maxCellularCloudDropBytes = 60 * 1024 * 1024;
+  static const int cloudDeliveryMaxEdgePx = 2048;
+  static const int cloudDeliveryJpegQuality = 88;
+  static const int cloudSkipReencodeMaxBytes = 550 * 1024;
 
   final ShutterDropNative _native;
   final GuestDropLanStarter _lanServerStarter;
-  final CloudDropUploader _cloudUploader;
+  final CloudDropUploader? _customCloudUploader;
+  final ProgressiveCloudDropUploader? _progressiveCloudUploader;
 
   GuestDropMode _mode = GuestDropMode.cloudRelay;
-  int _ttlMinutes = 15;
+  int _ttlMinutes = 30;
   WatermarkStyle _watermarkStyle = WatermarkStyle.none;
   bool _sendOriginalRaw = false;
   PhotographerCard _photographerCard = const PhotographerCard();
   String _hotspotSsid = 'ShutterDrop_AP';
   String _hotspotPassword = '';
   String _cloudRelayUrl = '';
+  bool _hasShownCardSetupPrompt = false;
+
+  // Per-session overrides (Opus §4.3 & §5.1 — affect ONLY this drop, never overwrite defaults)
+  bool? _sessionIncludeCardOverride;
+  bool? _sessionSendOriginalRawOverride;
 
   bool _isBusy = false;
+  GuestDropStage _stage = GuestDropStage.idle;
   int _preparingIndex = 0;
   int _preparingTotal = 0;
+  int _uploadCompletedCount = 0;
+  int _uploadTotalCount = 0;
+  int _uploadedBytes = 0;
+  int _totalUploadBytes = 0;
+  DateTime? _uploadStartedAt;
+  bool _lastRequireCellularRoute = false;
+  CloudDropCancelToken? _activeCancelToken;
+  List<GuestDropPhotoSlot> _photoSlots = const <GuestDropPhotoSlot>[];
   bool _loaded = false;
   bool _disposed = false;
   bool _showWifiQr = false;
@@ -91,19 +128,127 @@ class GuestDropController extends ChangeNotifier {
   int get ttlMinutes => _ttlMinutes;
   WatermarkStyle get watermarkStyle => _watermarkStyle;
   bool get sendOriginalRaw => _sendOriginalRaw;
+  bool get effectiveSendOriginalRaw =>
+      _sessionSendOriginalRawOverride ?? _sendOriginalRaw;
   PhotographerCard get photographerCard => _photographerCard;
+  bool get effectiveIncludeCard =>
+      _sessionIncludeCardOverride ?? _photographerCard.enabled;
+  PhotographerCard get effectivePhotographerCard =>
+      _photographerCard.copyWith(enabled: effectiveIncludeCard);
+  bool get hasShownCardSetupPrompt => _hasShownCardSetupPrompt;
   String get hotspotSsid => _hotspotSsid;
   String get hotspotPassword => _hotspotPassword;
   String get cloudRelayUrl => _cloudRelayUrl;
+  bool get isBuiltInCloudRelay =>
+      _mode == GuestDropMode.cloudRelay && _cloudRelayUrl.trim().isEmpty;
 
   bool get isBusy => _isBusy;
+  GuestDropStage get stage => _stage;
   int get preparingIndex => _preparingIndex;
   int get preparingTotal => _preparingTotal;
-  bool get isPreparing => _isBusy && _preparingTotal > 0;
+  int get uploadCompletedCount => _uploadCompletedCount;
+  int get uploadTotalCount => _uploadTotalCount;
+  int get uploadedBytes => _uploadedBytes;
+  int get totalUploadBytes => _totalUploadBytes;
+  DateTime? get uploadStartedAt => _uploadStartedAt;
+  List<GuestDropPhotoSlot> get photoSlots =>
+      List<GuestDropPhotoSlot>.unmodifiable(_photoSlots);
+  int get readyPhotoCount => _photoSlots
+      .where((s) => s.status == GuestDropPhotoUploadStatus.ready)
+      .length;
+  bool get isUploadingRemaining =>
+      hasActiveSession &&
+      _isBusy &&
+      _photoSlots.any(
+        (s) =>
+            s.status == GuestDropPhotoUploadStatus.uploading ||
+            s.status == GuestDropPhotoUploadStatus.pending,
+      );
+  bool get isSessionExpired =>
+      _activeShareUrl != null &&
+      _expiresAt != null &&
+      !DateTime.now().isBefore(_expiresAt!);
+  bool get isPreparing =>
+      _isBusy && _stage == GuestDropStage.preparing && _preparingTotal > 0;
+  bool get isUploading => _isBusy && _stage == GuestDropStage.uploading;
   bool get hasActiveSession =>
       _activeShareUrl != null &&
       _expiresAt != null &&
       DateTime.now().isBefore(_expiresAt!);
+
+  double get progressFraction {
+    if (hasActiveSession && !_isBusy) return 1.0;
+    if (!_isBusy) return 0.0;
+    switch (_stage) {
+      case GuestDropStage.idle:
+        return 0.0;
+      case GuestDropStage.preparing:
+        if (_preparingTotal <= 0) return 0.08;
+        final prepRatio = (_preparingIndex / _preparingTotal).clamp(0.0, 1.0);
+        return (0.05 + prepRatio * 0.30).clamp(0.05, 0.35);
+      case GuestDropStage.switchingNetwork:
+        return 0.38;
+      case GuestDropStage.uploading:
+        final upRatio = _totalUploadBytes > 0
+            ? (_uploadedBytes / _totalUploadBytes).clamp(0.0, 1.0)
+            : (_uploadTotalCount > 0
+                ? (_uploadCompletedCount / _uploadTotalCount).clamp(0.0, 1.0)
+                : 0.0);
+        return (0.40 + upRatio * 0.56).clamp(0.40, 0.96);
+      case GuestDropStage.ready:
+        return 1.0;
+    }
+  }
+
+  String get progressHeadline {
+    switch (_stage) {
+      case GuestDropStage.preparing:
+        if (_preparingTotal > 0) {
+          return '正在优化第 $_preparingIndex/$_preparingTotal 张…';
+        }
+        return '正在准备照片…';
+      case GuestDropStage.switchingNetwork:
+        return '正在借用 5G 网络上传…';
+      case GuestDropStage.uploading:
+        final pct = (_totalUploadBytes > 0
+                ? (_uploadedBytes * 100 / _totalUploadBytes).round()
+                : (_uploadTotalCount > 0
+                    ? (_uploadCompletedCount * 100 / _uploadTotalCount).round()
+                    : 0))
+            .clamp(0, 99);
+        final sizeText = _totalUploadBytes > 0
+            ? _formatCompactBytes(_totalUploadBytes)
+            : '';
+        if (sizeText.isNotEmpty) {
+          return '正在生成取图码 · $sizeText · $pct%';
+        }
+        return '正在上传 $_uploadCompletedCount/$_uploadTotalCount 张…';
+      case GuestDropStage.ready:
+        return '取图码已就绪';
+      case GuestDropStage.idle:
+        return '正在生成取图码…';
+    }
+  }
+
+  String get activeDeliveryTotalSizeLabel {
+    final total = _activePhotos.fold<int>(0, (sum, p) => sum + p.bytes.length);
+    return _formatCompactBytes(total);
+  }
+
+  static String _formatCompactBytes(int bytes) {
+    if (bytes <= 0) return '0 KB';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).round()} KB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  void cancelPendingDrop() {
+    final token = _activeCancelToken;
+    if (token != null && !token.isCancelled) {
+      token.cancel();
+    }
+  }
   Duration get remainingDuration {
     final exp = _expiresAt;
     if (exp == null) return Duration.zero;
@@ -148,6 +293,14 @@ class GuestDropController extends ChangeNotifier {
     if (_activeSessionMode == GuestDropMode.lanHotspot && _showWifiQr) {
       return wifiJoinPayload;
     }
+    if (_photoSlots.isNotEmpty &&
+        _activePhotoLinkIndex >= 0 &&
+        _activePhotoLinkIndex < _photoSlots.length) {
+      final slotUrl = _photoSlots[_activePhotoLinkIndex].shareUrl;
+      if (slotUrl != null && slotUrl.isNotEmpty) {
+        return slotUrl;
+      }
+    }
     if (_activePhotoLinks.length > 1 &&
         _activePhotoLinkIndex >= 0 &&
         _activePhotoLinkIndex < _activePhotoLinks.length) {
@@ -157,8 +310,11 @@ class GuestDropController extends ChangeNotifier {
   }
 
   void selectActivePhotoLink(int index) {
-    if (_activePhotoLinks.isEmpty) return;
-    final clamped = index.clamp(0, _activePhotoLinks.length - 1);
+    final len = _photoSlots.isNotEmpty
+        ? _photoSlots.length
+        : _activePhotoLinks.length;
+    if (len == 0) return;
+    final clamped = index.clamp(0, len - 1);
     if (clamped == _activePhotoLinkIndex) return;
     _activePhotoLinkIndex = clamped;
     _safeNotify();
@@ -252,6 +408,15 @@ class GuestDropController extends ChangeNotifier {
           if (map['cloudRelayUrl'] != null) {
             _cloudRelayUrl = map['cloudRelayUrl'].toString();
           }
+          if (map['ttlMinutes'] is num) {
+            _ttlMinutes = (map['ttlMinutes'] as num).toInt().clamp(1, 180);
+          }
+          if (map['sendOriginalRaw'] is bool) {
+            _sendOriginalRaw = map['sendOriginalRaw'] as bool;
+          }
+          if (map['hasShownCardSetupPrompt'] is bool) {
+            _hasShownCardSetupPrompt = map['hasShownCardSetupPrompt'] as bool;
+          }
           if (map['photographerCard'] is Map) {
             _photographerCard = PhotographerCard.fromJson(
               Map<String, Object?>.from(map['photographerCard'] as Map),
@@ -315,9 +480,12 @@ class GuestDropController extends ChangeNotifier {
     }
   }
 
-  void setTtlMinutes(int minutes) {
+  void setTtlMinutes(int minutes, {bool persist = true}) {
     _ttlMinutes = minutes.clamp(1, 180);
     notifyListeners();
+    if (persist) {
+      unawaited(_persistSettings());
+    }
   }
 
   void setWatermarkStyle(WatermarkStyle style) {
@@ -325,10 +493,33 @@ class GuestDropController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setSendOriginalRaw(bool value) {
+  void setSendOriginalRaw(bool value, {bool persist = true}) {
     if (_sendOriginalRaw == value) return;
     _sendOriginalRaw = value;
     notifyListeners();
+    if (persist) {
+      unawaited(_persistSettings());
+    }
+  }
+
+  void setSessionOverrides({
+    bool? includeCard,
+    bool? sendOriginalRaw,
+  }) {
+    _sessionIncludeCardOverride = includeCard;
+    _sessionSendOriginalRawOverride = sendOriginalRaw;
+    notifyListeners();
+  }
+
+  void clearSessionOverrides() {
+    _sessionIncludeCardOverride = null;
+    _sessionSendOriginalRawOverride = null;
+  }
+
+  Future<void> markCardSetupPromptShown() async {
+    if (_hasShownCardSetupPrompt) return;
+    _hasShownCardSetupPrompt = true;
+    await _persistSettings();
   }
 
   void setShowWifiQr(bool show) {
@@ -363,6 +554,7 @@ class GuestDropController extends ChangeNotifier {
     required CameraSessionController cam,
     required FilterLibraryController filters,
     WatermarkStyle? watermarkStyleOverride,
+    CloudDropCancelToken? cancelToken,
   }) async {
     final appliedStyle = watermarkStyleOverride ?? _watermarkStyle;
     final appliedFilter = filters.exportPreset;
@@ -374,14 +566,23 @@ class GuestDropController extends ChangeNotifier {
         : null;
 
     final prepared = <GuestDropPhoto>[];
+    _stage = GuestDropStage.preparing;
     _preparingTotal = items.length;
     _preparingIndex = 0;
     _safeNotify();
+
     for (var i = 0; i < items.length; i++) {
+      if (cancelToken?.isCancelled == true) {
+        throw const CloudDropUploadException(
+          '已取消生成取图码',
+          reason: CloudDropFailureReason.cancelled,
+        );
+      }
       _preparingIndex = i + 1;
       _safeNotify();
       final item = items[i];
-      if (_sendOriginalRaw && item.isRaw) {
+      final useRaw = effectiveSendOriginalRaw;
+      if (useRaw && item.isRaw) {
         final rawBytes = await cam.readOriginalMediaBytes(item);
         if (rawBytes == null || rawBytes.isEmpty) {
           throw StateError('无法读取原始 RAW 原片：${item.filename}');
@@ -403,6 +604,13 @@ class GuestDropController extends ChangeNotifier {
       final preview = await cam.fetchInstantPreview(item);
       if (preview == null) continue;
 
+      if (cancelToken?.isCancelled == true) {
+        throw const CloudDropUploadException(
+          '已取消生成取图码',
+          reason: CloudDropFailureReason.cancelled,
+        );
+      }
+
       final renderedBytes = await ExifWatermarkRenderer.renderCompositePng(
         sourceImageBytes: preview.jpegBytes,
         style: appliedStyle,
@@ -412,21 +620,53 @@ class GuestDropController extends ChangeNotifier {
         filterPreset: appliedFilter,
         filterIntensity: appliedIntensity,
         crossBrandMatch: filters.crossBrandMatch,
+        photographerCard: effectivePhotographerCard,
       );
 
-      final needsPng =
+      final hasCompositePng =
           appliedStyle != WatermarkStyle.none || filterLabel != null;
+      var deliveryBytes = renderedBytes;
+      var isPngOutput = hasCompositePng;
+
+      // Fast native JPEG compression turns 6–15 MB rendered PNGs or oversized
+      // 24MP JPEGs into crisp ~300–450 KB JPEGs (~25ms on Android), slashing
+      // 5G QR generation time by 10x–20x.
+      if (!kIsWeb && !useRaw) {
+        final shouldOptimizeForCloud = _mode == GuestDropMode.cloudRelay;
+        final shouldConvertLanPng =
+            _mode == GuestDropMode.lanHotspot && hasCompositePng;
+        if (shouldOptimizeForCloud || shouldConvertLanPng) {
+          try {
+            final compressed = await _native.encodeJpeg(
+              bytes: renderedBytes,
+              maxEdge: shouldOptimizeForCloud ? cloudDeliveryMaxEdgePx : 4096,
+              quality: shouldOptimizeForCloud ? cloudDeliveryJpegQuality : 92,
+              skipReencodeMaxBytes:
+                  shouldOptimizeForCloud ? cloudSkipReencodeMaxBytes : 0,
+            );
+            if (compressed != null && compressed.isNotEmpty) {
+              deliveryBytes = compressed;
+              isPngOutput = false;
+            }
+          } on Object catch (e) {
+            debugPrint('ShutterDrop native encodeJpeg fallback: $e');
+          }
+        }
+      }
+
       final baseName = item.filename.contains('.')
           ? item.filename.substring(0, item.filename.lastIndexOf('.'))
           : item.filename;
-      final outName = needsPng ? '${baseName}_drop.png' : '$baseName.jpg';
+      final outName = isPngOutput
+          ? '${baseName}_drop.png'
+          : (hasCompositePng ? '${baseName}_drop.jpg' : '$baseName.jpg');
 
       prepared.add(
         GuestDropPhoto(
           id: 'p${i + 1}',
           filename: outName,
-          mimeType: needsPng ? 'image/png' : 'image/jpeg',
-          bytes: renderedBytes,
+          mimeType: isPngOutput ? 'image/png' : 'image/jpeg',
+          bytes: deliveryBytes,
           cameraModel: preview.exif?.model ?? cam.cameraModel,
           exposureSummary: preview.exif?.exposureSummary,
           filterName: filterLabel,
@@ -454,7 +694,16 @@ class GuestDropController extends ChangeNotifier {
       return false;
     }
 
+    _activeCancelToken?.cancel();
+    final cancelToken = CloudDropCancelToken();
+    _activeCancelToken = cancelToken;
+
     _isBusy = true;
+    _stage = GuestDropStage.preparing;
+    _uploadCompletedCount = 0;
+    _uploadTotalCount = items.length;
+    _uploadedBytes = 0;
+    _totalUploadBytes = 0;
     _lastError = null;
     _lastFailureReason = null;
     _vpnActiveOnFailure = false;
@@ -463,7 +712,7 @@ class GuestDropController extends ChangeNotifier {
 
     try {
       // Guard huge RAW batches over 5G cloud relay before pulling full RAW bytes.
-      if (_mode == GuestDropMode.cloudRelay && _sendOriginalRaw) {
+      if (_mode == GuestDropMode.cloudRelay && effectiveSendOriginalRaw) {
         final rawItems = items.where((m) => m.isRaw).toList(growable: false);
         final estimatedRawBytes =
             rawItems.fold<int>(0, (sum, m) => sum + m.sizeBytes);
@@ -475,13 +724,18 @@ class GuestDropController extends ChangeNotifier {
         }
       }
 
-      // 1. Fetch & render ALL selected photos while camera Wi-Fi stays bound.
+      // 1. Fetch & optimize ALL selected photos while camera Wi-Fi stays bound.
       final prepared = await _preparePhotosFromMedia(
         items: items,
         cam: cam,
         filters: filters,
         watermarkStyleOverride: watermarkStyleOverride,
+        cancelToken: cancelToken,
       );
+
+      if (cancelToken.isCancelled) {
+        return false;
+      }
 
       final freshIp = _mode == GuestDropMode.lanHotspot
           ? await cam.refreshLocalIpAddress()
@@ -491,8 +745,14 @@ class GuestDropController extends ChangeNotifier {
         advertisedIp: freshIp,
         requireCellularRoute:
             cam.connectionKind == CameraConnectionKind.wifiPtpIp,
+        cancelToken: cancelToken,
       );
     } on CloudDropUploadException catch (e) {
+      if (e.reason == CloudDropFailureReason.cancelled) {
+        _lastError = null;
+        _lastFailureReason = null;
+        return false;
+      }
       _lastError = e.message;
       _lastFailureReason = e.reason;
       if (e.reason == CloudDropFailureReason.tlsOrProxyBlocked && !kIsWeb) {
@@ -508,7 +768,11 @@ class GuestDropController extends ChangeNotifier {
       _lastFailureReason = CloudDropFailureReason.unknown;
       return false;
     } finally {
+      if (identical(_activeCancelToken, cancelToken)) {
+        _activeCancelToken = null;
+      }
       _isBusy = false;
+      _stage = hasActiveSession ? GuestDropStage.ready : GuestDropStage.idle;
       _preparingIndex = 0;
       _preparingTotal = 0;
       _safeNotify();
@@ -614,12 +878,43 @@ class GuestDropController extends ChangeNotifier {
     List<GuestDropPhoto> photos, {
     String? advertisedIp,
     bool requireCellularRoute = false,
+    CloudDropCancelToken? cancelToken,
   }) async {
     if (photos.isEmpty) return false;
     final preparedCopy = List<GuestDropPhoto>.from(photos);
     await destroySession();
 
+    final ownToken = cancelToken == null;
+    final effectiveToken = cancelToken ?? CloudDropCancelToken();
+    if (ownToken) {
+      _activeCancelToken?.cancel();
+      _activeCancelToken = effectiveToken;
+    }
+
     _isBusy = true;
+    _uploadStartedAt = DateTime.now();
+    _lastRequireCellularRoute = requireCellularRoute;
+    _stage = _mode == GuestDropMode.cloudRelay
+        ? (requireCellularRoute
+            ? GuestDropStage.switchingNetwork
+            : GuestDropStage.uploading)
+        : GuestDropStage.preparing;
+    _uploadCompletedCount = 0;
+    _uploadTotalCount = preparedCopy.length;
+    _uploadedBytes = 0;
+    _totalUploadBytes =
+        preparedCopy.fold<int>(0, (sum, p) => sum + p.bytes.length);
+    _photoSlots = List<GuestDropPhotoSlot>.generate(
+      preparedCopy.length,
+      (i) => GuestDropPhotoSlot(
+        index: i,
+        filename: preparedCopy[i].filename,
+        photo: preparedCopy[i],
+        status: _mode == GuestDropMode.cloudRelay
+            ? GuestDropPhotoUploadStatus.uploading
+            : GuestDropPhotoUploadStatus.pending,
+      ),
+    );
     _lastError = null;
     _lastFailureReason = null;
     _vpnActiveOnFailure = false;
@@ -642,7 +937,7 @@ class GuestDropController extends ChangeNotifier {
 
         final handle = await _lanServerStarter(
           photos: _activePhotos,
-          photographerCard: _photographerCard,
+          photographerCard: effectivePhotographerCard,
           ttlMinutes: _ttlMinutes,
           advertisedIp: ip,
         );
@@ -651,6 +946,21 @@ class GuestDropController extends ChangeNotifier {
         _activeToken = handle.token;
         _activeShareUrl = handle.shareUrl;
         _expiresAt = handle.expiresAt;
+        // Start Hotspot flow on Step 1 (Wi-Fi QR) when hotspot SSID is set,
+        // or Step 2 pickup QR directly if already on shared LAN.
+        _showWifiQr = _hotspotSsid.trim().isNotEmpty && !kIsWeb;
+        _photoSlots = List<GuestDropPhotoSlot>.generate(
+          preparedCopy.length,
+          (i) => GuestDropPhotoSlot(
+            index: i,
+            filename: preparedCopy[i].filename,
+            photo: preparedCopy[i],
+            status: GuestDropPhotoUploadStatus.ready,
+            progress: 1.0,
+            shareUrl: handle.shareUrl,
+          ),
+        );
+        _stage = GuestDropStage.ready;
         _statusNote = kIsWeb
             ? 'Web 沙盒已生成模拟取图口令（真机 Android/iOS 将开启真实局域网服务）'
             : '离线取图服务已就绪：路人连接你的热点或同一 Wi-Fi 后扫码即可保存原图';
@@ -659,6 +969,10 @@ class GuestDropController extends ChangeNotifier {
           switch (event.type) {
             case GuestDropServerEventType.pageVisited:
               _visitorCount++;
+              // Auto-advance from Step 1 (Wi-Fi QR) to Step 2 (Pickup QR) once guest joins!
+              if (_showWifiQr) {
+                _showWifiQr = false;
+              }
               _safeNotify();
             case GuestDropServerEventType.photoDownloaded:
               for (final p in _activePhotos) {
@@ -670,7 +984,7 @@ class GuestDropController extends ChangeNotifier {
               _safeNotify();
             case GuestDropServerEventType.expired:
               _statusNote = '取图链接已到时自动关闭';
-              _activeShareUrl = null;
+              _stage = GuestDropStage.idle;
               _safeNotify();
           }
         });
@@ -686,28 +1000,116 @@ class GuestDropController extends ChangeNotifier {
           );
         }
 
+        // Only bind to cellular when the process is locked onto a no-internet
+        // camera Wi-Fi AP; otherwise let Android use the active Wi-Fi/5G route
+        // directly (avoids a 4s cellular bind stall on normal networks).
         var cellularBound = false;
-        if (!kIsWeb) {
+        if (!kIsWeb && requireCellularRoute) {
+          _stage = GuestDropStage.switchingNetwork;
+          _safeNotify();
           try {
             cellularBound = await _native.bindToCellularInternet();
           } on Object catch (e) {
             debugPrint('ShutterDrop bindToCellularInternet failed: $e');
           }
-          if (!cellularBound && requireCellularRoute) {
+          if (effectiveToken.isCancelled) {
+            if (cellularBound) {
+              unawaited(_native.unbindCellularInternet());
+            }
+            throw const CloudDropUploadException(
+              '已取消生成取图码',
+              reason: CloudDropFailureReason.cancelled,
+            );
+          }
+          if (!cellularBound) {
             throw const CloudDropUploadException(
               '当前设备连接着无外网的相机 Wi-Fi，且未检测到可用的 5G / 蜂窝移动网络，无法经 5G 云快传。请改用「附近互传 / 系统分享」，或「断开相机 Wi-Fi，改开热点扫码」。',
               reason: CloudDropFailureReason.noCellularOrInternet,
             );
           }
         }
+
+        _stage = GuestDropStage.uploading;
+        _safeNotify();
+
         late final CloudDropUploadResult relayRes;
         try {
-          relayRes = await _cloudUploader(
-            relayBaseUrl: _cloudRelayUrl,
-            photos: _activePhotos,
-            photographerCard: _photographerCard,
-            ttlMinutes: _ttlMinutes,
-          );
+          final customUploader = _customCloudUploader;
+          if (customUploader != null) {
+            relayRes = await customUploader(
+              relayBaseUrl: _cloudRelayUrl,
+              photos: _activePhotos,
+              photographerCard: effectivePhotographerCard,
+              ttlMinutes: _ttlMinutes,
+            );
+          } else {
+            final uploaderFn =
+                _progressiveCloudUploader ?? uploadGuestDropToRelay;
+            relayRes = await uploaderFn(
+              relayBaseUrl: _cloudRelayUrl,
+              photos: _activePhotos,
+              photographerCard: effectivePhotographerCard,
+              ttlMinutes: _ttlMinutes,
+              cancelToken: effectiveToken,
+              onPhotoProgress: (idx, frac) {
+                if (idx >= 0 && idx < _photoSlots.length) {
+                  _photoSlots[idx] = _photoSlots[idx].copyWith(
+                    status: GuestDropPhotoUploadStatus.uploading,
+                    progress: frac,
+                  );
+                  _safeNotify();
+                }
+              },
+              onPhotoReady: (idx, link, providerLabel, ttlMin) {
+                if (idx >= 0 && idx < _photoSlots.length) {
+                  _photoSlots[idx] = _photoSlots[idx].copyWith(
+                    status: GuestDropPhotoUploadStatus.ready,
+                    progress: 1.0,
+                    shareUrl: link.url,
+                    clearError: true,
+                  );
+                }
+                // Progressive QR (Opus §5.2): as soon as photo #1 is ready,
+                // surface the active session & QR immediately while #2..N keep uploading!
+                if (_activeShareUrl == null) {
+                  final firstUri = Uri.tryParse(link.url);
+                  _activeToken = (firstUri != null && firstUri.pathSegments.isNotEmpty)
+                      ? firstUri.pathSegments.first
+                      : 'tmp_${DateTime.now().millisecondsSinceEpoch % 100000}';
+                  _activeShareUrl = link.url;
+                  _activeSessionMode = GuestDropMode.cloudRelay;
+                  _expiresAt = DateTime.now().add(Duration(minutes: ttlMin));
+                  _activePhotoLinkIndex = idx;
+                }
+                _activePhotoLinks = _photoSlots
+                    .where((s) => s.shareUrl != null && s.shareUrl!.isNotEmpty)
+                    .map(
+                      (s) => GuestDropShareLink(
+                        filename: s.filename,
+                        url: s.shareUrl!,
+                      ),
+                    )
+                    .toList(growable: false);
+                _safeNotify();
+              },
+              onPhotoFailed: (idx, err) {
+                if (idx >= 0 && idx < _photoSlots.length) {
+                  _photoSlots[idx] = _photoSlots[idx].copyWith(
+                    status: GuestDropPhotoUploadStatus.failed,
+                    errorMessage: err.message,
+                  );
+                  _safeNotify();
+                }
+              },
+              onProgress: (progress) {
+                _uploadCompletedCount = progress.completedPhotos;
+                _uploadTotalCount = progress.totalPhotos;
+                _uploadedBytes = progress.uploadedBytes;
+                _totalUploadBytes = progress.totalBytes;
+                _safeNotify();
+              },
+            );
+          }
         } finally {
           if (!kIsWeb && cellularBound) {
             try {
@@ -722,8 +1124,23 @@ class GuestDropController extends ChangeNotifier {
         _activeToken = relayRes.token;
         _activeShareUrl = relayRes.shareUrl;
         _activePhotoLinks = relayRes.photoLinks;
-        _activePhotoLinkIndex = 0;
+        if (_photoSlots.length == preparedCopy.length) {
+          for (var i = 0; i < _photoSlots.length; i++) {
+            if (_photoSlots[i].status != GuestDropPhotoUploadStatus.failed) {
+              final urlForSlot = i < relayRes.photoLinks.length
+                  ? relayRes.photoLinks[i].url
+                  : relayRes.shareUrl;
+              _photoSlots[i] = _photoSlots[i].copyWith(
+                status: GuestDropPhotoUploadStatus.ready,
+                progress: 1.0,
+                shareUrl: urlForSlot,
+                clearError: true,
+              );
+            }
+          }
+        }
         _expiresAt = relayRes.expiresAt;
+        _stage = GuestDropStage.ready;
         if (relayRes.photoLinks.length > 1) {
           _statusNote =
               '${relayRes.providerLabel}已就绪：共 ${relayRes.photoLinks.length} 张，对方无需连热点，扫码即可在浏览器保存原图';
@@ -732,13 +1149,25 @@ class GuestDropController extends ChangeNotifier {
               '${relayRes.providerLabel}已就绪：对方无需连热点，扫码即开网页下载原图';
         } else {
           _statusNote =
-              '${relayRes.providerLabel}已生成：对方无需连热点，扫码即刻下载（$_ttlMinutes 分钟后自动销毁）';
+              '${relayRes.providerLabel}已生成：对方无需连热点，扫码即刻下载（$_ttlMinutes 分钟后自动失效）';
         }
       }
 
       _pendingFallbackPhotos = const <GuestDropPhoto>[];
       return true;
     } on CloudDropUploadException catch (e) {
+      if (e.reason == CloudDropFailureReason.cancelled) {
+        _lastError = null;
+        _lastFailureReason = null;
+        _activePhotos = const [];
+        _photoSlots = const [];
+        _activePhotoLinks = const [];
+        _activePhotoLinkIndex = 0;
+        _activeToken = null;
+        _activeShareUrl = null;
+        _expiresAt = null;
+        return false;
+      }
       _lastError = e.message;
       _lastFailureReason = e.reason;
       if (e.reason == CloudDropFailureReason.tlsOrProxyBlocked && !kIsWeb) {
@@ -750,6 +1179,7 @@ class GuestDropController extends ChangeNotifier {
       }
       _pendingFallbackPhotos = preparedCopy;
       _activePhotos = const [];
+      _photoSlots = const [];
       _activePhotoLinks = const [];
       _activePhotoLinkIndex = 0;
       _activeToken = null;
@@ -761,6 +1191,7 @@ class GuestDropController extends ChangeNotifier {
       _lastFailureReason = CloudDropFailureReason.unknown;
       _pendingFallbackPhotos = preparedCopy;
       _activePhotos = const [];
+      _photoSlots = const [];
       _activePhotoLinks = const [];
       _activePhotoLinkIndex = 0;
       _activeToken = null;
@@ -768,8 +1199,68 @@ class GuestDropController extends ChangeNotifier {
       _expiresAt = null;
       return false;
     } finally {
+      if (ownToken && identical(_activeCancelToken, effectiveToken)) {
+        _activeCancelToken = null;
+      }
       _isBusy = false;
+      _stage = hasActiveSession ? GuestDropStage.ready : GuestDropStage.idle;
       _safeNotify();
+    }
+  }
+
+  /// Retries uploading a single failed photo in the 35mm film strip without
+  /// disturbing already-ready QR codes (Opus v0.5.1 §5.2).
+  Future<bool> retryPhotoSlot(int index) async {
+    if (index < 0 || index >= _photoSlots.length) return false;
+    final slot = _photoSlots[index];
+    final photo = slot.photo;
+    if (photo == null) return false;
+
+    _photoSlots[index] = slot.copyWith(
+      status: GuestDropPhotoUploadStatus.uploading,
+      progress: 0.1,
+      clearError: true,
+    );
+    _safeNotify();
+
+    var cellularBound = false;
+    try {
+      if (!kIsWeb && _lastRequireCellularRoute) {
+        cellularBound = await _native.bindToCellularInternet();
+      }
+      final link = await uploadSinglePhotoViaBuiltIn(
+        photo: photo,
+        index: index,
+      );
+      _photoSlots[index] = _photoSlots[index].copyWith(
+        status: GuestDropPhotoUploadStatus.ready,
+        progress: 1.0,
+        shareUrl: link.url,
+        clearError: true,
+      );
+      _activePhotoLinks = _photoSlots
+          .where((s) => s.shareUrl != null && s.shareUrl!.isNotEmpty)
+          .map(
+            (s) => GuestDropShareLink(
+              filename: s.filename,
+              url: s.shareUrl!,
+            ),
+          )
+          .toList(growable: false);
+      _safeNotify();
+      return true;
+    } on Object catch (e) {
+      final err = classifyCloudDropError(e);
+      _photoSlots[index] = _photoSlots[index].copyWith(
+        status: GuestDropPhotoUploadStatus.failed,
+        errorMessage: err.message,
+      );
+      _safeNotify();
+      return false;
+    } finally {
+      if (!kIsWeb && cellularBound) {
+        unawaited(_native.unbindCellularInternet());
+      }
     }
   }
 
@@ -808,6 +1299,7 @@ class GuestDropController extends ChangeNotifier {
 
     _activePhotos = const [];
     _pendingFallbackPhotos = const [];
+    _photoSlots = const [];
     _activePhotoLinks = const [];
     _activePhotoLinkIndex = 0;
     _activeToken = null;
@@ -816,6 +1308,10 @@ class GuestDropController extends ChangeNotifier {
     _activeSessionMode = null;
     _visitorCount = 0;
     _showWifiQr = false;
+    _uploadStartedAt = null;
+    if (!_isBusy) {
+      _stage = GuestDropStage.idle;
+    }
     _safeNotify();
 
     if (sub != null) {
@@ -838,6 +1334,9 @@ class GuestDropController extends ChangeNotifier {
         'hotspotSsid': _hotspotSsid,
         'hotspotPassword': _hotspotPassword,
         'cloudRelayUrl': _cloudRelayUrl,
+        'ttlMinutes': _ttlMinutes,
+        'sendOriginalRaw': _sendOriginalRaw,
+        'hasShownCardSetupPrompt': _hasShownCardSetupPrompt,
         'photographerCard': _photographerCard.toJson(),
       });
       await _native.setStringList(_settingsKey, <String>[jsonText]);

@@ -21,7 +21,6 @@ import 'guest_drop_screen.dart';
 import 'media_preview_dialog.dart';
 import 'shell_sheets.dart';
 import 'transfer_progress_sheet.dart';
-import 'transfers_screen.dart';
 import 'widgets/optical_craft_widgets.dart';
 
 class ShutterDropShell extends StatefulWidget {
@@ -84,11 +83,12 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
   @override
   void initState() {
     super.initState();
+    unawaited(_effectiveGuestDropController.init());
     _serviceCoordinator = ForegroundServiceCoordinator(
       cameraController: widget.cameraController,
       bleController: widget.bleController,
       guestDropController: _effectiveGuestDropController,
-      onOpenTransferProgress: _openTransferProgressSheet,
+      onOpenTransferProgress: () => _openTransferSheet(),
       onOpenGallery: () {
         if (mounted) _switchTab(1);
       },
@@ -155,9 +155,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
     );
     if (pairedBrand != null && mounted) {
       setState(() => _activeBrand = pairedBrand);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('配对成功，现在可点击连接查看照片')),
-      );
+      showWildlightSnackBar(context, '配对成功，现在可点击「连接相机」');
     }
   }
 
@@ -168,6 +166,9 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
       bleController: widget.bleController,
       themeModeController: _effectiveThemeController,
       activeBrand: _resolvedBrand,
+      guestDropController: _effectiveGuestDropController,
+      enableDeveloperTools: _showDebugTools,
+      onOpenDebugTools: _openDebugToolsSheet,
       onSelectBrand: (brand) {
         if (mounted) {
           setState(() => _activeBrand = brand);
@@ -188,30 +189,40 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
     );
   }
 
-  void _openTransfersSheet() {
-    _openUtilitySheet(
-      title: '传输队列',
-      body: AnimatedBuilder(
-        animation: widget.cameraController,
-        builder: (context, _) =>
-            TransfersScreen(controller: widget.cameraController),
-      ),
-    );
-  }
-
-  void _openTransferProgressSheet() {
+  void _openTransferSheet({bool? startExpanded}) {
     if (!mounted || _transferSheetOpen) return;
     setState(() => _transferSheetOpen = true);
-    TransferProgressSheet.show(
+    TransferSheet.show(
       context,
       controller: widget.cameraController,
-      onOpenQueue: _openTransfersSheet,
+      startExpanded: startExpanded,
       onGoDarkroom: _handleGoDarkroom,
+      onOpenItemPreview: _openSinglePhotoPreview,
     ).whenComplete(() {
       if (mounted) {
         setState(() => _transferSheetOpen = false);
       }
     });
+  }
+
+  void _openSinglePhotoPreview(CameraMediaItem item) {
+    if (!mounted) return;
+    final gd = _effectiveGuestDropController;
+    showDialog<void>(
+      context: context,
+      useSafeArea: false,
+      builder: (_) => MediaPreviewDialog(
+        item: item,
+        controller: widget.cameraController,
+        filterController: widget.filterController,
+        onQueuedDownload: () => _openTransferSheet(startExpanded: false),
+        photographerCard: gd.photographerCard,
+        photographerCardEnabled:
+            gd.photographerCard.enabled && gd.photographerCard.hasVisibleContent,
+        onOpenGuestDrop: (mediaItem) =>
+            _openGuestDropScreen(initialItems: [mediaItem], autoStart: true),
+      ),
+    );
   }
 
   void _handleGoDarkroom() {
@@ -223,18 +234,24 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
         .firstOrNull;
     final targetItem = latestCompleted?.item ?? cam.filteredMedia.firstOrNull;
     if (targetItem == null) return;
-    showDialog<void>(
-      context: context,
-      useSafeArea: false,
-      builder: (_) => MediaPreviewDialog(
-        item: targetItem,
-        controller: cam,
-        filterController: widget.filterController,
-        onQueuedDownload: _openTransferProgressSheet,
-        onOpenGuestDrop: (item) =>
-            _openGuestDropScreen(initialItems: [item], autoStart: true),
-      ),
-    );
+    _openSinglePhotoPreview(targetItem);
+  }
+
+  void _goConnectAndAutoStart() {
+    _switchTab(0);
+    final cam = widget.cameraController;
+    final brand = _resolvedBrand;
+    final saved = cam.savedCameras.forBrand(brand) ?? cam.savedCameras.mostRecent;
+    if (saved != null && !cam.isConnected && !cam.isConnecting) {
+      unawaited(
+        cam.smartDownloadConnect(
+          brand: saved.brand,
+          ble: widget.bleController,
+        ).then((ok) {
+          if (ok && mounted) _switchTab(1);
+        }),
+      );
+    }
   }
 
   void _openGuestDropScreen({
@@ -348,7 +365,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
         final cam = widget.cameraController;
         final batch = cam.transferBatch;
         final activeTransfers = cam.activeTransferCount > 0;
-        final bleConnected = widget.bleController.isConnected;
+        final hasAnyTransferTasks = cam.tasks.isNotEmpty;
         final activeBrand = _resolvedBrand;
         final cleanModel =
             formatCleanCameraModel(cam.cameraModel, cam.activeBrand);
@@ -444,41 +461,24 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
               ],
             ),
             actions: [
-              if (widget.themeModeController != null && !cam.isConnected) ...[
-                _MoodPillAction(
-                  isDark: c.isDark,
-                  overPhoto: isFullBleedHero,
-                  onTap: () => widget.themeModeController!.setThemeMode(
-                    c.isDark ? ThemeMode.light : ThemeMode.dark,
-                  ),
-                ),
-                const SizedBox(width: 6),
-              ],
-              _TactileSquareAction(
-                key: const Key('btn_open_transfers'),
-                tooltip: '传输队列',
-                icon: Icons.swap_vert_rounded,
-                hasStatusDot: activeTransfers,
-                dotColor: c.accent,
-                overPhoto: isFullBleedHero,
-                onPressed: _openTransfersSheet,
-              ),
-              if (_showDebugTools) ...[
-                const SizedBox(width: 6),
+              // Opus §1.1: Strictly max 2 right-hand AppBar actions:
+              // 1) `⇅` Transfer button ONLY shown once a transfer task exists this session
+              // 2) `⋯` Settings button
+              if (hasAnyTransferTasks) ...[
                 _TactileSquareAction(
-                  key: const Key('btn_open_debug_tools'),
-                  tooltip: '开发者工具',
-                  icon: Icons.bug_report_outlined,
-                  hasStatusDot: bleConnected,
-                  dotColor: c.success,
+                  key: const Key('btn_open_transfers'),
+                  tooltip: '传输',
+                  icon: Icons.swap_vert_rounded,
+                  hasStatusDot: activeTransfers || batch.hasPartialFailure,
+                  dotColor: batch.hasPartialFailure ? c.danger : c.accent,
                   overPhoto: isFullBleedHero,
-                  onPressed: _openDebugToolsSheet,
+                  onPressed: () => _openTransferSheet(),
                 ),
+                const SizedBox(width: 6),
               ],
-              const SizedBox(width: 6),
               _TactileSquareAction(
                 key: const Key('btn_open_settings'),
-                tooltip: '设置与更多',
+                tooltip: '设置',
                 icon: Icons.more_horiz_rounded,
                 hasStatusDot: false,
                 dotColor: c.ink,
@@ -505,6 +505,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                     activeBrand: activeBrand,
                     onConnectedGoGallery: () => _switchTab(1),
                     onOpenGuidedPairing: _openGuidedPairingSheet,
+                    onOpenItemPreview: _openSinglePhotoPreview,
                     onBrandRemembered: (brand) {
                       if (mounted && _activeBrand != brand) {
                         setState(() => _activeBrand = brand);
@@ -515,8 +516,13 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                     controller: cam,
                     filterController: widget.filterController,
                     onGoConnect: () => _switchTab(0),
-                    onGoTransfers: _openTransfersSheet,
-                    onStartedTransfer: _openTransferProgressSheet,
+                    onGoConnectAndConnect: _goConnectAndAutoStart,
+                    onGoTransfers: () => _openTransferSheet(),
+                    onStartedTransfer: () =>
+                        _openTransferSheet(startExpanded: false),
+                    photographerCard: gd.photographerCard,
+                    photographerCardEnabled: gd.photographerCard.enabled &&
+                        gd.photographerCard.hasVisibleContent,
                     onOpenGuestDrop: (items) => _openGuestDropScreen(
                       initialItems: items,
                       autoStart: true,
@@ -540,7 +546,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                       batch: batch,
                       showCompleted: showCompletedPill,
                       guestDrop: gd,
-                      onOpenTransfer: _openTransferProgressSheet,
+                      onOpenTransfer: () => _openTransferSheet(),
                       onOpenGuestDrop: () => _openGuestDropScreen(),
                     ),
                   ),
@@ -555,63 +561,6 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
           ),
         );
       },
-    );
-  }
-}
-
-class _MoodPillAction extends StatelessWidget {
-  const _MoodPillAction({
-    required this.isDark,
-    required this.overPhoto,
-    required this.onTap,
-  });
-
-  final bool isDark;
-  final bool overPhoto;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.sdColors;
-    final fg = overPhoto ? const Color(0xFFFFF8EA) : c.textPrimary;
-    final bg = overPhoto ? const Color(0x6E121A14) : c.surface;
-    final border = overPhoto ? const Color(0x2EFFFFFF) : c.border;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(999),
-        child: Container(
-          height: 32,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: border, width: 1),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                isDark ? Icons.nights_stay_rounded : Icons.wb_sunny_rounded,
-                size: 13.5,
-                color: isDark
-                    ? ShutterDropPalette.ember
-                    : ShutterDropPalette.honey,
-              ),
-              const SizedBox(width: 5),
-              Text(
-                isDark ? '暗房' : '晨雾',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: fg,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }
@@ -973,8 +922,9 @@ class _WildlightActivityPill extends StatelessWidget {
         size: 18,
         color: ringColor,
       );
-      label =
-          '送图中 · 已存 ${guestDrop.totalDownloadCount} · ${guestDrop.formattedRemainingCountdown}';
+      label = guestDrop.isBuiltInCloudRelay
+          ? '送图中 · ${guestDrop.activePhotos.length} 张 · ${guestDrop.formattedRemainingCountdown}'
+          : '送图中 · 已存 ${guestDrop.totalDownloadCount} · ${guestDrop.formattedRemainingCountdown}';
       labelColor = defaultFg;
       showChevron = false;
       onTap = onOpenGuestDrop;

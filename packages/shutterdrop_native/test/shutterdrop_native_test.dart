@@ -951,5 +951,43 @@ void main() {
       final autoSleep = await ShutterDropNative.instance.getAutoSleepOnClose();
       expect(autoSleep, isTrue);
     });
+
+    test('encodeJpeg invokes native channel with compression params and falls back safely', () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        calls.add(call);
+        if (call.method == 'encodeJpeg') {
+          return Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xD9]);
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(cameraChannel, null);
+      });
+
+      final input = Uint8List.fromList([1, 2, 3, 4, 5]);
+      final out = await ShutterDropNative.instance.encodeJpeg(
+        bytes: input,
+        maxEdge: 2048,
+        quality: 88,
+        skipReencodeMaxBytes: 512000,
+      );
+      expect(out, Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xD9]));
+      expect(calls.length, 1);
+      expect(calls.first.method, 'encodeJpeg');
+      final args = Map<Object?, Object?>.from(calls.first.arguments as Map);
+      expect(args['maxEdge'], 2048);
+      expect(args['quality'], 88);
+      expect(args['skipReencodeMaxBytes'], 512000);
+
+      // Empty input short-circuits without hitting channel.
+      expect(
+        await ShutterDropNative.instance.encodeJpeg(bytes: Uint8List(0)),
+        isNull,
+      );
+      expect(calls.length, 1);
+    });
   });
 }

@@ -500,44 +500,8 @@ void main() {
       final gd = GuestDropController();
       addTearDown(gd.dispose);
 
-      // 1. Settings sheet actions on Shell (cleanly moved off home ConnectScreen)
-      await tester.pumpWidget(
-        ShutterDropApp(
-          cameraController: cam,
-          filterController: filters,
-          guestDropController: gd,
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.byKey(const Key('btn_open_settings')));
-      await tester.pumpAndSettle();
-      final galleryRow = find.byKey(const Key('row_open_local_raw'));
-      await tester.ensureVisible(galleryRow);
-      await tester.pumpAndSettle();
-      expect(find.text('从系统相册选原片'), findsOneWidget);
-      await tester.tap(galleryRow);
-      for (var i = 0; i < 40 && (cam.isConnecting || pickedGalleryCalls.isEmpty); i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
-      }
-      await tester.pumpAndSettle();
-      expect(pickedGalleryCalls, [true]);
-
-      await tester.tap(find.byKey(const Key('btn_open_settings')));
-      await tester.pumpAndSettle();
-      final fileMgrBtn = find.byKey(const Key('btn_connect_open_local_raw_files'));
-      await tester.ensureVisible(fileMgrBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(fileMgrBtn);
-      for (var i = 0; i < 40 && (cam.isConnecting || pickedGalleryCalls.length < 2); i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
-      }
-      await tester.pumpAndSettle();
-      expect(pickedGalleryCalls, [true, false]);
-
-      // 2. GalleryScreen empty-state actions
-      await tester.runAsync(() => cam.disconnect());
-      pickedGalleryCalls.clear();
+      // GalleryScreen empty-state exposes single `从手机导入原片` sheet with
+      // `系统相册` (preferGallery=true) and `文件管理（RAW）` (preferGallery=false).
       await tester.pumpWidget(
         MaterialApp(
           theme: buildShutterDropTheme(),
@@ -558,14 +522,21 @@ void main() {
 
       expect(cam.isConnected, isFalse);
       expect(cam.isConnecting, isFalse);
-      expect(find.text('从系统相册选原片'), findsOneWidget);
-      expect(find.text('从文件管理选 RAW'), findsOneWidget);
+      expect(find.text('从手机导入原片'), findsOneWidget);
+
       await tester.tap(find.byKey(const Key('btn_open_local_raw')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('row_local_import_gallery')), findsOneWidget);
+      expect(find.byKey(const Key('btn_open_local_raw_files')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('row_local_import_gallery')));
       for (var i = 0; i < 40 && (cam.isConnecting || !cam.isConnected); i++) {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
       }
       await tester.pumpAndSettle();
       await tester.runAsync(() => cam.disconnect());
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('btn_open_local_raw')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('btn_open_local_raw_files')));
       for (var i = 0; i < 40 && (cam.isConnecting || !cam.isConnected); i++) {
@@ -2410,6 +2381,16 @@ void main() {
         },
       );
       addTearDown(cam.dispose);
+      await cam.savedCameras.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'Nikon Z 5',
+          wifiSsid: 'Z_5_8002847',
+          wifiPassphrase: 'WNIKONZ5',
+          lastGatewayHost: '192.168.1.1',
+          lastConnectedAt: DateTime(2026, 12, 8),
+        ),
+      );
       final ble = BleGpsController();
       addTearDown(ble.dispose);
 
@@ -2435,8 +2416,11 @@ void main() {
       expect(cam.vpnHijackDetected, isTrue);
       // Short-circuited after the very first fast reset instead of retrying all hosts/levels
       expect(wifiConnectCalls, 1);
-      expect(find.byKey(const Key('card_vpn_hijack_diagnostic')), findsOneWidget);
-      expect(find.textContaining('FlClash'), findsOneWidget);
+      expect(find.textContaining('VPN'), findsOneWidget);
+      expect(find.byKey(const Key('btn_connect_help')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('btn_connect_help')));
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('btn_open_vpn_settings')), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('btn_open_vpn_settings')));

@@ -394,40 +394,46 @@ void main() {
 
     await cam.connectBrandSimulator(CameraBrand.nikon);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('去看照片'));
+    await tester.tap(find.text('浏览照片'));
     await tester.pumpAndSettle();
 
-    // 1. Select photo -> Multi-select bar shows 送图 + 导入 1 张
+    // 1. Select 2 photos -> Multi-select bar shows 送图 + 导入 2 张
     await tester.tap(find.byKey(const Key('tile_select_m1')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('btn_batch_guest_drop')), findsOneWidget);
-    expect(find.text('导入 1 张'), findsOneWidget);
-
-    // Tap 送图 -> pushes Wildlight GuestDropScreen and starts LAN session
-    await tester.tap(find.byKey(const Key('btn_batch_guest_drop')));
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+    await tester.tap(find.byKey(const Key('tile_select_m2')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('btn_batch_guest_drop')), findsOneWidget);
+    expect(find.text('导入 2 张'), findsOneWidget);
+
+    // Tap 送图 -> pushes streamlined 4-block GuestDropScreen and starts LAN session
+    await tester.tap(find.byKey(const Key('btn_batch_guest_drop')));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.byType(GuestDropScreen), findsOneWidget);
     expect(find.byKey(const Key('card_qr_photo_paper')), findsOneWidget);
     expect(find.byKey(const Key('guest_drop_qr_view')), findsOneWidget);
     expect(find.byKey(const Key('guest_drop_film_strip')), findsOneWidget);
-    expect(find.byKey(const Key('guest_drop_stats_bar')), findsOneWidget);
+    expect(find.byKey(const Key('txt_guest_drop_status_line')), findsOneWidget);
 
-    // Navigate back -> Global Activity Pill shows active Guest Drop!
-    await tester.pageBack();
+    // Close GuestDropScreen (in Hotspot mode `✕` ends session cleanly)
+    await tester.tap(find.byKey(const Key('btn_guest_drop_close')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('pill_global_activity')), findsOneWidget);
-    expect(find.textContaining('送图中 · 已存 0'), findsOneWidget);
 
-    // 2. Single Preview shows 分享成片 · 送给路人
+    // 2. Single Preview shows 2-button dock (`存原片` / `成片 ···`) -> 成片去向 sheet has 分享到… & 扫码送给路人
     await tester.tap(find.text('DSC_0423.NEF'));
     await tester.pumpAndSettle();
     expect(find.byType(MediaPreviewDialog), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn_graded_actions')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('btn_share_watermark')), findsOneWidget);
     expect(find.byKey(const Key('btn_preview_guest_drop')), findsOneWidget);
 
-    // Close preview and destroy Guest Drop session
+    // Close sheet & preview
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
     await gd.destroySession();
     await tester.pumpAndSettle();
   });

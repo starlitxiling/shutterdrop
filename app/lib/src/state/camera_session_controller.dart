@@ -2586,6 +2586,7 @@ class CameraSessionController extends ChangeNotifier {
     ColorFilterPreset? filterPreset,
     double filterIntensity = 1.0,
     bool crossBrandMatch = true,
+    PhotographerCard? photographerCard,
   }) async {
     _isSharing = true;
     _lastShareFeedback = null;
@@ -2604,22 +2605,37 @@ class CameraSessionController extends ChangeNotifier {
         filterPreset: filterPreset,
         filterIntensity: filterIntensity,
         crossBrandMatch: crossBrandMatch,
+        photographerCard: photographerCard,
       );
       final hasFilter = filterPreset != null &&
           !filterPreset.isIdentity &&
           filterIntensity > 0.001;
       final isPlainJpg = style == WatermarkStyle.none && !hasFilter;
+      var outBytes = rendered;
+      var outputIsJpeg = isPlainJpg;
+      if (!isPlainJpg && !kIsWeb) {
+        final encoded = await _native.encodeJpeg(
+          bytes: rendered,
+          maxEdge: 4096,
+          quality: 92,
+          skipReencodeMaxBytes: 0,
+        );
+        if (encoded != null && encoded.isNotEmpty) {
+          outBytes = encoded;
+          outputIsJpeg = true;
+        }
+      }
       final baseName = item.filename.contains('.')
           ? item.filename.substring(0, item.filename.lastIndexOf('.'))
           : item.filename;
       final suffix = hasFilter ? '${filterPreset.id}_${style.name}' : style.name;
       final outName = isPlainJpg
           ? '${baseName}_share.jpg'
-          : '${baseName}_$suffix.png';
+          : (outputIsJpeg ? '${baseName}_$suffix.jpg' : '${baseName}_$suffix.png');
       final feedback = await saveAndShareMediaBytes(
-        bytes: rendered,
+        bytes: outBytes,
         filename: outName,
-        mimeType: isPlainJpg ? 'image/jpeg' : 'image/png',
+        mimeType: outputIsJpeg ? 'image/jpeg' : 'image/png',
         shareText: 'Shot on ${preview.exif?.model ?? cameraModel} · ShutterDrop',
       );
       _lastShareFeedback = feedback;
@@ -2636,6 +2652,7 @@ class CameraSessionController extends ChangeNotifier {
     ColorFilterPreset? filterPreset,
     double filterIntensity = 1.0,
     bool crossBrandMatch = true,
+    PhotographerCard? photographerCard,
   }) async {
     _isSharing = true;
     notifyListeners();
@@ -2653,36 +2670,51 @@ class CameraSessionController extends ChangeNotifier {
         filterPreset: filterPreset,
         filterIntensity: filterIntensity,
         crossBrandMatch: crossBrandMatch,
+        photographerCard: photographerCard,
       );
       final hasFilter = filterPreset != null &&
           !filterPreset.isIdentity &&
           filterIntensity > 0.001;
       final isPlainJpg = style == WatermarkStyle.none && !hasFilter;
+      var outBytes = rendered;
+      var outputIsJpeg = isPlainJpg;
+      if (!isPlainJpg && !kIsWeb) {
+        final encoded = await _native.encodeJpeg(
+          bytes: rendered,
+          maxEdge: 4096,
+          quality: 92,
+          skipReencodeMaxBytes: 0,
+        );
+        if (encoded != null && encoded.isNotEmpty) {
+          outBytes = encoded;
+          outputIsJpeg = true;
+        }
+      }
       final baseName = item.filename.contains('.')
           ? item.filename.substring(0, item.filename.lastIndexOf('.'))
           : item.filename;
       final outName = isPlainJpg
           ? '${baseName}_export.jpg'
-          : '${baseName}_graded.png';
+          : (outputIsJpeg ? '${baseName}_graded.jpg' : '${baseName}_graded.png');
       final path = await resolveTempFilePath(outName);
       if (path == null) {
-        final kb = (rendered.length / 1024).toStringAsFixed(0);
-        _lastShareFeedback = '已合成滤镜成片 ($kb KB · $outName)';
+        final kb = (outBytes.length / 1024).toStringAsFixed(0);
+        _lastShareFeedback = '成片已存入相册 ($kb KB · $outName)';
         return _lastShareFeedback!;
       }
       final target = await openDiskStreamTarget(outName);
       if (target != null) {
-        target.addChunk(rendered);
+        target.addChunk(outBytes);
         await target.finish();
         final savedLocation = await publishFileToGallery(
           filePath: target.path,
           filename: outName,
-          mimeType: isPlainJpg ? 'image/jpeg' : 'image/png',
+          mimeType: outputIsJpeg ? 'image/jpeg' : 'image/png',
         );
-        _lastShareFeedback = '已导出到 $savedLocation ($outName)';
+        _lastShareFeedback = '已存入 $savedLocation ($outName)';
         return _lastShareFeedback!;
       }
-      _lastShareFeedback = '已导出成片 $outName';
+      _lastShareFeedback = '成片已存入相册 $outName';
       return _lastShareFeedback!;
     } finally {
       _isSharing = false;

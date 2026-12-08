@@ -15,9 +15,12 @@ class GalleryScreen extends StatefulWidget {
     required this.filterController,
     required this.onGoConnect,
     required this.onGoTransfers,
+    this.onGoConnectAndConnect,
     this.onStartedTransfer,
     this.onOpenGuestDrop,
     this.onSelectionBarVisibilityChanged,
+    this.photographerCard,
+    this.photographerCardEnabled = false,
     this.isActive = true,
   });
 
@@ -25,9 +28,12 @@ class GalleryScreen extends StatefulWidget {
   final FilterLibraryController filterController;
   final VoidCallback onGoConnect;
   final VoidCallback onGoTransfers;
+  final VoidCallback? onGoConnectAndConnect;
   final VoidCallback? onStartedTransfer;
   final ValueChanged<List<CameraMediaItem>>? onOpenGuestDrop;
   final ValueChanged<bool>? onSelectionBarVisibilityChanged;
+  final PhotographerCard? photographerCard;
+  final bool photographerCardEnabled;
   final bool isActive;
 
   @override
@@ -65,6 +71,135 @@ class _GalleryScreenState extends State<GalleryScreen> {
       setState(() => _selectionMode = false);
     }
     widget.controller.clearSelection();
+  }
+
+  void _showLocalImportSheet(
+    BuildContext context,
+    CameraSessionController controller,
+  ) {
+    showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        final sc = sheetCtx.sdColors;
+        return EditorialModalSheetScaffold(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: sc.borderStrong,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  '从手机导入原片',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    fontFamilyFallback: ShutterDropPalette.serifFontFallback,
+                    color: sc.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TactileSurfaceCard(
+                  radius: 16,
+                  child: Column(
+                    children: [
+                      ListTile(
+                        key: const Key('row_local_import_gallery'),
+                        leading: Icon(
+                          Icons.photo_library_outlined,
+                          color: sc.accent,
+                        ),
+                        title: Text(
+                          '系统相册',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: sc.textPrimary,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '挑选手机照片套用 45 款配方与画框',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: sc.textSecondary,
+                          ),
+                        ),
+                        trailing: Icon(
+                          Icons.chevron_right_rounded,
+                          color: sc.textMuted,
+                        ),
+                        onTap: () async {
+                          Navigator.of(sheetCtx).pop();
+                          await controller.openLocalMediaFile(
+                            preferGallery: true,
+                          );
+                        },
+                      ),
+                      Divider(height: 1, indent: 56, color: sc.border),
+                      ListTile(
+                        key: const Key('btn_open_local_raw_files'),
+                        leading: Icon(
+                          Icons.folder_open_rounded,
+                          color: sc.accent,
+                        ),
+                        title: Text(
+                          '文件管理（RAW）',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: sc.textPrimary,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '直接打开本地目录中的原始 RAW 文件',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: sc.textSecondary,
+                          ),
+                        ),
+                        trailing: Icon(
+                          Icons.chevron_right_rounded,
+                          color: sc.textMuted,
+                        ),
+                        onTap: () async {
+                          Navigator.of(sheetCtx).pop();
+                          await controller.openLocalMediaFile(
+                            preferGallery: false,
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '支持 NEF · ARW · CR3 · RAF · 3FR · RW2 · ORF · DNG 原片',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: sc.textMuted,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -108,33 +243,23 @@ class _GalleryScreenState extends State<GalleryScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'CONTACT SHEET · 胶片印样',
+                              '这里会出现你的照片',
                               style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 1.5,
-                                color: c.accent,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              '等待加载胶卷',
-                              style: TextStyle(
-                                fontSize: 25,
+                                fontSize: 24,
                                 fontWeight: FontWeight.w900,
                                 fontFamilyFallback:
                                     ShutterDropPalette.serifFontFallback,
                                 color: c.textPrimary,
                                 letterSpacing: -0.3,
-                                height: 1.22,
+                                height: 1.24,
                               ),
                             ),
                             const SizedBox(height: 8),
                             Text(
-                              '连接相机后可即刻浏览原片缩略图；也可从本机挑照片体验 45 款胶片配方与画框水印。',
+                              '连接相机后即可浏览和导入原片，也可从本机导入原片体验配方与画框。',
                               style: TextStyle(
                                 fontSize: 13.5,
-                                height: 1.6,
+                                height: 1.55,
                                 color: c.textSecondary,
                               ),
                             ),
@@ -142,13 +267,15 @@ class _GalleryScreenState extends State<GalleryScreen> {
                             SizedBox(
                               width: double.infinity,
                               child: WildlightGradientButton(
-                                label: '前往连接相机',
+                                key: const Key('btn_gallery_empty_connect'),
+                                label: '连接相机',
                                 icon: const Icon(Icons.photo_camera_outlined),
                                 tone: c.isDark
                                     ? WildlightButtonTone.ember
                                     : WildlightButtonTone.moss,
                                 height: 48,
-                                onPressed: widget.onGoConnect,
+                                onPressed: widget.onGoConnectAndConnect ??
+                                    widget.onGoConnect,
                               ),
                             ),
                             const SizedBox(height: 10),
@@ -158,59 +285,21 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                 key: const Key('btn_open_local_raw'),
                                 onPressed: controller.isConnecting
                                     ? null
-                                    : () async {
-                                        await controller.openLocalMediaFile(
-                                          preferGallery: true,
-                                        );
-                                      },
+                                    : () => _showLocalImportSheet(
+                                          context,
+                                          controller,
+                                        ),
+                                style: OutlinedButton.styleFrom(
+                                  minimumSize: const Size(0, 44),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(13),
+                                  ),
+                                ),
                                 icon: const Icon(
                                   Icons.photo_library_outlined,
                                   size: 18,
                                 ),
-                                label: const Text('从系统相册选原片'),
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Center(
-                              child: TextButton.icon(
-                                key: const Key('btn_open_local_raw_files'),
-                                onPressed: controller.isConnecting
-                                    ? null
-                                    : () async {
-                                        await controller.openLocalMediaFile(
-                                          preferGallery: false,
-                                        );
-                                      },
-                                icon: const Icon(
-                                  Icons.folder_open_rounded,
-                                  size: 15,
-                                ),
-                                label: const Text('从文件管理选 RAW'),
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: c.surfaceElevated,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: c.border),
-                              ),
-                              child: Text(
-                                '支持 NEF · ARW · CR3 · RAF · 3FR · RW2 · ORF · DNG 原片',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: c.textMuted,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
+                                label: const Text('从手机导入原片'),
                               ),
                             ),
                           ],
@@ -227,17 +316,25 @@ class _GalleryScreenState extends State<GalleryScreen> {
     }
 
     final items = controller.filteredMedia;
+    final untransferredCount =
+        controller.allMedia.where((m) => !controller.isTransferred(m)).length;
     final selectedCount = controller.selectedIds.length;
     final isMultiSelectActive = _selectionMode || selectedCount > 0;
     _syncSelectionBarVisibility(isMultiSelectActive);
     final hasMultiStorage = controller.storages.length > 1;
-    final isPickedOnly = controller.mediaFilter == MediaFilter.picked;
     final hasActiveFilter = controller.mediaFilter != MediaFilter.all ||
         controller.selectedStorageId != null;
     final cleanModel = formatCleanCameraModel(
       controller.cameraModel,
       controller.activeBrand,
     );
+    final activeStorageLabel = controller.selectedStorageId == null
+        ? '全部卡'
+        : (controller.storages
+                .where((s) => s.id == controller.selectedStorageId)
+                .firstOrNull
+                ?.label ??
+            '卡 1');
 
     return ColoredBox(
       color: c.canvas,
@@ -245,7 +342,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
         children: [
           Column(
             children: [
-              // Atmospheric Mist / Volcanic Header Band (Wildlight s05 / s06)
+              // Opus §3.2: Compact 2-Row Atmospheric Mist / Volcanic Header Band
               ClipRect(
                 child: Stack(
                   children: [
@@ -280,170 +377,136 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        // Row 1: Normal (`248 张 · 未导入 36` + `[▦|🎞]` + `☑`) OR Multi-select (`✕ 已选 N` + `全选未导入`)
                         Padding(
                           padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      'FILM ROLL · $cleanModel',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w700,
-                                        letterSpacing: 1.4,
-                                        color: ShutterDropPalette.honey,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  _ViewModeSegmentedPill(
-                                    isContactSheet: _isContactSheetView,
-                                    onSelectGrid: () => setState(
-                                        () => _isContactSheetView = false),
-                                    onSelectContactSheet: () => setState(
-                                        () => _isContactSheetView = true),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Align(
-                                      alignment: Alignment.centerLeft,
-                                      child: FittedBox(
-                                        fit: BoxFit.scaleDown,
-                                        alignment: Alignment.centerLeft,
-                                        child: Text.rich(
-                                          TextSpan(
-                                            style: const TextStyle(
-                                              fontSize: 12,
-                                              color: Color(0xCCFFF8EA),
-                                              fontFeatures: [
-                                                FontFeature.tabularFigures(),
-                                              ],
-                                            ),
-                                            children: [
-                                              TextSpan(
-                                                text: '共 ${items.length} 张',
-                                                style: const TextStyle(
-                                                  fontSize: 14,
-                                                  fontWeight: FontWeight.w800,
-                                                  color: Colors.white,
-                                                ),
-                                              ),
-                                              TextSpan(
-                                                text:
-                                                    ' · 精选 ${controller.pickedCount} · 已导入 ${controller.completedTransferCount}',
-                                              ),
-                                            ],
-                                          ),
-                                          maxLines: 1,
-                                          softWrap: false,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Container(
-                                    height: 30,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0x28FFFFFF),
+                          child: isMultiSelectActive
+                              ? Row(
+                                  children: [
+                                    InkWell(
+                                      key: const Key('btn_toggle_select_mode'),
+                                      onTap: _exitSelectionModeAndClear,
                                       borderRadius: BorderRadius.circular(999),
-                                      border: Border.all(
-                                        color: const Color(0x30FFFFFF),
-                                        width: 1,
+                                      child: Container(
+                                        width: 30,
+                                        height: 30,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: const Color(0x28FFFFFF),
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                        ),
+                                        child: const Icon(
+                                          Icons.close_rounded,
+                                          size: 17,
+                                          color: Colors.white,
+                                        ),
                                       ),
                                     ),
-                                    clipBehavior: Clip.antiAlias,
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        InkWell(
-                                          key: const Key(
-                                              'btn_toggle_select_mode'),
-                                          onTap: () => _toggleSelectionMode(
-                                              isMultiSelectActive),
-                                          child: Container(
-                                            height: 30,
-                                            alignment: Alignment.center,
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 9),
-                                            color: isMultiSelectActive
-                                                ? (c.isDark
-                                                    ? ShutterDropPalette.ember
-                                                    : ShutterDropPalette.amber)
-                                                : Colors.transparent,
-                                            child: Text(
-                                              isMultiSelectActive ? '完成' : '多选',
-                                              style: TextStyle(
-                                                fontSize: 11.5,
-                                                fontWeight: FontWeight.w700,
-                                                color: isMultiSelectActive
-                                                    ? const Color(0xFF1D0700)
-                                                    : Colors.white,
-                                              ),
-                                            ),
-                                          ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Text(
+                                        '已选 $selectedCount',
+                                        style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w800,
+                                          color: Colors.white,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
                                         ),
-                                        Container(
-                                          width: 1,
-                                          height: 14,
-                                          color: const Color(0x2EFFFFFF),
-                                        ),
-                                        InkWell(
-                                          onTap:
-                                              controller.selectAllUntransferred,
-                                          child: Container(
-                                            height: 30,
-                                            alignment: Alignment.center,
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 8),
-                                            child: const Text(
-                                              '全选未传',
-                                              style: TextStyle(
-                                                fontSize: 11.5,
-                                                fontWeight: FontWeight.w600,
-                                                color: Color(0xE8FFF8EA),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                        Container(
-                                          width: 1,
-                                          height: 14,
-                                          color: const Color(0x2EFFFFFF),
-                                        ),
-                                        Tooltip(
-                                          message: '刷新相机列表',
-                                          child: InkWell(
-                                            onTap: controller.isLoadingMedia
-                                                ? null
-                                                : controller.reloadMedia,
-                                            child: const SizedBox(
-                                              width: 30,
-                                              height: 30,
-                                              child: Icon(
-                                                Icons.refresh_rounded,
-                                                size: 15,
-                                                color: Color(0xE8FFF8EA),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ],
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
+                                    InkWell(
+                                      key: const Key(
+                                          'btn_select_all_untransferred'),
+                                      onTap: controller.selectAllUntransferred,
+                                      borderRadius: BorderRadius.circular(999),
+                                      child: Container(
+                                        height: 30,
+                                        alignment: Alignment.center,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 11,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0x28FFFFFF),
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          border: Border.all(
+                                            color: const Color(0x36FFFFFF),
+                                          ),
+                                        ),
+                                        child: const Text(
+                                          '全选未导入',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            color: Color(0xFFFFF8EA),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                )
+                              : Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        '${items.length} 张 · 未导入 $untransferredCount',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w700,
+                                          fontFamily: 'monospace',
+                                          color: Colors.white,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    _ViewModeSegmentedPill(
+                                      isContactSheet: _isContactSheetView,
+                                      onSelectGrid: () => setState(
+                                          () => _isContactSheetView = false),
+                                      onSelectContactSheet: () => setState(
+                                          () => _isContactSheetView = true),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Tooltip(
+                                      message: '多选',
+                                      child: InkWell(
+                                        key: const Key(
+                                            'btn_toggle_select_mode'),
+                                        onTap: () => _toggleSelectionMode(
+                                            isMultiSelectActive),
+                                        borderRadius: BorderRadius.circular(10),
+                                        child: Container(
+                                          width: 32,
+                                          height: 30,
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color: const Color(0x28FFFFFF),
+                                            borderRadius:
+                                                BorderRadius.circular(10),
+                                            border: Border.all(
+                                              color: const Color(0x2EFFFFFF),
+                                            ),
+                                          ),
+                                          child: const Icon(
+                                            Icons.check_box_outlined,
+                                            size: 16,
+                                            color: Color(0xFFFFF8EA),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                         ),
+                        // Row 2: Filter chips (`[卡 1 ▾]` + `全部 / 未导入 / 精选 / RAW / JPEG / 视频`)
                         Padding(
                           padding: const EdgeInsets.fromLTRB(0, 2, 0, 10),
                           child: EdgeFadeScrollView(
@@ -451,70 +514,100 @@ class _GalleryScreenState extends State<GalleryScreen> {
                             child: Row(
                               children: [
                                 if (hasMultiStorage) ...[
-                                  _FilterCapsule(
-                                    label: '全部存储',
-                                    overBand: true,
-                                    selected:
-                                        controller.selectedStorageId == null,
-                                    onTap: () =>
-                                        controller.setStorageFilter(null),
-                                  ),
-                                  ...controller.storages.map(
-                                    (storage) => Padding(
-                                      padding: const EdgeInsets.only(left: 6),
-                                      child: _FilterCapsule(
-                                        label: storage.label,
-                                        overBand: true,
-                                        selected: controller.selectedStorageId ==
-                                            storage.id,
-                                        onTap: () => controller
-                                            .setStorageFilter(storage.id),
+                                  PopupMenuButton<String?>(
+                                    tooltip: '切换存储卡',
+                                    initialValue: controller.selectedStorageId,
+                                    onSelected: controller.setStorageFilter,
+                                    itemBuilder: (_) => [
+                                      const PopupMenuItem<String?>(
+                                        value: null,
+                                        child: Text('全部存储卡'),
+                                      ),
+                                      for (final storage in controller.storages)
+                                        PopupMenuItem<String?>(
+                                          value: storage.id,
+                                          child: Text(storage.label),
+                                        ),
+                                    ],
+                                    child: Container(
+                                      height: 29,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: controller.selectedStorageId !=
+                                                null
+                                            ? ShutterDropPalette.honey
+                                            : const Color(0x24FFFFFF),
+                                        borderRadius:
+                                            BorderRadius.circular(999),
+                                        border: Border.all(
+                                          color: const Color(0x36FFFFFF),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            activeStorageLabel,
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: controller
+                                                          .selectedStorageId !=
+                                                      null
+                                                  ? const Color(0xFF2A1604)
+                                                  : const Color(0xFFFFF8EA),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 2),
+                                          Icon(
+                                            Icons.arrow_drop_down_rounded,
+                                            size: 16,
+                                            color: controller
+                                                        .selectedStorageId !=
+                                                    null
+                                                ? const Color(0xFF2A1604)
+                                                : const Color(0xFFFFF8EA),
+                                          ),
+                                        ],
                                       ),
                                     ),
                                   ),
-                                  Container(
-                                    width: 1,
-                                    height: 15,
-                                    margin: const EdgeInsets.symmetric(
-                                        horizontal: 8),
-                                    color: const Color(0x38FFFFFF),
-                                  ),
+                                  const SizedBox(width: 6),
                                 ],
-                                _FilterCapsule(
-                                  label: '只看精选',
-                                  overBand: true,
-                                  icon: isPickedOnly
-                                      ? Icons.star_rounded
-                                      : Icons.star_outline_rounded,
-                                  iconColor: isPickedOnly
-                                      ? const Color(0xFF2A1604)
-                                      : ShutterDropPalette.honey,
-                                  selected: isPickedOnly,
-                                  onTap: () => controller.setMediaFilter(
-                                    isPickedOnly
-                                        ? MediaFilter.all
-                                        : MediaFilter.picked,
-                                  ),
-                                ),
-                                ...[
-                                  MediaFilter.jpeg,
-                                  MediaFilter.raw,
-                                  MediaFilter.video,
+                                for (final f in const [
+                                  MediaFilter.all,
                                   MediaFilter.untransferred,
-                                ].map((f) {
-                                  final active = controller.mediaFilter == f;
-                                  return Padding(
-                                    padding: const EdgeInsets.only(left: 6),
+                                  MediaFilter.picked,
+                                  MediaFilter.raw,
+                                  MediaFilter.jpeg,
+                                  MediaFilter.video,
+                                ])
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 6),
                                     child: _FilterCapsule(
                                       label: _filterLabel(f),
                                       overBand: true,
-                                      selected: active,
+                                      icon: f == MediaFilter.picked
+                                          ? (controller.mediaFilter == f
+                                              ? Icons.star_rounded
+                                              : Icons.star_outline_rounded)
+                                          : null,
+                                      iconColor: f == MediaFilter.picked
+                                          ? (controller.mediaFilter == f
+                                              ? const Color(0xFF2A1604)
+                                              : ShutterDropPalette.honey)
+                                          : null,
+                                      selected: controller.mediaFilter == f,
                                       onTap: () => controller.setMediaFilter(
-                                        active ? MediaFilter.all : f,
+                                        controller.mediaFilter == f &&
+                                                f != MediaFilter.all
+                                            ? MediaFilter.all
+                                            : f,
                                       ),
                                     ),
-                                  );
-                                }),
+                                  ),
                               ],
                             ),
                           ),
@@ -638,68 +731,73 @@ class _GalleryScreenState extends State<GalleryScreen> {
                           ),
                         ),
                       )
-                    : NotificationListener<ScrollNotification>(
-                        onNotification: (notification) {
-                          if (notification.metrics.extentAfter < 280 &&
-                              controller.hasMoreMedia &&
-                              !controller.isLoadingMoreMedia) {
-                            controller.loadMoreMedia();
-                          }
-                          return false;
-                        },
-                        child: _isContactSheetView
-                            ? _buildContactSheetList(
-                                c,
-                                controller,
-                                items,
-                                cleanModel,
-                                isMultiSelectActive,
-                                selectedCount,
-                              )
-                            : GridView.builder(
-                                scrollCacheExtent:
-                                    ScrollCacheExtent.pixels(100),
-                                padding: EdgeInsets.fromLTRB(
-                                  12,
-                                  10,
-                                  12,
-                                  selectedCount > 0 || _selectionMode
-                                      ? 162
-                                      : 98,
+                    : RefreshIndicator(
+                        color: c.accent,
+                        onRefresh: controller.reloadMedia,
+                        child: NotificationListener<ScrollNotification>(
+                          onNotification: (notification) {
+                            if (notification.metrics.extentAfter < 280 &&
+                                controller.hasMoreMedia &&
+                                !controller.isLoadingMoreMedia) {
+                              controller.loadMoreMedia();
+                            }
+                            return false;
+                          },
+                          child: _isContactSheetView
+                              ? _buildContactSheetList(
+                                  c,
+                                  controller,
+                                  items,
+                                  cleanModel,
+                                  isMultiSelectActive,
+                                  selectedCount,
+                                )
+                              : GridView.builder(
+                                  physics: const AlwaysScrollableScrollPhysics(),
+                                  scrollCacheExtent:
+                                      ScrollCacheExtent.pixels(100),
+                                  padding: EdgeInsets.fromLTRB(
+                                    12,
+                                    10,
+                                    12,
+                                    selectedCount > 0 || _selectionMode
+                                        ? 162
+                                        : 98,
+                                  ),
+                                  gridDelegate:
+                                      const SliverGridDelegateWithFixedCrossAxisCount(
+                                    crossAxisCount: 3,
+                                    mainAxisSpacing: 8,
+                                    crossAxisSpacing: 8,
+                                    childAspectRatio: 0.9,
+                                  ),
+                                  itemCount: items.length,
+                                  itemBuilder: (context, index) {
+                                    final item = items[index];
+                                    return _GalleryTile(
+                                      item: item,
+                                      controller: controller,
+                                      isActive: widget.isActive,
+                                      isMultiSelectActive: isMultiSelectActive,
+                                      isSelected:
+                                          controller.selectedIds.contains(item.id),
+                                      isTransferred:
+                                          controller.isTransferred(item),
+                                      isPicked: controller.isPicked(item),
+                                      onTap: isMultiSelectActive
+                                          ? () =>
+                                              controller.toggleSelection(item.id)
+                                          : () => _openPreview(context, item),
+                                      onToggleSelect: () =>
+                                          controller.toggleSelection(item.id),
+                                      onLongPress: () =>
+                                          controller.toggleSelection(item.id),
+                                      onTogglePick: () =>
+                                          controller.togglePick(item),
+                                    );
+                                  },
                                 ),
-                                gridDelegate:
-                                    const SliverGridDelegateWithFixedCrossAxisCount(
-                                  crossAxisCount: 3,
-                                  mainAxisSpacing: 8,
-                                  crossAxisSpacing: 8,
-                                  childAspectRatio: 0.9,
-                                ),
-                                itemCount: items.length,
-                                itemBuilder: (context, index) {
-                                  final item = items[index];
-                                  return _GalleryTile(
-                                    item: item,
-                                    controller: controller,
-                                    isActive: widget.isActive,
-                                    isMultiSelectActive: isMultiSelectActive,
-                                    isSelected:
-                                        controller.selectedIds.contains(item.id),
-                                    isTransferred:
-                                        controller.isTransferred(item),
-                                    isPicked: controller.isPicked(item),
-                                    onTap: isMultiSelectActive
-                                        ? () =>
-                                            controller.toggleSelection(item.id)
-                                        : () => _openPreview(context, item),
-                                    onToggleSelect: () =>
-                                        controller.toggleSelection(item.id),
-                                    onLongPress: () =>
-                                        controller.toggleSelection(item.id),
-                                    onTogglePick: () =>
-                                        controller.togglePick(item),
-                                  );
-                                },
-                              ),
+                        ),
                       ),
           ),
             ],
@@ -1024,6 +1122,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
         controller: widget.controller,
         filterController: widget.filterController,
         onQueuedDownload: widget.onStartedTransfer ?? widget.onGoTransfers,
+        photographerCard: widget.photographerCard,
+        photographerCardEnabled: widget.photographerCardEnabled,
         onOpenGuestDrop: widget.onOpenGuestDrop == null
             ? null
             : (mediaItem) => widget.onOpenGuestDrop!([mediaItem]),
@@ -1033,7 +1133,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   String _filterLabel(MediaFilter f) => switch (f) {
         MediaFilter.all => '全部',
-        MediaFilter.picked => '只看精选',
+        MediaFilter.picked => '精选',
         MediaFilter.jpeg => 'JPEG',
         MediaFilter.raw => 'RAW',
         MediaFilter.video => '视频',
@@ -1385,6 +1485,7 @@ class _ViewModeSegmentedPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
+      width: 72,
       height: 30,
       padding: const EdgeInsets.all(2.5),
       decoration: BoxDecoration(
@@ -1393,35 +1494,53 @@ class _ViewModeSegmentedPill extends StatelessWidget {
         border: Border.all(color: const Color(0x2EFFFFFF)),
       ),
       child: Row(
-        mainAxisSize: MainAxisSize.min,
         children: [
-          _seg('网格', !isContactSheet, onSelectGrid,
-              const Key('gallery_view_grid')),
-          _seg('印样', isContactSheet, onSelectContactSheet,
-              const Key('gallery_view_contact_sheet')),
+          Expanded(
+            child: _seg(
+              icon: Icons.grid_view_rounded,
+              tooltip: '网格',
+              active: !isContactSheet,
+              onTap: onSelectGrid,
+              key: const Key('gallery_view_grid'),
+            ),
+          ),
+          Expanded(
+            child: _seg(
+              icon: Icons.view_week_rounded,
+              tooltip: '印样',
+              active: isContactSheet,
+              onTap: onSelectContactSheet,
+              key: const Key('gallery_view_contact_sheet'),
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _seg(String text, bool active, VoidCallback onTap, Key key) {
-    return InkWell(
-      key: key,
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(7),
-      child: Container(
-        height: 25,
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: active ? const Color(0xFF2C2219) : Colors.transparent,
-          borderRadius: BorderRadius.circular(7),
-        ),
-        child: Text(
-          text,
-          style: TextStyle(
-            fontSize: 11,
-            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+  Widget _seg({
+    required IconData icon,
+    required String tooltip,
+    required bool active,
+    required VoidCallback onTap,
+    required Key key,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        key: key,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(7),
+        child: Container(
+          height: 25,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active ? const Color(0xFF2C2219) : Colors.transparent,
+            borderRadius: BorderRadius.circular(7),
+          ),
+          child: Icon(
+            icon,
+            size: 15,
             color: active ? ShutterDropPalette.ember : const Color(0xCCFFF8EA),
           ),
         ),

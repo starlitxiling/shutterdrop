@@ -16,15 +16,37 @@ CloudDropUploadException classifyCloudDropError(Object error) {
   );
 }
 
+void resetPreferredCloudProviderCache() {}
+
 Future<CloudDropUploadResult> uploadGuestDropToRelay({
   required String relayBaseUrl,
   required List<GuestDropPhoto> photos,
   required PhotographerCard photographerCard,
   required int ttlMinutes,
+  CloudDropProgressCallback? onProgress,
+  CloudDropCancelToken? cancelToken,
+  void Function(int index, GuestDropShareLink link, String providerLabel, int ttlMinutes)? onPhotoReady,
+  void Function(int index, double fraction)? onPhotoProgress,
+  void Function(int index, CloudDropUploadException error)? onPhotoFailed,
 }) async {
   if (photos.isEmpty) {
     throw const CloudDropUploadException('请先选择至少 1 张照片');
   }
+  if (cancelToken?.isCancelled == true) {
+    throw const CloudDropUploadException(
+      '已取消生成取图码',
+      reason: CloudDropFailureReason.cancelled,
+    );
+  }
+  final totalBytes = photos.fold<int>(0, (sum, p) => sum + p.bytes.length);
+  onProgress?.call(
+    CloudDropUploadProgress(
+      completedPhotos: photos.length,
+      totalPhotos: photos.length,
+      uploadedBytes: totalBytes,
+      totalBytes: totalBytes,
+    ),
+  );
   final normalized = relayBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
   final token = 'web5g${DateTime.now().millisecondsSinceEpoch % 10000}';
   if (normalized.isEmpty) {
@@ -35,7 +57,7 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
           (entry) => GuestDropShareLink(
             filename: entry.value.filename,
             url:
-                'https://tmpfiles.org/${token}_${entry.key + 1}/${Uri.encodeComponent(entry.value.filename)}',
+                'https://d.tmpfile.link/public/${token}_${entry.key + 1}/${Uri.encodeComponent(entry.value.filename)}',
           ),
         )
         .toList(growable: false);
@@ -44,7 +66,7 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
       shareUrl: links.first.url,
       expiresAt: DateTime.now().add(const Duration(minutes: 60)),
       photoLinks: List<GuestDropShareLink>.unmodifiable(links),
-      providerLabel: '内置 5G 临时快传 (60分钟自动销毁)',
+      providerLabel: '极速 5G 云快传',
     );
   }
   if (!normalized.startsWith('http://') && !normalized.startsWith('https://')) {
@@ -55,6 +77,18 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
     shareUrl: '$normalized/drop/$token',
     expiresAt: DateTime.now().add(Duration(minutes: ttlMinutes)),
     providerLabel: '自定义 5G 中转服务',
+  );
+}
+
+Future<GuestDropShareLink> uploadSinglePhotoViaBuiltIn({
+  required GuestDropPhoto photo,
+  required int index,
+  String? preferredProviderName,
+  CloudDropCancelToken? cancelToken,
+}) async {
+  return GuestDropShareLink(
+    filename: photo.filename,
+    url: 'https://d.tmpfile.link/public/web_retry_${index + 1}/${Uri.encodeComponent(photo.filename)}',
   );
 }
 

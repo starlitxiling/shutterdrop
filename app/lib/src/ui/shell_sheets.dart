@@ -4,11 +4,13 @@ import 'package:flutter/material.dart';
 import '../config/app_build_config.dart';
 import '../state/ble_gps_controller.dart';
 import '../state/camera_session_controller.dart';
+import '../state/guest_drop_controller.dart';
 import '../state/saved_camera_store.dart';
 import '../state/theme_mode_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 import 'app_update_sheet.dart';
 import 'camera_pairing_sheet.dart';
+import 'photographer_card_sheets.dart';
 import 'widgets/optical_craft_widgets.dart';
 
 String shortBrandLabel(CameraBrand brand) => switch (brand) {
@@ -29,6 +31,9 @@ class ShellSettingsSheet extends StatefulWidget {
     required this.activeBrand,
     required this.onSelectBrand,
     required this.onGoGallery,
+    this.guestDropController,
+    this.enableDeveloperTools = false,
+    this.onOpenDebugTools,
   });
 
   final CameraSessionController cameraController;
@@ -37,6 +42,9 @@ class ShellSettingsSheet extends StatefulWidget {
   final CameraBrand activeBrand;
   final ValueChanged<CameraBrand> onSelectBrand;
   final VoidCallback onGoGallery;
+  final GuestDropController? guestDropController;
+  final bool enableDeveloperTools;
+  final VoidCallback? onOpenDebugTools;
 
   static Future<void> show(
     BuildContext context, {
@@ -46,6 +54,9 @@ class ShellSettingsSheet extends StatefulWidget {
     required CameraBrand activeBrand,
     required ValueChanged<CameraBrand> onSelectBrand,
     required VoidCallback onGoGallery,
+    GuestDropController? guestDropController,
+    bool enableDeveloperTools = false,
+    VoidCallback? onOpenDebugTools,
   }) {
     return showModalBottomSheet<void>(
       context: context,
@@ -60,6 +71,9 @@ class ShellSettingsSheet extends StatefulWidget {
         activeBrand: activeBrand,
         onSelectBrand: onSelectBrand,
         onGoGallery: onGoGallery,
+        guestDropController: guestDropController,
+        enableDeveloperTools: enableDeveloperTools,
+        onOpenDebugTools: onOpenDebugTools,
       ),
     );
   }
@@ -69,32 +83,89 @@ class ShellSettingsSheet extends StatefulWidget {
 }
 
 class _ShellSettingsSheetState extends State<ShellSettingsSheet> {
-  Future<void> _openLocalFile(bool preferGallery) async {
-    final nav = Navigator.of(context);
-    nav.pop();
-    widget.cameraController.clearStatusError();
-    final item = await widget.cameraController.openLocalMediaFile(
-      preferGallery: preferGallery,
+  static bool _developerUnlockedByTaps = false;
+  int _versionTapCount = 0;
+
+  Future<void> _confirmForgetCamera(
+    BuildContext context,
+    CameraSessionController cam,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) {
+        final dc = dialogCtx.sdColors;
+        return AlertDialog(
+          backgroundColor: dc.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+            side: BorderSide(color: dc.border),
+          ),
+          title: Text(
+            '清除已保存相机记录？',
+            style: TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w800,
+              fontFamilyFallback: ShutterDropPalette.serifFontFallback,
+              color: dc.textPrimary,
+            ),
+          ),
+          content: Text(
+            '清除后下次需要重新配对 ${shortBrandLabel(widget.activeBrand)} 相机。',
+            style: TextStyle(
+              fontSize: 13.5,
+              height: 1.5,
+              color: dc.textSecondary,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              key: const Key('btn_confirm_forget_camera'),
+              onPressed: () => Navigator.of(dialogCtx).pop(true),
+              style: TextButton.styleFrom(foregroundColor: dc.danger),
+              child: const Text(
+                '清除记录',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ],
+        );
+      },
     );
-    if (item != null) {
-      widget.onGoGallery();
+    if (confirmed == true) {
+      await cam.savedCameras.removeBrand(widget.activeBrand);
+      if (mounted) {
+        setState(() {});
+        showWildlightSnackBar(this.context, '已清除相机配对记录', bottomMargin: 24);
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final cam = widget.cameraController;
+    final gd = widget.guestDropController;
+    final showDevEntry =
+        (widget.enableDeveloperTools || _developerUnlockedByTaps) &&
+            widget.onOpenDebugTools != null;
 
     return AnimatedBuilder(
       animation: Listenable.merge([
         widget.themeModeController,
         cam,
         cam.savedCameras,
+        if (gd != null) gd,
       ]),
       builder: (context, _) {
         final c = context.sdColors;
         final savedCameras = cam.savedCameras.all;
         final currentThemeMode = widget.themeModeController.themeMode;
+        final card = gd?.photographerCard ?? const PhotographerCard();
+        final activeTrack =
+            c.isDark ? ShutterDropPalette.ember : ShutterDropPalette.moss;
 
         return EditorialModalSheetScaffold(
           heightFactor: 0.86,
@@ -146,6 +217,7 @@ class _ShellSettingsSheetState extends State<ShellSettingsSheet> {
                     child: ListView(
                       padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
                       children: [
+                        // Group 1: ATMOSPHERE · 界面氛围
                         const _SectionMicroLabel('ATMOSPHERE · 界面氛围'),
                         const SizedBox(height: 10),
                         Row(
@@ -185,146 +257,377 @@ class _ShellSettingsSheetState extends State<ShellSettingsSheet> {
                               .setThemeMode(ThemeMode.system),
                         ),
                         const SizedBox(height: 18),
+
+                        // Group 2: CAMERA · 我的相机
                         const _SectionMicroLabel('CAMERA · 我的相机'),
-                    const SizedBox(height: 8),
-                    TactileSurfaceCard(
-                      radius: 18,
-                      child: Column(
-                        children: [
-                          for (var i = 0; i < savedCameras.length; i++) ...[
-                            if (i > 0) const Divider(height: 1, indent: 64),
-                            _SavedCameraRow(
-                              profile: savedCameras[i],
-                              isSelected:
-                                  savedCameras[i].brand == widget.activeBrand,
-                              onTap: () {
-                                widget.onSelectBrand(savedCameras[i].brand);
-                                Navigator.of(context).pop();
-                              },
-                            ),
-                          ],
-                          if (savedCameras.isNotEmpty)
-                            const Divider(height: 1, indent: 64),
-                          _AutoSleepSwitchRow(
-                            brand: widget.activeBrand,
-                            enabled: cam.autoSleepOnClose,
-                            onChanged: (value) => cam.setAutoSleepOnClose(
-                              value,
-                              brand: widget.activeBrand,
+                        const SizedBox(height: 8),
+                        TactileSurfaceCard(
+                          radius: 18,
+                          child: Column(
+                            children: [
+                              for (var i = 0; i < savedCameras.length; i++) ...[
+                                if (i > 0)
+                                  const Divider(height: 1, indent: 64),
+                                _SavedCameraRow(
+                                  profile: savedCameras[i],
+                                  isSelected: savedCameras[i].brand ==
+                                      widget.activeBrand,
+                                  onTap: () {
+                                    widget.onSelectBrand(savedCameras[i].brand);
+                                    Navigator.of(context).pop();
+                                  },
+                                ),
+                              ],
+                              if (savedCameras.isNotEmpty)
+                                const Divider(height: 1, indent: 64),
+                              _AutoSleepSwitchRow(
+                                brand: widget.activeBrand,
+                                enabled: cam.autoSleepOnClose,
+                                onChanged: (value) => cam.setAutoSleepOnClose(
+                                  value,
+                                  brand: widget.activeBrand,
+                                ),
+                              ),
+                              const Divider(height: 1, indent: 64),
+                              _SheetActionRow(
+                                key: const Key('btn_settings_pair_camera'),
+                                icon: Icons.add_rounded,
+                                highlightAccent: true,
+                                title: '添加或配对新相机',
+                                subtitle: '选择品牌并完成蓝牙一次配对',
+                                onTap: () async {
+                                  final rootContext =
+                                      Navigator.of(context).context;
+                                  Navigator.of(context).pop();
+                                  final pairedBrand =
+                                      await CameraPairingSheet.show(
+                                    rootContext,
+                                    bleController: widget.bleController,
+                                    initialBrand: widget.activeBrand,
+                                    startOnBrandSelection: true,
+                                  );
+                                  if (pairedBrand != null) {
+                                    widget.onSelectBrand(pairedBrand);
+                                  }
+                                },
+                              ),
+                              if (savedCameras.isNotEmpty) ...[
+                                const Divider(height: 1, indent: 64),
+                                _SheetActionRow(
+                                  key: const Key('btn_settings_forget_camera'),
+                                  icon: Icons.link_off_rounded,
+                                  title: '清除已保存相机记录',
+                                  subtitle: '换新手机或重配当前品牌相机时使用',
+                                  onTap: () =>
+                                      _confirmForgetCamera(context, cam),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+
+                        // Group 3: GUEST DROP · 送给路人 (Opus §4.1: strictly 2 rows)
+                        if (gd != null) ...[
+                          const _SectionMicroLabel('GUEST DROP · 送给路人'),
+                          const SizedBox(height: 8),
+                          TactileSurfaceCard(
+                            radius: 18,
+                            child: Column(
+                              children: [
+                                _buildPhotographerCardSettingsRow(
+                                  context: context,
+                                  c: c,
+                                  gd: gd,
+                                  card: card,
+                                  activeTrack: activeTrack,
+                                ),
+                                const Divider(height: 1, indent: 64),
+                                _SheetActionRow(
+                                  key: const Key(
+                                      'row_settings_guest_drop_advanced'),
+                                  icon: Icons.tune_rounded,
+                                  title: '送图高级设置',
+                                  subtitle: '热点名称 · 自建中转 · 默认发 RAW',
+                                  onTap: () =>
+                                      GuestDropAdvancedSettingsSheet.show(
+                                    context,
+                                    guestDropController: gd,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          const Divider(height: 1, indent: 64),
-                          _SheetActionRow(
-                            key: const Key('btn_settings_pair_camera'),
-                            icon: Icons.add_rounded,
-                            highlightAccent: true,
-                            title: '添加或配对新相机',
-                            subtitle: '选择品牌并完成蓝牙一次配对',
-                            onTap: () async {
-                              final rootContext = Navigator.of(context).context;
-                              Navigator.of(context).pop();
-                              final pairedBrand =
-                                  await CameraPairingSheet.show(
-                                rootContext,
-                                bleController: widget.bleController,
-                                initialBrand: widget.activeBrand,
-                                startOnBrandSelection: true,
-                              );
-                              if (pairedBrand != null) {
-                                widget.onSelectBrand(pairedBrand);
+                          const SizedBox(height: 18),
+                        ],
+
+                        // Group 4: ABOUT · 关于
+                        const _SectionMicroLabel('ABOUT · 关于'),
+                        const SizedBox(height: 8),
+                        TactileSurfaceCard(
+                          radius: 18,
+                          child: Column(
+                            children: [
+                              _SheetActionRow(
+                                key: const Key('row_check_update'),
+                                icon: Icons.system_update_alt_rounded,
+                                title: '检查版本更新',
+                                subtitle:
+                                    '当前 v${AppBuildConfig.appVersion} · 获取最新正式包',
+                                onTap: () {
+                                  final rootContext =
+                                      Navigator.of(context).context;
+                                  Navigator.of(context).pop();
+                                  showModalBottomSheet<void>(
+                                    context: rootContext,
+                                    isScrollControlled: true,
+                                    useSafeArea: true,
+                                    showDragHandle: false,
+                                    backgroundColor: Colors.transparent,
+                                    builder: (_) => const AppUpdateSheet(),
+                                  );
+                                },
+                              ),
+                              if (showDevEntry) ...[
+                                const Divider(height: 1, indent: 64),
+                                _SheetActionRow(
+                                  key: const Key('btn_open_debug_tools'),
+                                  icon: Icons.bug_report_outlined,
+                                  title: '开发者工具',
+                                  subtitle: '蓝牙诊断日志与离线虚拟相机',
+                                  onTap: () {
+                                    Navigator.of(context).pop();
+                                    widget.onOpenDebugTools?.call();
+                                  },
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+                        Center(
+                          child: GestureDetector(
+                            key: const Key('btn_version_unlock_dev'),
+                            onTap: () {
+                              if (_developerUnlockedByTaps ||
+                                  widget.onOpenDebugTools == null) {
+                                return;
+                              }
+                              _versionTapCount++;
+                              if (_versionTapCount >= 7) {
+                                setState(() => _developerUnlockedByTaps = true);
+                                showWildlightSnackBar(
+                                  context,
+                                  '已开启开发者工具',
+                                  bottomMargin: 24,
+                                );
                               }
                             },
-                          ),
-                          if (savedCameras.isNotEmpty) ...[
-                            const Divider(height: 1, indent: 64),
-                            _SheetActionRow(
-                              key: const Key('btn_settings_forget_camera'),
-                              icon: Icons.link_off_rounded,
-                              title: '清除已保存相机记录',
-                              subtitle: '换新手机或重配当前品牌相机时使用',
-                              onTap: () async {
-                                await cam.savedCameras
-                                    .removeBrand(widget.activeBrand);
-                                if (context.mounted) {
-                                  setState(() {});
-                                }
-                              },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 6,
+                              ),
+                              child: Text(
+                                'SHUTTERDROP · V${AppBuildConfig.appVersion} · OPTICAL COMPANION',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.textMuted,
+                                  letterSpacing: 1.4,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
                             ),
-                          ],
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    const _SectionMicroLabel('LOCAL STUDIO · 本地原片'),
-                    const SizedBox(height: 8),
-                    TactileSurfaceCard(
-                      radius: 18,
-                      child: Column(
-                        children: [
-                          _SheetActionRow(
-                            key: const Key('row_open_local_raw'),
-                            icon: Icons.photo_library_outlined,
-                            title: '从系统相册选原片',
-                            subtitle: '挑选手机照片套用 45 款配方与画报水印',
-                            onTap: () => _openLocalFile(true),
                           ),
-                          const Divider(height: 1, indent: 64),
-                          _SheetActionRow(
-                            key: const Key('btn_connect_open_local_raw_files'),
-                            icon: Icons.folder_open_rounded,
-                            title: '从文件管理选 RAW',
-                            subtitle: '浏览本地目录打开 NEF / ARW / CR3 / RAF 原片',
-                            onTap: () => _openLocalFile(false),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    const _SectionMicroLabel('ABOUT · 关于'),
-                    const SizedBox(height: 8),
-                    TactileSurfaceCard(
-                      radius: 18,
-                      child: _SheetActionRow(
-                        key: const Key('row_check_update'),
-                        icon: Icons.system_update_alt_rounded,
-                        title: '检查版本更新',
-                        subtitle: '当前 v${AppBuildConfig.appVersion} · 获取最新正式包',
-                        onTap: () {
-                          final rootContext = Navigator.of(context).context;
-                          Navigator.of(context).pop();
-                          showModalBottomSheet<void>(
-                            context: rootContext,
-                            isScrollControlled: true,
-                            useSafeArea: true,
-                            showDragHandle: false,
-                            backgroundColor: Colors.transparent,
-                            builder: (_) => const AppUpdateSheet(),
-                          );
-                        },
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    Center(
-                      child: Text(
-                        'SHUTTERDROP · V${AppBuildConfig.appVersion} · OPTICAL COMPANION',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textMuted,
-                          letterSpacing: 1.4,
-                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildPhotographerCardSettingsRow({
+    required BuildContext context,
+    required ShutterDropPalette c,
+    required GuestDropController gd,
+    required PhotographerCard card,
+    required Color activeTrack,
+  }) {
+    if (!card.isConfigured) {
+      return InkWell(
+        key: const Key('row_settings_photographer_card'),
+        onTap: () => PhotographerCardEditorSheet.show(
+          context,
+          guestDropController: gd,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+          child: Row(
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: c.accentSoft,
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(
+                      Icons.badge_outlined,
+                      size: 19,
+                      color: c.accent,
+                    ),
+                  ),
+                  Positioned(
+                    right: -2,
+                    top: -2,
+                    child: Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: c.accent,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: c.surface, width: 1.5),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '设置摄影师名片',
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '送图时自动附上署名与主页，路人不用加微信',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.textSecondary,
                       ),
                     ),
                   ],
                 ),
               ),
+              const SizedBox(width: 6),
+              Icon(Icons.chevron_right_rounded, size: 20, color: c.accent),
             ],
           ),
-        ],
+        ),
+      );
+    }
+
+    final isOn = card.enabled;
+    final socialLine = [
+      if (card.platform.trim().isNotEmpty) card.platform.trim(),
+      if (card.formattedHandle.isNotEmpty) card.formattedHandle,
+    ].join(' ');
+
+    return InkWell(
+      key: const Key('row_settings_photographer_card'),
+      onTap: () => PhotographerCardEditorSheet.show(
+        context,
+        guestDropController: gd,
       ),
-    );
-      },
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 11, 10, 11),
+        child: Row(
+          children: [
+            Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: isOn ? c.accentSoft : c.surfaceElevated,
+                borderRadius: BorderRadius.circular(11),
+              ),
+              child: Icon(
+                Icons.badge_outlined,
+                size: 19,
+                color: isOn ? c.accent : c.textMuted,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    card.displayName.trim(),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                      fontFamilyFallback: ShutterDropPalette.serifFontFallback,
+                      color: isOn ? c.textPrimary : c.textMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    isOn
+                        ? (socialLine.isNotEmpty ? socialLine : '已开启送图附带')
+                        : '送图时不附带',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontFamily: isOn ? 'monospace' : null,
+                      color: isOn ? c.textSecondary : c.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '送图附带',
+                  style: TextStyle(
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
+                    color: isOn ? c.accent : c.textMuted,
+                  ),
+                ),
+                SizedBox(
+                  height: 32,
+                  child: Switch(
+                    key: const Key('switch_settings_photographer_card'),
+                    value: isOn,
+                    activeThumbColor: Colors.white,
+                    activeTrackColor: activeTrack,
+                    onChanged: (enabled) => gd.updatePhotographerCard(
+                      card.copyWith(enabled: enabled),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -578,6 +881,22 @@ class ShellDebugToolsSheet extends StatelessWidget {
                               _openPowerOffGuideDialog(rootContext);
                             },
                           ),
+                          if (cam.connectionKind ==
+                              CameraConnectionKind.ftpReceiver) ...[
+                            const Divider(height: 1, indent: 64),
+                            _SheetActionRow(
+                              key: const Key('btn_ftp_push_another'),
+                              icon: Icons.add_a_photo_outlined,
+                              title: '触发相机 FTP 推图（索尼 α7R V）',
+                              subtitle: '在 FTP 接收模式下模拟推送一张新照片',
+                              onTap: () {
+                                Navigator.of(context).pop();
+                                cam.simulateFtpPush(
+                                  senderBrand: CameraBrand.sony,
+                                );
+                              },
+                            ),
+                          ],
                         ],
                       ),
                     ),

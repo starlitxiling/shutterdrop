@@ -19,6 +19,7 @@ class PhotographerCard {
     this.platform = '小红书',
     this.handle = '',
     this.bio = '',
+    this.stampOnWatermarkFrame = false,
   });
 
   final bool enabled;
@@ -26,10 +27,40 @@ class PhotographerCard {
   final String platform;
   final String handle;
   final String bio;
+  final bool stampOnWatermarkFrame;
+
+  bool get isConfigured => displayName.trim().isNotEmpty;
 
   bool get hasVisibleContent =>
       enabled &&
       (displayName.trim().isNotEmpty || handle.trim().isNotEmpty);
+
+  /// Normalized handle without any leading `@` (saved cleanly per v0.5.1 §4.2).
+  String get normalizedHandle {
+    var trimmed = handle.trim();
+    while (trimmed.startsWith('@')) {
+      trimmed = trimmed.substring(1).trim();
+    }
+    return trimmed;
+  }
+
+  /// Display-ready handle always prefixed with a single `@` (empty when blank).
+  String get formattedHandle =>
+      normalizedHandle.isEmpty ? '' : '@$normalizedHandle';
+
+  /// Compact watermark corner credit line (`Photo by 署名 · 平台 @ID`).
+  String get watermarkCreditText {
+    final name = displayName.trim();
+    final handlePart = formattedHandle;
+    final social = [
+      if (platform.trim().isNotEmpty) platform.trim(),
+      if (handlePart.isNotEmpty) handlePart,
+    ].join(' ');
+    if (name.isEmpty && social.isEmpty) return '';
+    if (name.isEmpty) return 'Photo · $social';
+    if (social.isEmpty) return 'Photo by $name';
+    return 'Photo by $name · $social';
+  }
 
   PhotographerCard copyWith({
     bool? enabled,
@@ -37,6 +68,7 @@ class PhotographerCard {
     String? platform,
     String? handle,
     String? bio,
+    bool? stampOnWatermarkFrame,
   }) {
     return PhotographerCard(
       enabled: enabled ?? this.enabled,
@@ -44,6 +76,8 @@ class PhotographerCard {
       platform: platform ?? this.platform,
       handle: handle ?? this.handle,
       bio: bio ?? this.bio,
+      stampOnWatermarkFrame:
+          stampOnWatermarkFrame ?? this.stampOnWatermarkFrame,
     );
   }
 
@@ -51,8 +85,9 @@ class PhotographerCard {
         'enabled': enabled,
         'displayName': displayName,
         'platform': platform,
-        'handle': handle,
+        'handle': normalizedHandle,
         'bio': bio,
+        'stampOnWatermarkFrame': stampOnWatermarkFrame,
       };
 
   factory PhotographerCard.fromJson(Map<String, Object?> map) {
@@ -62,6 +97,7 @@ class PhotographerCard {
       platform: map['platform']?.toString() ?? '小红书',
       handle: map['handle']?.toString() ?? '',
       bio: map['bio']?.toString() ?? '',
+      stampOnWatermarkFrame: map['stampOnWatermarkFrame'] == true,
     );
   }
 }
