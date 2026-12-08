@@ -85,10 +85,11 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.sdColors;
     return Container(
-      decoration: const BoxDecoration(
-        color: ShutterDropColors.surface,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
       ),
       child: SafeArea(
         top: false,
@@ -103,7 +104,7 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
                   width: 36,
                   height: 4,
                   decoration: BoxDecoration(
-                    color: ShutterDropColors.borderStrong,
+                    color: c.borderStrong,
                     borderRadius: BorderRadius.circular(999),
                   ),
                 ),
@@ -111,12 +112,12 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
               const SizedBox(height: 14),
               Row(
                 children: [
-                  const Text(
+                  Text(
                     '检查版本更新',
                     style: TextStyle(
                       fontSize: 17,
                       fontWeight: FontWeight.w700,
-                      color: ShutterDropColors.textPrimary,
+                      color: c.textPrimary,
                     ),
                   ),
                   const Spacer(),
@@ -126,16 +127,16 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
                       vertical: 4,
                     ),
                     decoration: BoxDecoration(
-                      color: ShutterDropColors.surfaceElevated,
+                      color: c.surfaceElevated,
                       borderRadius: BorderRadius.circular(999),
                     ),
                     child: Text(
                       'v$_currentVersion',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: ShutterDropColors.textSecondary,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                        color: c.textSecondary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ),
@@ -143,23 +144,23 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
                   IconButton(
                     tooltip: '关闭',
                     onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(
+                    icon: Icon(
                       Icons.close_rounded,
                       size: 20,
-                      color: ShutterDropColors.textSecondary,
+                      color: c.textSecondary,
                     ),
                   ),
                 ],
               ),
               const SizedBox(height: 12),
               if (_loading)
-                _buildLoadingState()
+                _buildLoadingState(c)
               else if (_error != null)
-                _buildErrorState(_error!)
+                _buildErrorState(c, _error!)
               else if (_info != null && _info!.hasUpdate)
-                _buildUpdateAvailableState(_info!)
+                _buildUpdateAvailableState(c, _info!)
               else
-                _buildUpToDateState(_info),
+                _buildUpToDateState(c, _info),
               if (_actionFeedback != null) ...[
                 const SizedBox(height: 12),
                 Container(
@@ -168,14 +169,14 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
                     vertical: 9,
                   ),
                   decoration: BoxDecoration(
-                    color: ShutterDropColors.surfaceElevated,
+                    color: c.surfaceElevated,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
                     _actionFeedback!,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 12,
-                      color: ShutterDropColors.textSecondary,
+                      color: c.textSecondary,
                     ),
                   ),
                 ),
@@ -187,31 +188,31 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
     );
   }
 
-  Widget _buildLoadingState() {
+  Widget _buildLoadingState(ShutterDropPalette c) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
       decoration: BoxDecoration(
-        color: ShutterDropColors.canvas,
+        color: c.canvas,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: ShutterDropColors.border),
+        border: Border.all(color: c.border),
       ),
-      child: const Row(
+      child: Row(
         children: [
           SizedBox(
             width: 18,
             height: 18,
             child: CircularProgressIndicator(
               strokeWidth: 2,
-              color: ShutterDropColors.ink,
+              color: c.ink,
             ),
           ),
-          SizedBox(width: 12),
+          const SizedBox(width: 12),
           Expanded(
             child: Text(
               '正在检查 GitHub 最新版本…',
               style: TextStyle(
                 fontSize: 14,
-                color: ShutterDropColors.textPrimary,
+                color: c.textPrimary,
               ),
             ),
           ),
@@ -220,7 +221,10 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
     );
   }
 
-  Widget _buildUpdateAvailableState(AppUpdateInfo info) {
+  Widget _buildUpdateAvailableState(
+    ShutterDropPalette c,
+    AppUpdateInfo info,
+  ) {
     final sizeLabel = _formatSize(info.assetSizeBytes);
     final notesPreview = info.releaseNotes.length > 360
         ? '${info.releaseNotes.substring(0, 360)}…'
@@ -232,9 +236,9 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: ShutterDropColors.canvas,
+            color: c.canvas,
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: ShutterDropColors.border),
+            border: Border.all(color: c.border),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -244,8 +248,8 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
                   Container(
                     width: 7,
                     height: 7,
-                    decoration: const BoxDecoration(
-                      color: ShutterDropColors.accent,
+                    decoration: BoxDecoration(
+                      color: c.accent,
                       shape: BoxShape.circle,
                     ),
                   ),
@@ -253,21 +257,21 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
                   Expanded(
                     child: Text(
                       '发现新版本 v${info.latestVersion}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w700,
-                        color: ShutterDropColors.textPrimary,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                        color: c.textPrimary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ),
                   if (sizeLabel.isNotEmpty)
                     Text(
                       sizeLabel,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: ShutterDropColors.textSecondary,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                        color: c.textSecondary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                 ],
@@ -275,10 +279,10 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
               const SizedBox(height: 6),
               Text(
                 '当前版本 v${info.currentVersion} → 最新版本 v${info.latestVersion}',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 12,
-                  color: ShutterDropColors.textSecondary,
-                  fontFeatures: [FontFeature.tabularFigures()],
+                  color: c.textSecondary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
               if (notesPreview.isNotEmpty) ...[
@@ -288,10 +292,10 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
                   child: SingleChildScrollView(
                     child: Text(
                       notesPreview,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 13,
                         height: 1.55,
-                        color: ShutterDropColors.textPrimary,
+                        color: c.textPrimary,
                       ),
                     ),
                   ),
@@ -334,17 +338,17 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
     );
   }
 
-  Widget _buildUpToDateState(AppUpdateInfo? info) {
+  Widget _buildUpToDateState(ShutterDropPalette c, AppUpdateInfo? info) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: ShutterDropColors.successSoft,
+            color: c.successSoft,
             borderRadius: BorderRadius.circular(14),
             border: Border.all(
-              color: ShutterDropColors.success.withValues(alpha: 0.2),
+              color: c.success.withValues(alpha: 0.2),
             ),
           ),
           child: Row(
@@ -352,8 +356,8 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
               Container(
                 width: 7,
                 height: 7,
-                decoration: const BoxDecoration(
-                  color: ShutterDropColors.success,
+                decoration: BoxDecoration(
+                  color: c.success,
                   shape: BoxShape.circle,
                 ),
               ),
@@ -361,11 +365,11 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
               Expanded(
                 child: Text(
                   '当前已是最新版本（v$_currentVersion）',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w600,
-                    color: ShutterDropColors.textPrimary,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                    color: c.textPrimary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
               ),
@@ -388,25 +392,25 @@ class _AppUpdateSheetState extends State<AppUpdateSheet> {
     );
   }
 
-  Widget _buildErrorState(String message) {
+  Widget _buildErrorState(ShutterDropPalette c, String message) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: ShutterDropColors.dangerSoft,
+            color: c.dangerSoft,
             borderRadius: BorderRadius.circular(14),
             border: Border.all(
-              color: ShutterDropColors.danger.withValues(alpha: 0.22),
+              color: c.danger.withValues(alpha: 0.22),
             ),
           ),
           child: Text(
             message,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 13,
               height: 1.5,
-              color: ShutterDropColors.danger,
+              color: c.danger,
             ),
           ),
         ),

@@ -28,7 +28,8 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
     super.dispose();
   }
 
-  InputDecoration _inputDecoration({
+  InputDecoration _inputDecoration(
+    ShutterDropPalette c, {
     required String labelText,
     required String hintText,
     bool alignLabelWithHint = false,
@@ -38,39 +39,40 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
       hintText: hintText,
       alignLabelWithHint: alignLabelWithHint,
       filled: true,
-      fillColor: ShutterDropColors.surfaceElevated,
-      labelStyle: const TextStyle(
+      fillColor: c.surfaceElevated,
+      labelStyle: TextStyle(
         fontSize: 12,
-        color: ShutterDropColors.textSecondary,
+        color: c.textSecondary,
       ),
-      hintStyle: const TextStyle(
+      hintStyle: TextStyle(
         fontSize: 12,
-        color: ShutterDropColors.textMuted,
+        color: c.textMuted,
       ),
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
-        borderSide: const BorderSide(color: ShutterDropColors.border),
+        borderSide: BorderSide(color: c.border),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
-        borderSide: const BorderSide(color: ShutterDropColors.border),
+        borderSide: BorderSide(color: c.border),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
-        borderSide: const BorderSide(color: ShutterDropColors.ink, width: 1.4),
+        borderSide: BorderSide(color: c.ink, width: 1.4),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final c = context.sdColors;
     return AnimatedBuilder(
       animation: widget.filterController,
       builder: (context, _) {
         final err = widget.filterController.lastError;
         return Dialog(
-          backgroundColor: ShutterDropColors.surface,
+          backgroundColor: c.surface,
           surfaceTintColor: Colors.transparent,
           insetPadding: const EdgeInsets.symmetric(
             horizontal: 16,
@@ -78,7 +80,7 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
           ),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(20),
-            side: const BorderSide(color: ShutterDropColors.border),
+            side: BorderSide(color: c.border),
           ),
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(20),
@@ -86,30 +88,29 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Header
                 Row(
                   children: [
                     Container(
                       width: 34,
                       height: 34,
                       decoration: BoxDecoration(
-                        color: ShutterDropColors.accentSoft,
+                        color: c.accentSoft,
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: const Icon(
+                      child: Icon(
                         Icons.palette_outlined,
                         size: 18,
-                        color: ShutterDropColors.accent,
+                        color: c.accent,
                       ),
                     ),
                     const SizedBox(width: 10),
-                    const Expanded(
+                    Expanded(
                       child: Text(
                         '导入滤镜预设',
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w700,
-                          color: ShutterDropColors.textPrimary,
+                          color: c.textPrimary,
                           letterSpacing: -0.2,
                         ),
                       ),
@@ -118,26 +119,24 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                       tooltip: '关闭',
                       onPressed: () => Navigator.of(context).pop(),
                       visualDensity: VisualDensity.compact,
-                      icon: const Icon(
+                      icon: Icon(
                         Icons.close_rounded,
                         size: 20,
-                        color: ShutterDropColors.textSecondary,
+                        color: c.textSecondary,
                       ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 8),
-                const Text(
+                Text(
                   '支持尼康云创 .NP3、Lightroom .xmp 与 Adobe .cube 3D LUT，开启跨品牌校准后可全品牌通用。',
                   style: TextStyle(
                     fontSize: 12.5,
                     height: 1.55,
-                    color: ShutterDropColors.textSecondary,
+                    color: c.textSecondary,
                   ),
                 ),
                 const SizedBox(height: 14),
-
-                // Tactile file picker tile
                 Material(
                   color: Colors.transparent,
                   child: InkWell(
@@ -167,62 +166,58 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                         vertical: 12,
                       ),
                       decoration: BoxDecoration(
-                        color: ShutterDropColors.surfaceElevated,
+                        color: c.surfaceElevated,
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: ShutterDropColors.borderStrong,
-                        ),
+                        border: Border.all(color: c.borderStrong),
                       ),
                       child: Row(
                         children: [
-                          const Icon(
+                          Icon(
                             Icons.folder_open_rounded,
                             size: 18,
-                            color: ShutterDropColors.textPrimary,
+                            color: c.textPrimary,
                           ),
                           const SizedBox(width: 10),
-                          const Expanded(
+                          Expanded(
                             child: Text(
                               '从手机选择 .NP3 / .xmp / .cube 文件',
                               style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
-                                color: ShutterDropColors.textPrimary,
+                                color: c.textPrimary,
                               ),
                             ),
                           ),
                           if (_isBusy)
-                            const SizedBox(
+                            SizedBox(
                               width: 16,
                               height: 16,
                               child: CircularProgressIndicator(
                                 strokeWidth: 2,
-                                color: ShutterDropColors.ink,
+                                color: c.ink,
                               ),
                             )
                           else
-                            const Icon(
+                            Icon(
                               Icons.chevron_right_rounded,
                               size: 18,
-                              color: ShutterDropColors.textMuted,
+                              color: c.textMuted,
                             ),
                         ],
                       ),
                     ),
                   ),
                 ),
-
                 const SizedBox(height: 14),
-                const Text(
+                Text(
                   '快速载入示例预设',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: ShutterDropColors.textSecondary,
+                    color: c.textSecondary,
                   ),
                 ),
                 const SizedBox(height: 8),
-
                 _SamplePresetTile(
                   key: const Key('btn_import_sample_np3'),
                   icon: Icons.wb_sunny_outlined,
@@ -296,31 +291,26 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                     ),
                   ],
                 ),
-
                 const SizedBox(height: 16),
-                const Divider(
-                  height: 1,
-                  thickness: 1,
-                  color: ShutterDropColors.border,
-                ),
+                Divider(height: 1, thickness: 1, color: c.border),
                 const SizedBox(height: 14),
-
-                const Text(
+                Text(
                   '或粘贴 .xmp / .cube 文本内容',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: ShutterDropColors.textSecondary,
+                    color: c.textSecondary,
                   ),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: _nameController,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 13,
-                    color: ShutterDropColors.textPrimary,
+                    color: c.textPrimary,
                   ),
                   decoration: _inputDecoration(
+                    c,
                     labelText: '滤镜名称（留空则读取文件内名称）',
                     hintText: '例如：Fujifilm 胶片模拟',
                   ),
@@ -330,18 +320,18 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                   key: const Key('input_cube_text'),
                   controller: _cubeController,
                   maxLines: 4,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 11.5,
                     fontFamily: 'monospace',
-                    color: ShutterDropColors.textPrimary,
+                    color: c.textPrimary,
                   ),
                   decoration: _inputDecoration(
+                    c,
                     labelText: '.xmp XML 或 .cube LUT 文本',
                     hintText: 'TITLE "My LUT"\nLUT_3D_SIZE 17\n...',
                     alignLabelWithHint: true,
                   ),
                 ),
-
                 if (err != null) ...[
                   const SizedBox(height: 10),
                   Container(
@@ -350,26 +340,26 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                       vertical: 8,
                     ),
                     decoration: BoxDecoration(
-                      color: ShutterDropColors.dangerSoft,
+                      color: c.dangerSoft,
                       borderRadius: BorderRadius.circular(10),
                       border: Border.all(
-                        color: ShutterDropColors.danger.withValues(alpha: 0.25),
+                        color: c.danger.withValues(alpha: 0.25),
                       ),
                     ),
                     child: Row(
                       children: [
-                        const Icon(
+                        Icon(
                           Icons.error_outline_rounded,
                           size: 15,
-                          color: ShutterDropColors.danger,
+                          color: c.danger,
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             err,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12,
-                              color: ShutterDropColors.danger,
+                              color: c.danger,
                             ),
                           ),
                         ),
@@ -377,10 +367,7 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                     ),
                   ),
                 ],
-
                 const SizedBox(height: 18),
-
-                // Strict button hierarchy: secondary outlined cancel + single primary charcoal confirm
                 Row(
                   children: [
                     Expanded(
@@ -456,6 +443,7 @@ class _SamplePresetTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.sdColors;
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -464,18 +452,14 @@ class _SamplePresetTile extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
           decoration: BoxDecoration(
-            color: ShutterDropColors.surface,
+            color: c.surface,
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: ShutterDropColors.border),
+            border: Border.all(color: c.border),
           ),
           child: Row(
             children: [
               if (icon != null) ...[
-                Icon(
-                  icon,
-                  size: 16,
-                  color: ShutterDropColors.textSecondary,
-                ),
+                Icon(icon, size: 16, color: c.textSecondary),
                 const SizedBox(width: 8),
               ],
               Expanded(
@@ -483,10 +467,10 @@ class _SamplePresetTile extends StatelessWidget {
                   title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w500,
-                    color: ShutterDropColors.textPrimary,
+                    color: c.textPrimary,
                   ),
                 ),
               ),
@@ -494,15 +478,15 @@ class _SamplePresetTile extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                 decoration: BoxDecoration(
-                  color: ShutterDropColors.surfaceElevated,
+                  color: c.surfaceElevated,
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: Text(
                   badge,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 10,
                     fontWeight: FontWeight.w600,
-                    color: ShutterDropColors.textSecondary,
+                    color: c.textSecondary,
                   ),
                 ),
               ),

@@ -2,17 +2,12 @@ import 'dart:async';
 
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
-import 'package:shutterdrop_native/shutterdrop_native.dart';
 
-import '../config/app_build_config.dart';
 import '../state/ble_gps_controller.dart';
 import '../state/camera_session_controller.dart';
-import '../state/platform_bridge.dart';
-import '../state/saved_camera_store.dart';
 import '../theme/shutterdrop_theme.dart';
-import 'app_update_sheet.dart';
-import 'ble_gps_screen.dart';
-import 'camera_qr_scan_sheet.dart';
+import 'camera_pairing_sheet.dart';
+import 'widgets/optical_craft_widgets.dart';
 
 class ConnectScreen extends StatefulWidget {
   const ConnectScreen({
@@ -20,37 +15,27 @@ class ConnectScreen extends StatefulWidget {
     required this.controller,
     this.bleController,
     required this.onConnectedGoGallery,
-    required this.onConnectedGoTransfers,
+    this.onConnectedGoTransfers,
     this.onOpenBleCompanion,
+    this.onOpenGuidedPairing,
+    this.activeBrand,
+    this.onBrandRemembered,
   });
 
   final CameraSessionController controller;
   final BleGpsController? bleController;
   final VoidCallback onConnectedGoGallery;
-  final VoidCallback onConnectedGoTransfers;
+  final VoidCallback? onConnectedGoTransfers;
   final VoidCallback? onOpenBleCompanion;
+  final Future<void> Function({CameraBrand? initialBrand})? onOpenGuidedPairing;
+  final CameraBrand? activeBrand;
+  final ValueChanged<CameraBrand>? onBrandRemembered;
 
   @override
   State<ConnectScreen> createState() => _ConnectScreenState();
 }
 
 class _ConnectScreenState extends State<ConnectScreen> {
-  static const List<CameraBrand> _brandOrder = [
-    CameraBrand.nikon,
-    CameraBrand.hasselblad,
-    CameraBrand.sony,
-    CameraBrand.canon,
-    CameraBrand.fujifilm,
-  ];
-
-  CameraBrand _selectedBrand = CameraBrand.nikon;
-  WifiProtocol _wifiProtocol = WifiProtocol.nikonPtpIp;
-  late final TextEditingController _hostController;
-  late final TextEditingController _portController;
-  final _ssidController = TextEditingController();
-  final _passController = TextEditingController();
-  bool _bindOsWifi = false;
-  bool _userCustomizedManualNetwork = false;
   BleGpsController? _fallbackBle;
 
   BleGpsController get _effectiveBle =>
@@ -59,12 +44,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
   @override
   void initState() {
     super.initState();
-    _hostController = TextEditingController(text: _wifiProtocol.defaultHost);
-    _portController = TextEditingController(
-      text: _wifiProtocol.defaultPort.toString(),
-    );
-    _syncFieldsFromSaved(_selectedBrand);
-    widget.controller.savedCameras.addListener(_onSavedCamerasChanged);
+    widget.controller.savedCameras.addListener(_onStateChanged);
     widget.bleController?.addListener(_onBleChanged);
   }
 
@@ -72,11 +52,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
   void didUpdateWidget(covariant ConnectScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller.savedCameras != widget.controller.savedCameras) {
-      oldWidget.controller.savedCameras.removeListener(_onSavedCamerasChanged);
-      widget.controller.savedCameras.addListener(_onSavedCamerasChanged);
-      if (!_userCustomizedManualNetwork) {
-        _syncFieldsFromSaved(_selectedBrand);
-      }
+      oldWidget.controller.savedCameras.removeListener(_onStateChanged);
+      widget.controller.savedCameras.addListener(_onStateChanged);
     }
     if (oldWidget.bleController != widget.bleController) {
       oldWidget.bleController?.removeListener(_onBleChanged);
@@ -86,14 +63,14 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
   @override
   void dispose() {
-    widget.controller.savedCameras.removeListener(_onSavedCamerasChanged);
+    widget.controller.savedCameras.removeListener(_onStateChanged);
     widget.bleController?.removeListener(_onBleChanged);
-    _hostController.dispose();
-    _portController.dispose();
-    _ssidController.dispose();
-    _passController.dispose();
     _fallbackBle?.dispose();
     super.dispose();
+  }
+
+  void _onStateChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onBleChanged() {
@@ -103,7 +80,10 @@ class _ConnectScreenState extends State<ConnectScreen> {
     if (deviceId == null || deviceId.trim().isEmpty) return;
     final deviceName = ble.connectedDeviceName ?? deviceId;
     final inferredBrand =
-        CameraWifiQrParser.inferBrandFromSsid(deviceName) ?? _selectedBrand;
+        CameraWifiQrParser.inferBrandFromSsid(deviceName) ??
+            widget.activeBrand ??
+            CameraBrand.nikon;
+    widget.onBrandRemembered?.call(inferredBrand);
     unawaited(
       widget.controller.rememberBleCompanion(
         brand: inferredBrand,
@@ -113,981 +93,1126 @@ class _ConnectScreenState extends State<ConnectScreen> {
     );
   }
 
-  void _onSavedCamerasChanged() {
-    if (!mounted || _userCustomizedManualNetwork) return;
-    setState(() {
-      _syncFieldsFromSaved(_selectedBrand);
-    });
+  CameraBrand get _resolvedBrand {
+    final cam = widget.controller;
+    if (cam.isConnected && cam.activeBrand != CameraBrand.generic) {
+      return cam.activeBrand;
+    }
+    final requested = widget.activeBrand;
+    if (requested != null && cam.savedCameras.forBrand(requested) != null) {
+      return requested;
+    }
+    return cam.savedCameras.mostRecent?.brand ??
+        requested ??
+        CameraBrand.nikon;
   }
 
-  String _shortBrandName(CameraBrand brand) {
-    return switch (brand) {
-      CameraBrand.nikon => '尼康',
-      CameraBrand.hasselblad => '哈苏',
-      CameraBrand.sony => '索尼',
-      CameraBrand.canon => '佳能',
-      CameraBrand.fujifilm => '富士',
-      CameraBrand.generic => '相机',
-    };
-  }
-
-  WifiProtocol _defaultProtocolForBrand(CameraBrand brand) {
-    return switch (brand) {
-      CameraBrand.nikon => WifiProtocol.nikonPtpIp,
-      CameraBrand.sony => WifiProtocol.sonyHttp,
-      CameraBrand.canon => WifiProtocol.canonCcapi,
-      CameraBrand.fujifilm => WifiProtocol.fujifilmPtpIp,
-      CameraBrand.hasselblad || CameraBrand.generic => WifiProtocol.nikonPtpIp,
-    };
-  }
-
-  void _syncFieldsFromSaved(CameraBrand brand) {
-    final protocol = _defaultProtocolForBrand(brand);
-    final profile = PowerOffWakeupCatalog.forBrand(brand);
-    final saved = widget.controller.savedCameras.forBrand(brand);
-    _wifiProtocol = protocol;
-    _hostController.text =
-        (saved != null && saved.lastGatewayHost.trim().isNotEmpty)
-            ? saved.lastGatewayHost.trim()
-            : profile.defaultGatewayHost;
-    _portController.text = protocol.defaultPort.toString();
-    _ssidController.text = saved?.wifiSsid ?? '';
-    _passController.text = saved?.wifiPassphrase ?? '';
-    _bindOsWifi = saved?.hasWifiCredentials ?? false;
-    _userCustomizedManualNetwork = false;
-  }
-
-  void _selectBrand(CameraBrand brand) {
-    widget.controller.clearStatusError();
-    setState(() {
-      _selectedBrand = brand;
-      _syncFieldsFromSaved(brand);
-    });
-  }
-
-  void _selectProtocol(WifiProtocol protocol) {
-    setState(() {
-      _wifiProtocol = protocol;
-      _hostController.text = protocol.defaultHost;
-      _portController.text = protocol.defaultPort.toString();
-      _userCustomizedManualNetwork = true;
-    });
-  }
+  String _englishBrandTag(CameraBrand brand) => switch (brand) {
+        CameraBrand.nikon => 'NIKON',
+        CameraBrand.hasselblad => 'HASSELBLAD',
+        CameraBrand.sony => 'SONY',
+        CameraBrand.canon => 'CANON',
+        CameraBrand.fujifilm => 'FUJIFILM',
+        CameraBrand.generic => 'CAMERA',
+      };
 
   Future<void> _smartDownloadNow() async {
-    final cam = widget.controller;
-    final ok = await cam.smartDownloadConnect(
-      brand: _selectedBrand,
+    final ok = await widget.controller.smartDownloadConnect(
+      brand: _resolvedBrand,
       ble: _effectiveBle,
-      overrideHost:
-          _userCustomizedManualNetwork ? _hostController.text.trim() : null,
-      overridePort: _userCustomizedManualNetwork
-          ? int.tryParse(_portController.text.trim())
-          : null,
-      overrideSsid: _ssidController.text.trim().isNotEmpty
-          ? _ssidController.text.trim()
-          : null,
-      overridePassphrase:
-          _passController.text.isNotEmpty ? _passController.text : null,
     );
     if (ok && mounted) {
       widget.onConnectedGoGallery();
     }
   }
 
-  Future<void> _connectWifiNow() async {
-    final cam = widget.controller;
-    final port =
-        int.tryParse(_portController.text) ?? _wifiProtocol.defaultPort;
-    final ok = await cam.connectWifi(
-      protocol: _wifiProtocol,
-      host: _hostController.text,
-      port: port,
-      ssid: _ssidController.text,
-      passphrase: _passController.text,
-      bindOsWifi: _bindOsWifi,
-    );
-    if (ok && mounted) {
-      widget.onConnectedGoGallery();
+  Future<void> _openGuidedPairing({CameraBrand? initialBrand}) async {
+    final custom = widget.onOpenGuidedPairing;
+    if (custom != null) {
+      await custom(initialBrand: initialBrand);
+      return;
     }
-  }
-
-  Future<void> _openWifiPanel() async {
-    final opened = await ShutterDropNative.instance.openWifiSettingsPanel();
-    if (!opened && mounted) {
+    final customBle = widget.onOpenBleCompanion;
+    if (customBle != null) {
+      customBle();
+      return;
+    }
+    final pairedBrand = await CameraPairingSheet.show(
+      context,
+      bleController: _effectiveBle,
+      initialBrand: initialBrand ?? _resolvedBrand,
+      startOnBrandSelection: initialBrand == null,
+    );
+    if (pairedBrand != null && mounted) {
+      widget.onBrandRemembered?.call(pairedBrand);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('当前环境无法拉起系统 Wi-Fi 面板，请在系统设置中连接相机热点。'),
-        ),
+        const SnackBar(content: Text('配对成功，现在可点击连接查看照片')),
       );
     }
   }
 
-  Future<void> _openLocalRawFile({bool preferGallery = true}) async {
-    widget.controller.clearStatusError();
-    final item = await widget.controller.openLocalMediaFile(
-      preferGallery: preferGallery,
-    );
-    if (item != null && mounted) {
-      widget.onConnectedGoGallery();
-    }
-  }
-
-  Future<void> _openCameraQrSheet() async {
-    widget.controller.clearStatusError();
-    await CameraQrScanSheet.show(
-      context,
-      controller: widget.controller,
-      initialBrand: _selectedBrand,
-      onConnectedGoGallery: widget.onConnectedGoGallery,
-    );
-  }
-
-  void _openBleCompanionSheet() {
-    final onOpen = widget.onOpenBleCompanion;
-    if (onOpen != null) {
-      onOpen();
+  Future<void> _openBleCompanionOrPairing() async {
+    final customBle = widget.onOpenBleCompanion;
+    if (customBle != null) {
+      customBle();
       return;
     }
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: ShutterDropColors.canvas,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (sheetContext) {
-        return SizedBox(
-          height: MediaQuery.of(sheetContext).size.height * 0.85,
-          child: Column(
-            children: [
-              const SizedBox(height: 10),
-              Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: ShutterDropColors.borderStrong,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 12, 12, 8),
-                child: Row(
-                  children: [
-                    const Text(
-                      '蓝牙伴侣',
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
-                        color: ShutterDropColors.textPrimary,
-                      ),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      onPressed: () => Navigator.of(sheetContext).pop(),
-                      icon: const Icon(Icons.close_rounded),
-                      tooltip: '关闭',
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              Expanded(child: BleGpsScreen(controller: _effectiveBle)),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  void _openPowerOffGuideSheet() {
-    final cam = widget.controller;
-    final brand = _selectedBrand;
-    final profile = PowerOffWakeupCatalog.forBrand(brand);
-    final brandName = _shortBrandName(brand);
-
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: ShutterDropColors.surface,
-      builder: (sheetContext) {
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '$brandName关机唤醒设置引导',
-                  style: const TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                    color: ShutterDropColors.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  profile.featureName,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: ShutterDropColors.cyan,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: ShutterDropColors.canvas,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: ShutterDropColors.border),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        '第一步 · 在相机菜单中开启',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: ShutterDropColors.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        profile.cameraMenuPath,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          height: 1.5,
-                          color: ShutterDropColors.textPrimary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  profile.speedNote,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    height: 1.6,
-                    color: ShutterDropColors.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: ShutterDropColors.surfaceElevated,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: ShutterDropColors.border),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(top: 5),
-                            child: Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                color: profile.isVerifiedHardwareProtocol
-                                    ? ShutterDropColors.success
-                                    : ShutterDropColors.gold,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 7),
-                          Expanded(
-                            child: Text(
-                              profile.isVerifiedHardwareProtocol
-                                  ? 'BLE 协议参考：已收录公开 GATT UUID（部分机身鉴权握手需真机实测校准）'
-                                  : 'BLE 协议参考：待真机抓包校准（可先用系统 Wi-Fi / 热点配网兜底）',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                height: 1.45,
-                                color: ShutterDropColors.textPrimary,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (profile.protocolEvidenceNote.trim().isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        Text(
-                          profile.protocolEvidenceNote,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            height: 1.5,
-                            color: ShutterDropColors.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: ShutterDropColors.accentSoft,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    '电量提示：${profile.batteryNote}',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      height: 1.5,
-                      color: ShutterDropColors.textPrimary,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 18),
-                SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton.icon(
-                    key: const Key('btn_guide_open_ble_pairing'),
-                    onPressed: () {
-                      Navigator.of(sheetContext).pop();
-                      _openBleCompanionSheet();
-                    },
-                    icon: const Icon(Icons.bluetooth_searching_rounded, size: 18),
-                    label: const Text('打开蓝牙配对'),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    key: const Key('btn_ble_wake_connect'),
-                    onPressed: cam.isConnecting
-                        ? null
-                        : () async {
-                            Navigator.of(sheetContext).pop();
-                            final ok = await cam.wakePowerOffCameraAndConnect(
-                              brand: brand,
-                              ble: _effectiveBle,
-                              host: _userCustomizedManualNetwork
-                                  ? _hostController.text
-                                  : '',
-                              port: _userCustomizedManualNetwork
-                                  ? int.tryParse(_portController.text)
-                                  : null,
-                              ssid: _ssidController.text,
-                              passphrase: _passController.text,
-                              simulated: false,
-                            );
-                            if (ok && mounted) {
-                              widget.onConnectedGoGallery();
-                            }
-                          },
-                    child: const Text('BLE 唤醒真机'),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: TextButton(
-                    onPressed: () => Navigator.of(sheetContext).pop(),
-                    child: const Text('关闭'),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  void _openMoreConnectOptionsSheet() {
-    const simEntries = [
-      (
-        brand: CameraBrand.hasselblad,
-        title: '哈苏 X2D 100C',
-        subtitle: '内置 1TB SSD + CFexpress · .3FR / .FFF',
-      ),
-      (
-        brand: CameraBrand.sony,
-        title: '索尼 α7R V',
-        subtitle: '高速无线 + CFexpress · .ARW / .HIF',
-      ),
-      (
-        brand: CameraBrand.nikon,
-        title: '尼康 Z5',
-        subtitle: '双 SD 卡槽 + 蓝牙定位 · .NEF / .MOV',
-      ),
-      (
-        brand: CameraBrand.canon,
-        title: '佳能 EOS R5',
-        subtitle: '双卡槽无线直连 · .CR3 / .MP4',
-      ),
-      (
-        brand: CameraBrand.fujifilm,
-        title: '富士 X-T5',
-        subtitle: '双卡槽胶片直出 · .RAF / .JPG',
-      ),
-    ];
-
-    unawaited(widget.controller.refreshLocalIpAddress());
-
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: ShutterDropColors.canvas,
-      builder: (sheetContext) {
-        return AnimatedBuilder(
-          animation: widget.controller,
-          builder: (context, _) {
-            return StatefulBuilder(
-              builder: (context, setSheetState) {
-            final cam = widget.controller;
-            final ip = cam.localIpAddress ?? '本机局域网 IP';
-            final saved = cam.savedCameras.forBrand(_selectedBrand);
-
-            return Padding(
-              padding: EdgeInsets.fromLTRB(
-                16,
-                4,
-                16,
-                MediaQuery.of(sheetContext).viewInsets.bottom + 24,
-              ),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: Row(
-                        children: [
-                          const Expanded(
-                            child: Text(
-                              '高级设置与更多方式',
-                              style: TextStyle(
-                                fontSize: 17,
-                                fontWeight: FontWeight.w700,
-                                color: ShutterDropColors.textPrimary,
-                              ),
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: '关闭',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: () => Navigator.of(sheetContext).pop(),
-                            icon: const Icon(
-                              Icons.close_rounded,
-                              size: 20,
-                              color: ShutterDropColors.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-
-                    // Section A: Manual IP / Protocol / Wi-Fi Hotspot
-                    Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(18),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              '手动 Wi-Fi / 协议配置',
-                              style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700,
-                                color: ShutterDropColors.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            const Text(
-                              '一般无需修改；仅在自定义局域网、静态 IP 或手动指定热点密码时使用。',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                height: 1.5,
-                                color: ShutterDropColors.textSecondary,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: WifiProtocol.values.map((p) {
-                                return ChoiceChip(
-                                  label: Text(p.label),
-                                  selected: _wifiProtocol == p,
-                                  onSelected: (_) {
-                                    _selectProtocol(p);
-                                    setSheetState(() {});
-                                  },
-                                );
-                              }).toList(growable: false),
-                            ),
-                            const SizedBox(height: 12),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: TextField(
-                                    controller: _hostController,
-                                    onChanged: (_) =>
-                                        _userCustomizedManualNetwork = true,
-                                    decoration: const InputDecoration(
-                                      labelText: '相机 IP 地址',
-                                    ),
-                                    style: const TextStyle(
-                                      fontFeatures: [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                SizedBox(
-                                  width: 104,
-                                  child: TextField(
-                                    controller: _portController,
-                                    keyboardType: TextInputType.number,
-                                    onChanged: (_) =>
-                                        _userCustomizedManualNetwork = true,
-                                    decoration: const InputDecoration(
-                                      labelText: '端口',
-                                    ),
-                                    style: const TextStyle(
-                                      fontFeatures: [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            SwitchListTile.adaptive(
-                              contentPadding: EdgeInsets.zero,
-                              value: _bindOsWifi,
-                              onChanged: (v) {
-                                setState(() => _bindOsWifi = v);
-                                setSheetState(() {});
-                              },
-                              title: const Text(
-                                '连接时自动绑定相机热点',
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              subtitle: const Text(
-                                '指定 SSID 与密码，避免系统切回蜂窝网络',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: ShutterDropColors.textSecondary,
-                                ),
-                              ),
-                            ),
-                            if (_bindOsWifi) ...[
-                              const SizedBox(height: 6),
-                              TextField(
-                                controller: _ssidController,
-                                onChanged: (_) =>
-                                    _userCustomizedManualNetwork = true,
-                                decoration: const InputDecoration(
-                                  labelText: '相机 Wi-Fi 名称 (SSID)',
-                                ),
-                              ),
-                              const SizedBox(height: 10),
-                              TextField(
-                                controller: _passController,
-                                obscureText: true,
-                                onChanged: (_) =>
-                                    _userCustomizedManualNetwork = true,
-                                decoration: const InputDecoration(
-                                  labelText: 'Wi-Fi 密码',
-                                ),
-                              ),
-                            ],
-                            const SizedBox(height: 14),
-                            SizedBox(
-                              width: double.infinity,
-                              child: FilledButton(
-                                key: const Key('btn_manual_wifi_connect'),
-                                onPressed: cam.isConnecting
-                                    ? null
-                                    : () {
-                                        Navigator.of(sheetContext).pop();
-                                        _connectWifiNow();
-                                      },
-                                child: const Text('使用此配置连接'),
-                              ),
-                            ),
-                            if (saved != null) ...[
-                              const SizedBox(height: 6),
-                              Center(
-                                child: TextButton(
-                                  onPressed: () async {
-                                    await cam.savedCameras
-                                        .removeBrand(_selectedBrand);
-                                    if (!mounted) return;
-                                    setState(
-                                      () => _syncFieldsFromSaved(_selectedBrand),
-                                    );
-                                    setSheetState(() {});
-                                  },
-                                  child: Text(
-                                    '清除已记住的${_shortBrandName(_selectedBrand)}热点',
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-
-                    // Section B: FTP Push Receiver
-                    Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(18),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'FTP 拍完自动传图',
-                              style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700,
-                                color: ShutterDropColors.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            const Text(
-                              '适合棚拍与活动现场：相机填好接收地址后，每按一次快门自动入库。',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                height: 1.5,
-                                color: ShutterDropColors.textSecondary,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: ShutterDropColors.canvas,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: ShutterDropColors.border,
-                                ),
-                              ),
-                              child: Column(
-                                children: [
-                                  _KeyValueLine(
-                                    label: '接收地址',
-                                    value: '$ip:2121',
-                                  ),
-                                  const SizedBox(height: 5),
-                                  const _KeyValueLine(
-                                    label: '账号',
-                                    value: 'shutter',
-                                  ),
-                                  const SizedBox(height: 5),
-                                  const _KeyValueLine(
-                                    label: '密码',
-                                    value: 'drop',
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            SizedBox(
-                              width: double.infinity,
-                              child: OutlinedButton.icon(
-                                key: const Key('btn_start_ftp_receiver'),
-                                onPressed: cam.isConnecting
-                                    ? null
-                                    : () async {
-                                        Navigator.of(sheetContext).pop();
-                                        final ok = await cam.startFtpReceiver();
-                                        if (ok && mounted) {
-                                          widget.onConnectedGoTransfers();
-                                        }
-                                      },
-                                icon: const Icon(
-                                  Icons.wifi_tethering_rounded,
-                                  size: 18,
-                                ),
-                                label: const Text('开启 FTP 接收'),
-                              ),
-                            ),
-                            if (AppBuildConfig.enableDemoSim) ...[
-                              const SizedBox(height: 8),
-                              SizedBox(
-                                width: double.infinity,
-                                child: OutlinedButton.icon(
-                                  key: const Key('btn_sim_sony_ftp_push'),
-                                  onPressed: cam.isConnecting
-                                      ? null
-                                      : () async {
-                                          Navigator.of(sheetContext).pop();
-                                          await cam.simulateFtpPush(
-                                            senderBrand: CameraBrand.sony,
-                                          );
-                                          if (mounted) {
-                                            widget.onConnectedGoTransfers();
-                                          }
-                                        },
-                                  icon: const Icon(
-                                    Icons.upload_file_rounded,
-                                    size: 18,
-                                  ),
-                                  label: const Text('模拟索尼推图'),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-
-                    // Section C: 5-Brand Offline Virtual Cameras (Demo builds only)
-                    if (AppBuildConfig.enableDemoSim) ...[
-                      const SizedBox(height: 12),
-                      Card(
-                        clipBehavior: Clip.antiAlias,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Padding(
-                              padding: EdgeInsets.fromLTRB(18, 16, 18, 8),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    '五品牌离线虚拟相机',
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w700,
-                                      color: ShutterDropColors.textPrimary,
-                                    ),
-                                  ),
-                                  SizedBox(height: 3),
-                                  Text(
-                                    '身边没带相机也能完整体验选片、滤镜调色、水印导出与面对面送图。',
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      height: 1.5,
-                                      color: ShutterDropColors.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const Divider(height: 1),
-                            for (var i = 0; i < simEntries.length; i++) ...[
-                              if (i > 0) const Divider(height: 1, indent: 36),
-                              _SimulatorRow(
-                                key: Key('btn_sim_${simEntries[i].brand.name}'),
-                                dotColor: ShutterDropColors.forBrand(
-                                  simEntries[i].brand,
-                                ),
-                                title: simEntries[i].title,
-                                subtitle: simEntries[i].subtitle,
-                                enabled: !cam.isConnecting,
-                                onTap: () async {
-                                  Navigator.of(sheetContext).pop();
-                                  final ok = await cam.connectBrandSimulator(
-                                    simEntries[i].brand,
-                                  );
-                                  if (ok && mounted) {
-                                    widget.onConnectedGoGallery();
-                                  }
-                                },
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            );
-              },
-            );
-          },
-        );
-      },
-    );
-  }
-
-  void _openUpdateSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: false,
-      backgroundColor: Colors.transparent,
-      builder: (_) => const AppUpdateSheet(),
-    );
+    await _openGuidedPairing();
   }
 
   @override
   Widget build(BuildContext context) {
+    final c = context.sdColors;
     final cam = widget.controller;
     final ble = widget.bleController;
-    final saved = cam.savedCameras.forBrand(_selectedBrand);
+    final brand = _resolvedBrand;
+    final saved =
+        cam.savedCameras.forBrand(brand) ?? cam.savedCameras.mostRecent;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 32),
+    if (cam.isConnected) {
+      return _buildConnectedBody(c, cam, brand);
+    }
+
+    final hasBleSaved = saved != null && saved.hasBleDevice;
+    final hasWifiSaved = saved != null && saved.hasWifiCredentials;
+    final isBleActive = ble?.isConnected == true;
+    final isPaired = hasBleSaved || hasWifiSaved || isBleActive;
+
+    final rawName = (ble?.connectedDeviceName?.isNotEmpty == true)
+        ? ble!.connectedDeviceName!
+        : (saved?.bleDeviceName?.isNotEmpty == true)
+            ? saved!.bleDeviceName!
+            : (saved?.wifiSsid.isNotEmpty == true)
+                ? saved!.wifiSsid
+                : _englishBrandTag(brand);
+    final cameraDisplayName = formatCleanCameraModel(rawName, brand);
+
+    final heroAsset = isPaired
+        ? WildlightAssets.alpenglow
+        : (c.isDark ? WildlightAssets.aurora : WildlightAssets.cloudSea);
+
+    return Stack(
+      fit: StackFit.expand,
       children: [
-        if (cam.vpnHijackDetected)
-          _buildVpnHijackCard(cam)
-        else if (cam.statusError != null)
-          _buildErrorBanner(cam),
-
-        if (cam.isConnecting)
-          const Padding(
-            padding: EdgeInsets.only(bottom: 12),
-            child: ClipRRect(
-              borderRadius: BorderRadius.all(Radius.circular(999)),
-              child: LinearProgressIndicator(
-                minHeight: 3,
-                backgroundColor: ShutterDropColors.surfaceElevated,
-                color: ShutterDropColors.ink,
-              ),
+        Image.asset(
+          heroAsset,
+          fit: BoxFit.cover,
+          alignment: const Alignment(0.15, 0.0),
+        ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.34, 0.56, 0.80, 1.0],
+              colors: [
+                const Color(0x960A141E),
+                const Color(0x160A141E),
+                Colors.transparent,
+                const Color(0x66161108),
+                c.isDark
+                    ? const Color(0xEB0C0E0B)
+                    : const Color(0xAA0E0C06),
+              ],
             ),
           ),
-
-        // 1. Top Connected Card (only when connected)
-        if (cam.isConnected) ...[
-          _buildConnectedCard(cam),
-          const SizedBox(height: 16),
-        ],
-
-        // 2. Hero Card ("我的相机" + ONE primary "下载照片" CTA)
-        _buildHeroCameraCard(cam, ble, saved),
-        const SizedBox(height: 20),
-
-        // 3. Quiet Utility List Card ("连接助手")
-        const _SectionLabel(title: '连接助手'),
-        const SizedBox(height: 10),
-        Card(
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            children: [
-              _HelperActionRow(
-                key: const Key('row_camera_qr_connect'),
-                icon: Icons.qr_code_2_rounded,
-                title: '相机二维码 / 热点配网',
-                subtitle: '用系统相机扫码连热点，或粘贴/输入相机 Wi-Fi 信息',
-                onTap: _openCameraQrSheet,
-              ),
-              const Divider(height: 1, indent: 56),
-              _HelperActionRow(
-                key: const Key('row_open_local_raw'),
-                icon: Icons.photo_library_outlined,
-                title: '打开系统相册选原片',
-                subtitle: '从系统相册挑选原图 / RAW（支持 EXIF 与定位元数据）',
-                onTap: () => _openLocalRawFile(preferGallery: true),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(54, 0, 16, 10),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    key: const Key('btn_connect_open_local_raw_files'),
-                    onPressed: cam.isConnecting
-                        ? null
-                        : () => _openLocalRawFile(preferGallery: false),
-                    style: TextButton.styleFrom(
-                      foregroundColor: ShutterDropColors.textSecondary,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
+        ),
+        SafeArea(
+          bottom: false,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              return SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 92),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight: constraints.maxHeight - 102 > 0
+                        ? constraints.maxHeight - 102
+                        : 0,
+                  ),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (cam.vpnHijackDetected)
+                            _buildVpnHijackCard(c, cam)
+                          else if (cam.statusError != null)
+                            _buildErrorBanner(c, cam),
+                          if (cam.isConnecting)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(999),
+                                child: LinearProgressIndicator(
+                                  minHeight: 3,
+                                  backgroundColor: const Color(0x33FFFFFF),
+                                  color: c.isDark
+                                      ? ShutterDropPalette.ember
+                                      : ShutterDropPalette.amber,
+                                ),
+                              ),
+                            ),
+                          _buildWildlightAtmosphericHero(
+                            c: c,
+                            isPaired: isPaired,
+                            cameraDisplayName: cameraDisplayName,
+                          ),
+                        ],
                       ),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      textStyle: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    icon: const Icon(Icons.folder_open_rounded, size: 14),
-                    label: const Text('从文件管理选 RAW（浏览 Download/ 等目录）'),
+                      const SizedBox(height: 18),
+                      if (!isPaired)
+                        _buildUnpairedWildlightCard(c, cam)
+                      else
+                        _buildPairedWildlightStack(
+                          c,
+                          cam,
+                          brand,
+                          cameraDisplayName,
+                        ),
+                    ],
                   ),
                 ),
-              ),
-              const Divider(height: 1, indent: 56),
-              _HelperActionRow(
-                key: const Key('row_open_wifi_panel'),
-                icon: Icons.wifi_rounded,
-                title: '打开系统 Wi-Fi 面板',
-                subtitle: '快速切换至相机热点，无需离开应用',
-                onTap: _openWifiPanel,
-              ),
-              const Divider(height: 1, indent: 56),
-              _HelperActionRow(
-                key: const Key('row_power_off_guide'),
-                icon: Icons.bluetooth_searching_rounded,
-                title: '关机唤醒设置引导',
-                subtitle: '${_shortBrandName(_selectedBrand)}包内蓝牙唤醒步骤与真机唤醒',
-                onTap: _openPowerOffGuideSheet,
-              ),
-              const Divider(height: 1, indent: 56),
-              _HelperActionRow(
-                key: const Key('row_more_connect_options'),
-                icon: Icons.tune_rounded,
-                title: '高级设置与更多方式',
-                subtitle: AppBuildConfig.enableDemoSim
-                    ? '手动 IP 协议、FTP 拍完即传与虚拟相机'
-                    : '手动 IP 协议配置与 FTP 拍完即传',
-                onTap: _openMoreConnectOptionsSheet,
-              ),
-              const Divider(height: 1, indent: 56),
-              _HelperActionRow(
-                key: const Key('row_check_update'),
-                icon: Icons.system_update_alt_rounded,
-                title: '检查版本更新',
-                subtitle: '当前 v${AppBuildConfig.appVersion} · 检测 GitHub 新安装包',
-                onTap: _openUpdateSheet,
-              ),
-            ],
+              );
+            },
           ),
         ),
       ],
     );
   }
 
-  Widget _buildVpnHijackCard(CameraSessionController cam) {
+  Widget _buildWildlightAtmosphericHero({
+    required ShutterDropPalette c,
+    required bool isPaired,
+    required String cameraDisplayName,
+  }) {
+    final eyebrowText = c.isDark
+        ? (isPaired ? 'VOLCANIC DARKROOM · 待机唤醒' : 'WILDLIGHT · 极光与火山暗房')
+        : (isPaired ? 'GOLDEN HOUR · 云海待命' : 'WILDLIGHT · 晨雾自然光');
+    final headline = isPaired
+        ? '$cameraDisplayName\n已进入野外待命'
+        : '云海之上，\n等你按下快门';
+    final subcopy = isPaired
+        ? '相机哪怕处于关机待机，点一下即刻唤醒直连取景与原片回传。'
+        : '连上你的相机，每一张风光与故事拍完即刻回到手机。';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(6, 12, 6, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 18,
+                height: 1.2,
+                color: ShutterDropPalette.honey,
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  eyebrowText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.5,
+                    color: ShutterDropPalette.honey,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            headline,
+            style: const TextStyle(
+              fontSize: 31,
+              height: 1.22,
+              fontWeight: FontWeight.w900,
+              letterSpacing: 0.4,
+              color: Color(0xFFFFFDF8),
+              fontFamilyFallback: ShutterDropPalette.serifFontFallback,
+              shadows: [
+                Shadow(
+                  color: Color(0x66000000),
+                  blurRadius: 16,
+                  offset: Offset(0, 2),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            subcopy,
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.55,
+              color: Color(0xE8FFF9EF),
+              shadows: [
+                Shadow(
+                  color: Color(0x66000000),
+                  blurRadius: 10,
+                  offset: Offset(0, 1),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              _HeroAtmospherePill(
+                icon: Icons.auto_awesome_outlined,
+                iconColor: ShutterDropPalette.honey,
+                label: '45 款胶片配方',
+              ),
+              const _HeroAtmospherePill(
+                icon: Icons.wifi_tethering_rounded,
+                iconColor: Color(0xFF8FE0A6),
+                label: 'Wi-Fi / 蓝牙直连无云端',
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUnpairedWildlightCard(
+    ShutterDropPalette c,
+    CameraSessionController cam,
+  ) {
+    final glassDark = c.isDark;
+    final cardTitleColor = glassDark ? const Color(0xFFF2ECDF) : c.textPrimary;
+    final cardSubColor = glassDark ? const Color(0xBBA9AB9C) : c.textSecondary;
+    final ghostColor =
+        glassDark ? ShutterDropPalette.honey : ShutterDropPalette.mossDeep;
+
+    return Container(
+      key: const Key('card_my_camera_hero'),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x4D140E04),
+            blurRadius: 28,
+            offset: Offset(0, 12),
+          ),
+        ],
+      ),
+      child: WildlightGlassBox(
+        isDarkGlass: glassDark,
+        borderRadius: 24,
+        backgroundColor:
+            glassDark ? const Color(0xC2131712) : const Color(0xDEFFFCF4),
+        borderColor:
+            glassDark ? const Color(0x28F2ECDF) : const Color(0x99FFFFFF),
+        padding: const EdgeInsets.fromLTRB(18, 18, 18, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: glassDark
+                          ? const [Color(0xFFFF8A4C), Color(0xFFF25A1C)]
+                          : const [Color(0xFFFFCF7A), Color(0xFFF08A24)],
+                    ),
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: [
+                      BoxShadow(
+                        color: glassDark
+                            ? const Color(0x4DFF6A2C)
+                            : const Color(0x55F08A24),
+                        blurRadius: 14,
+                        offset: const Offset(0, 5),
+                      ),
+                    ],
+                  ),
+                  child: Icon(
+                    Icons.photo_camera_outlined,
+                    size: 26,
+                    color: glassDark
+                        ? const Color(0xFF1D0700)
+                        : const Color(0xFF2A1604),
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '连接你的相机',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w800,
+                          color: cardTitleColor,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '首次配对约 30 秒，之后开机自动连上',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: cardSubColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            SizedBox(
+              width: double.infinity,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  children: [
+                    for (var i = 0; i < 5; i++) ...[
+                      if (i > 0) const SizedBox(width: 12),
+                      Text(
+                        const [
+                          'NIKON',
+                          'SONY',
+                          'CANON',
+                          'FUJIFILM',
+                          'HASSELBLAD',
+                        ][i],
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.0,
+                          color: cardSubColor.withValues(alpha: 0.85),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            WildlightGradientButton(
+              key: const Key('btn_guided_pair_camera'),
+              label: '添加相机',
+              icon: const Icon(Icons.add_rounded),
+              tone: glassDark
+                  ? WildlightButtonTone.ember
+                  : WildlightButtonTone.amber,
+              height: 48,
+              onPressed: cam.isConnecting ? null : () => _openGuidedPairing(),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Flexible(
+                  child: TextButton.icon(
+                    key: const Key('btn_smart_download_photos'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: cardSubColor,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 6,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: cam.isConnecting ? null : _smartDownloadNow,
+                    icon: const Icon(Icons.wifi_tethering_rounded, size: 15),
+                    label: Text(
+                      cam.isConnecting ? '正在连接…' : '热点直连',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: ghostColor,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 6,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: widget.onConnectedGoGallery,
+                    child: const Text(
+                      '先逛逛 45 款配方 ›',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPairedWildlightStack(
+    ShutterDropPalette c,
+    CameraSessionController cam,
+    CameraBrand brand,
+    String cameraDisplayName,
+  ) {
+    final liveProgress = cam.isConnecting ? cam.smartConnectStepMessage : null;
+    final glassDark = c.isDark;
+    final cardTitleColor = glassDark ? const Color(0xFFF2ECDF) : c.textPrimary;
+    final cardSubColor = glassDark ? const Color(0xBBA9AB9C) : c.textSecondary;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          key: const Key('card_my_camera_hero'),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x4D140E04),
+                blurRadius: 28,
+                offset: Offset(0, 12),
+              ),
+            ],
+          ),
+          child: WildlightGlassBox(
+            isDarkGlass: glassDark,
+            borderRadius: 24,
+            backgroundColor:
+                glassDark ? const Color(0xC8131712) : const Color(0xE0FFFCF4),
+            borderColor:
+                glassDark ? const Color(0x2AF2ECDF) : const Color(0x99FFFFFF),
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: glassDark
+                            ? const Color(0x24FF6A2C)
+                            : const Color(0x2AF4A23A),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: c.success,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '${_englishBrandTag(brand)} · BLE READY',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 1.1,
+                              color: cardTitleColor,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Spacer(),
+                    Text(
+                      '关机直连就绪',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: cardSubColor,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  cameraDisplayName,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 23,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.4,
+                    color: cardTitleColor,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  liveProgress ?? '开机或关机状态下，轻点下方即可自动唤醒并加载相册。',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    color: cardSubColor,
+                  ),
+                ),
+                if (cam.lastSleepNotice != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    key: const Key('banner_sleep_notice'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: c.accentSoft,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: c.accent.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.bedtime_outlined,
+                          size: 16,
+                          color: c.accent,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            cam.lastSleepNotice!,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: cardTitleColor,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                WildlightGradientButton(
+                  key: const Key('btn_smart_download_photos'),
+                  label: cam.isConnecting ? '正在连接相机…' : '连接并查看照片',
+                  icon: const Icon(Icons.photo_library_outlined),
+                  tone: glassDark
+                      ? WildlightButtonTone.ember
+                      : WildlightButtonTone.moss,
+                  height: 48,
+                  onPressed: cam.isConnecting ? null : _smartDownloadNow,
+                ),
+                if (cam.isConnecting) ...[
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    key: const Key('btn_cancel_connect'),
+                    onPressed: cam.cancelSmartConnect,
+                    icon: const Icon(Icons.close_rounded, size: 17),
+                    label: const Text('取消连接'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (!cam.isConnecting) ...[
+          const SizedBox(height: 10),
+          WildlightGlassBox(
+            isDarkGlass: glassDark,
+            borderRadius: 16,
+            backgroundColor:
+                glassDark ? const Color(0x9E131712) : const Color(0xCCFFFCF4),
+            borderColor:
+                glassDark ? const Color(0x22F2ECDF) : const Color(0x88FFFFFF),
+            child: InkWell(
+              key: const Key('row_hero_ble_pairing'),
+              onTap: _openBleCompanionOrPairing,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.swap_horiz_rounded,
+                      size: 18,
+                      color: cardSubColor,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '添加或更换相机',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: cardTitleColor,
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: cardSubColor,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildConnectedBody(
+    ShutterDropPalette c,
+    CameraSessionController cam,
+    CameraBrand brand,
+  ) {
+    final loadedCount = cam.filteredMedia.length;
+    final photoCountLabel = '$loadedCount${cam.hasMoreMedia ? '+' : ''} 张';
+    final cleanModel = formatCleanCameraModel(cam.cameraModel, brand);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: c.isDark
+            ? const RadialGradient(
+                center: Alignment(0.0, -0.7),
+                radius: 1.0,
+                colors: [Color(0xFF2A1A10), Color(0xFF0C0E0B)],
+              )
+            : const LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0xFFF6E4C3), Color(0xFFEFE9DC)],
+              ),
+      ),
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 96),
+        children: [
+          if (cam.vpnHijackDetected)
+            _buildVpnHijackCard(c, cam)
+          else if (cam.statusError != null)
+            _buildErrorBanner(c, cam),
+
+          // Live Optical Viewfinder Card (Wildlight s02)
+          Container(
+            key: const Key('card_my_camera_hero'),
+            height: 270,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(24),
+              boxShadow: [
+                BoxShadow(
+                  color: c.isDark
+                      ? const Color(0x88000000)
+                      : const Color(0x30142B20),
+                  blurRadius: 24,
+                  offset: const Offset(0, 10),
+                ),
+              ],
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Image.asset(
+                  WildlightAssets.alpenglow,
+                  fit: BoxFit.cover,
+                  alignment: const Alignment(0.24, 0.0),
+                ),
+                // Rule-of-thirds gridlines & center honey focus bracket
+                IgnorePointer(
+                  child: CustomPaint(
+                    painter: _LiveViewfinderOverlayPainter(
+                      reticleColor: ShutterDropPalette.honey,
+                    ),
+                  ),
+                ),
+                // Top LIVE / RAW+JPEG pills
+                Positioned(
+                  top: 12,
+                  left: 12,
+                  right: 12,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0x73000000),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 7,
+                              height: 7,
+                              decoration: const BoxDecoration(
+                                color: ShutterDropPalette.ember,
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: ShutterDropPalette.ember,
+                                    blurRadius: 6,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              cam.isPowerOffSession ? '关机直连 · LIVE' : 'LIVE',
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.8,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0x73000000),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '${cam.storages.length} 卡槽 · $photoCountLabel',
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                // Bottom histogram + model readout
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(14, 24, 14, 12),
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Colors.transparent, Color(0xAA000000)],
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Container(
+                          width: 92,
+                          height: 36,
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: const Color(0x5E000000),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: CustomPaint(
+                            painter: _MiniHistogramPainter(),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Text(
+                                cleanModel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.white,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'AF-C · 水平 0.0° · ${_englishBrandTag(cam.activeBrand)}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: ShutterDropPalette.honey,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 12),
+
+          // 4-cell precision camera strip
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+            decoration: BoxDecoration(
+              color: c.surface,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: c.border),
+            ),
+            child: Row(
+              children: [
+                _EditorialSpecItem(
+                  label: '机身型号',
+                  value: cleanModel,
+                  dotColor: c.success,
+                  color: c,
+                ),
+                _EditorialSpecDivider(color: c.border),
+                _EditorialSpecItem(
+                  label: '存储介质',
+                  value: '${cam.storages.length} 张卡',
+                  dotColor: c.accent,
+                  color: c,
+                ),
+                _EditorialSpecDivider(color: c.border),
+                _EditorialSpecItem(
+                  label: '胶卷照片',
+                  value: photoCountLabel,
+                  dotColor: c.gold,
+                  color: c,
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 14),
+
+          // Primary CTA + Sleep / Disconnect controls
+          WildlightGradientButton(
+            label: '去看照片',
+            icon: const Icon(Icons.photo_library_rounded),
+            tone: c.isDark
+                ? WildlightButtonTone.ember
+                : WildlightButtonTone.moss,
+            height: 50,
+            onPressed: widget.onConnectedGoGallery,
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              if (cam.isPowerOffSession) ...[
+                Expanded(
+                  child: OutlinedButton.icon(
+                    key: const Key('btn_remote_sleep'),
+                    onPressed: () => cam.sleepBackAndDisconnect(
+                      ble: widget.bleController,
+                    ),
+                    icon: const Icon(Icons.bedtime_outlined, size: 17),
+                    label: const Text('远程休眠'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                TextButton(
+                  onPressed: cam.disconnect,
+                  child: const Text('断开'),
+                ),
+              ] else
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: cam.disconnect,
+                    child: const Text('断开连接'),
+                  ),
+                ),
+            ],
+          ),
+
+          const SizedBox(height: 14),
+          _buildConnectedTelemetryCard(c, cam),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConnectedTelemetryCard(
+    ShutterDropPalette c,
+    CameraSessionController cam,
+  ) {
+    final storages = cam.storages;
+    return TactileSurfaceCard(
+      radius: 18,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+            child: Text(
+              'STORAGE & ROLL TELEMETRY',
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.5,
+                color: c.textMuted,
+              ),
+            ),
+          ),
+          if (storages.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Text(
+                '已就绪，点击上方进入相册浏览原片。',
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+            )
+          else
+            for (var i = 0; i < storages.length; i++)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.surfaceElevated,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: c.border, width: 1),
+                      ),
+                      child: Text(
+                        'CARD ${i + 1}',
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                          color: c.textSecondary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        storages[i].label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: c.success,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          const Divider(height: 1),
+          InkWell(
+            onTap: widget.onConnectedGoGallery,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '精选 ${cam.pickedCount}  ·  已导入 ${cam.completedTransferCount}',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '浏览胶卷',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: c.accent,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    Icons.arrow_forward_rounded,
+                    size: 15,
+                    color: c.accent,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVpnHijackCard(
+    ShutterDropPalette c,
+    CameraSessionController cam,
+  ) {
     return Container(
       key: const Key('card_vpn_hijack_diagnostic'),
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: ShutterDropColors.surface,
-        borderRadius: BorderRadius.circular(14),
+        color: c.surface,
+        borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: ShutterDropColors.danger.withValues(alpha: 0.30),
+          color: c.danger.withValues(alpha: 0.35),
         ),
-        boxShadow: const [
+        boxShadow: [
           BoxShadow(
-            color: Color(0x0A1E1D1B),
+            color: c.shadowColor,
             blurRadius: 12,
-            offset: Offset(0, 3),
+            offset: const Offset(0, 4),
           ),
         ],
       ),
@@ -1099,19 +1224,19 @@ class _ConnectScreenState extends State<ConnectScreen> {
               Container(
                 width: 6,
                 height: 6,
-                decoration: const BoxDecoration(
-                  color: ShutterDropColors.danger,
+                decoration: BoxDecoration(
+                  color: c.danger,
                   shape: BoxShape.circle,
                 ),
               ),
               const SizedBox(width: 8),
-              const Expanded(
+              Expanded(
                 child: Text(
-                  'VPN / 代理正在拦截相机内网连接',
+                  '代理 / VPN 拦截了相机连接',
                   style: TextStyle(
                     fontSize: 14.5,
                     fontWeight: FontWeight.w700,
-                    color: ShutterDropColors.textPrimary,
+                    color: c.textPrimary,
                   ),
                 ),
               ),
@@ -1119,30 +1244,21 @@ class _ConnectScreenState extends State<ConnectScreen> {
                 tooltip: '收起提示',
                 visualDensity: VisualDensity.compact,
                 onPressed: cam.clearStatusError,
-                icon: const Icon(
+                icon: Icon(
                   Icons.close_rounded,
                   size: 16,
-                  color: ShutterDropColors.textSecondary,
+                  color: c.textSecondary,
                 ),
               ),
             ],
           ),
           const SizedBox(height: 6),
-          const Text(
-            '检测到手机 VPN（如 FlClash）开启了全局路由，相机 192.168.x.x 内网握手在 500ms 内被立即重置。请在 FlClash「访问控制 / 分应用代理」中排除 ShutterDrop，或暂时关闭 VPN 后重试。',
+          Text(
+            '请暂时关闭代理，或在代理（如 FlClash）里打开「绕过局域网」，也可以把 ShutterDrop 加入绕过列表后点重试。',
             style: TextStyle(
               fontSize: 12.5,
               height: 1.55,
-              color: ShutterDropColors.textSecondary,
-            ),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            '备选方案：也可直接用 USB-C 数据线直连相机，不受 VPN 路由影响。',
-            style: TextStyle(
-              fontSize: 12,
-              height: 1.45,
-              color: ShutterDropColors.textMuted,
+              color: c.textSecondary,
             ),
           ),
           const SizedBox(height: 12),
@@ -1155,18 +1271,18 @@ class _ConnectScreenState extends State<ConnectScreen> {
                   if (!opened && mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(
-                        content: Text('请在系统设置 → VPN 中暂时关闭代理或排除 ShutterDrop'),
+                        content: Text('请在系统设置 → VPN 中暂时关闭代理或打开绕过局域网'),
                       ),
                     );
                   }
                 },
                 icon: const Icon(Icons.vpn_key_outlined, size: 16),
-                label: const Text('打开 VPN 设置'),
+                label: const Text('去 VPN 设置'),
               ),
               const SizedBox(width: 8),
-              TextButton(
-                onPressed: cam.clearStatusError,
-                child: const Text('我知道了'),
+              OutlinedButton(
+                onPressed: cam.isConnecting ? null : _smartDownloadNow,
+                child: const Text('重试连接'),
               ),
             ],
           ),
@@ -1175,36 +1291,39 @@ class _ConnectScreenState extends State<ConnectScreen> {
     );
   }
 
-  Widget _buildErrorBanner(CameraSessionController cam) {
+  Widget _buildErrorBanner(
+    ShutterDropPalette c,
+    CameraSessionController cam,
+  ) {
     return Container(
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
       decoration: BoxDecoration(
-        color: ShutterDropColors.dangerSoft,
-        borderRadius: BorderRadius.circular(12),
+        color: c.dangerSoft,
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(
-          color: ShutterDropColors.danger.withValues(alpha: 0.25),
+          color: c.danger.withValues(alpha: 0.25),
         ),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Padding(
-            padding: EdgeInsets.only(top: 1),
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
             child: Icon(
               Icons.error_outline_rounded,
               size: 18,
-              color: ShutterDropColors.danger,
+              color: c.danger,
             ),
           ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
               cam.statusError!,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 13,
                 height: 1.45,
-                color: ShutterDropColors.textPrimary,
+                color: c.textPrimary,
               ),
             ),
           ),
@@ -1212,750 +1331,213 @@ class _ConnectScreenState extends State<ConnectScreen> {
             tooltip: '收起提示',
             visualDensity: VisualDensity.compact,
             onPressed: cam.clearStatusError,
-            icon: const Icon(
+            icon: Icon(
               Icons.close_rounded,
               size: 16,
-              color: ShutterDropColors.textSecondary,
+              color: c.textSecondary,
             ),
           ),
         ],
       ),
     );
   }
-
-  Widget _buildConnectedCard(CameraSessionController cam) {
-    final subtitle = cam.isPowerOffSession
-        ? '关机唤醒已就绪 · ${cam.storages.length} 张存储卡'
-        : '已连接 · ${cam.storages.length} 张存储卡';
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: const BoxDecoration(
-                    color: ShutterDropColors.success,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    cam.cameraModel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      color: ShutterDropColors.textPrimary,
-                    ),
-                  ),
-                ),
-                TextButton(
-                  onPressed: cam.disconnect,
-                  child: const Text('断开'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 2),
-            Text(
-              subtitle,
-              style: const TextStyle(
-                fontSize: 13,
-                color: ShutterDropColors.textSecondary,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
-            if (cam.isPowerOffSession && cam.wakeupStatusMessage != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                cam.wakeupStatusMessage!,
-                style: const TextStyle(
-                  fontSize: 12,
-                  color: ShutterDropColors.cyan,
-                ),
-              ),
-            ],
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton(
-                    onPressed: widget.onConnectedGoGallery,
-                    child: const Text('去看照片'),
-                  ),
-                ),
-                if (cam.isPowerOffSession) ...[
-                  const SizedBox(width: 10),
-                  OutlinedButton.icon(
-                    key: const Key('btn_remote_sleep'),
-                    onPressed: () => cam.sleepBackAndDisconnect(
-                      ble: widget.bleController,
-                    ),
-                    icon: const Icon(Icons.bedtime_outlined, size: 17),
-                    label: const Text('远程休眠'),
-                  ),
-                ],
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildHeroCameraCard(
-    CameraSessionController cam,
-    BleGpsController? ble,
-    SavedCameraProfile? saved,
-  ) {
-    final brandName = _shortBrandName(_selectedBrand);
-    final liveProgress = cam.isConnecting
-        ? (cam.smartConnectStepMessage ??
-            cam.wakeupStatusMessage ??
-            '正在连接$brandName相机…')
-        : null;
-
-    final Color readinessDotColor;
-    final String readinessText;
-    if (cam.usbCameras.isNotEmpty) {
-      readinessDotColor = ShutterDropColors.success;
-      readinessText = '已检测到数据线：${cam.usbCameras.first.productName}';
-    } else if (saved != null && saved.hasWifiCredentials) {
-      readinessDotColor = ShutterDropColors.success;
-      readinessText = '已记住热点：${saved.wifiSsid}';
-    } else if (ble != null && ble.isConnected) {
-      readinessDotColor = ShutterDropColors.cyan;
-      readinessText = '蓝牙已就绪：${ble.connectedDeviceName ?? '相机伴侣'}';
-    } else {
-      readinessDotColor = ShutterDropColors.textMuted;
-      readinessText = '自动检测数据线、蓝牙唤醒或附近$brandName相机热点';
-    }
-
-    return Card(
-      key: const Key('card_my_camera_hero'),
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Text(
-                  '我的相机',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.2,
-                    color: ShutterDropColors.textPrimary,
-                  ),
-                ),
-                const Spacer(),
-                if (saved != null)
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: const BoxDecoration(
-                          color: ShutterDropColors.success,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      const Text(
-                        '已配对',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: ShutterDropColors.textSecondary,
-                        ),
-                      ),
-                    ],
-                  )
-                else
-                  const Text(
-                    '一键免输密码',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: ShutterDropColors.textMuted,
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 14),
-
-            // Horizontal Brand Capsules
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: _brandOrder.map((brand) {
-                  final selected = _selectedBrand == brand;
-                  final dotColor = selected
-                      ? ShutterDropColors.canvas
-                      : ShutterDropColors.forBrand(brand);
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: InkWell(
-                      key: Key('brand_chip_${brand.name}'),
-                      borderRadius: BorderRadius.circular(999),
-                      onTap: cam.isConnecting ? null : () => _selectBrand(brand),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 170),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? ShutterDropColors.ink
-                              : ShutterDropColors.surface,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: selected
-                                ? ShutterDropColors.ink
-                                : ShutterDropColors.borderStrong,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                color: dotColor,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 7),
-                            Text(
-                              _shortBrandName(brand),
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: selected
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: selected
-                                    ? ShutterDropColors.canvas
-                                    : ShutterDropColors.textPrimary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                }).toList(growable: false),
-              ),
-            ),
-            const SizedBox(height: 16),
-
-            // Calm Remote Sleep confirmation notice after disconnecting
-            if (!cam.isConnected &&
-                !cam.isConnecting &&
-                cam.lastSleepNotice != null &&
-                cam.lastSleepNotice!.trim().isNotEmpty) ...[
-              Container(
-                key: const Key('banner_sleep_notice'),
-                width: double.infinity,
-                margin: const EdgeInsets.only(bottom: 10),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: ShutterDropColors.successSoft,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: ShutterDropColors.success.withValues(alpha: 0.25),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 6,
-                      height: 6,
-                      decoration: const BoxDecoration(
-                        color: ShutterDropColors.success,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        cam.lastSleepNotice!,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          height: 1.4,
-                          color: ShutterDropColors.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-
-            // Calm Readiness / Live Progress Line
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: ShutterDropColors.canvas,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: ShutterDropColors.border),
-              ),
-              child: Row(
-                children: [
-                  if (liveProgress != null)
-                    const SizedBox(
-                      width: 13,
-                      height: 13,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 1.8,
-                        color: ShutterDropColors.ink,
-                      ),
-                    )
-                  else
-                    Container(
-                      width: 6,
-                      height: 6,
-                      decoration: BoxDecoration(
-                        color: readinessDotColor,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                  const SizedBox(width: 9),
-                  Expanded(
-                    child: Text(
-                      liveProgress ?? readinessText,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12.5,
-                        height: 1.4,
-                        color: ShutterDropColors.textSecondary,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-
-            // Prominent BLE pairing entry right inside the main connection card
-            Material(
-              color: ShutterDropColors.surfaceElevated,
-              borderRadius: BorderRadius.circular(10),
-              child: InkWell(
-                key: const Key('row_hero_ble_pairing'),
-                borderRadius: BorderRadius.circular(10),
-                onTap: cam.isConnecting ? null : _openBleCompanionSheet,
-                child: Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: (ble?.isConnected == true)
-                          ? ShutterDropColors.success.withValues(alpha: 0.45)
-                          : (saved != null && saved.hasBleDevice)
-                              ? ShutterDropColors.border
-                              : ShutterDropColors.cyan.withValues(alpha: 0.45),
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        (ble?.isConnected == true)
-                            ? Icons.bluetooth_connected_rounded
-                            : Icons.bluetooth_searching_rounded,
-                        size: 18,
-                        color: (ble?.isConnected == true)
-                            ? ShutterDropColors.success
-                            : (saved != null && saved.hasBleDevice)
-                                ? ShutterDropColors.cyan
-                                : ShutterDropColors.ink,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              (ble?.isConnected == true)
-                                  ? '蓝牙伴侣：${(ble?.connectedDeviceName?.isNotEmpty == true) ? ble!.connectedDeviceName! : '已连接'}'
-                                  : (saved != null && saved.hasBleDevice)
-                                      ? '蓝牙伴侣：${(saved.bleDeviceName?.isNotEmpty == true) ? saved.bleDeviceName! : '已绑定（支持关机唤醒）'}'
-                                      : '第一步：配对相机蓝牙（推荐）',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: ShutterDropColors.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              (ble?.isConnected == true)
-                                  ? '已就绪 · 支持关机唤醒 Wi-Fi 与时钟校准'
-                                  : (saved != null && saved.hasBleDevice)
-                                      ? '本机已独立绑定 · 支持关机唤醒与一键拉图（点此管理）'
-                                      : '先完成蓝牙配对，解锁关机状态一键唤醒与拉图',
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                color: ShutterDropColors.textMuted,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      const Icon(
-                        Icons.chevron_right_rounded,
-                        size: 18,
-                        color: ShutterDropColors.textMuted,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-
-            // Compact 1-tap hotspot config row right above 下载照片
-            Material(
-              color: ShutterDropColors.surfaceElevated,
-              borderRadius: BorderRadius.circular(10),
-              child: InkWell(
-                key: const Key('row_hero_hotspot_config'),
-                borderRadius: BorderRadius.circular(10),
-                onTap: cam.isConnecting ? null : _openCameraQrSheet,
-                child: Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: ShutterDropColors.border),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        (saved != null && saved.hasWifiCredentials)
-                            ? Icons.wifi_lock_rounded
-                            : Icons.wifi_find_rounded,
-                        size: 16,
-                        color: (saved != null && saved.hasWifiCredentials)
-                            ? ShutterDropColors.success
-                            : ShutterDropColors.textSecondary,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          (saved != null && saved.hasWifiCredentials)
-                              ? '相机热点：${saved.wifiSsid} · 修改'
-                              : '填写相机热点与密码（免扫二维码）',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: ShutterDropColors.textPrimary,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      const Icon(
-                        Icons.chevron_right_rounded,
-                        size: 16,
-                        color: ShutterDropColors.textMuted,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-
-            // ONE big deep-charcoal primary CTA: 下载照片
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                key: const Key('btn_smart_download_photos'),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size.fromHeight(50),
-                ),
-                onPressed: cam.isConnecting ? null : _smartDownloadNow,
-                icon: const Icon(Icons.download_rounded, size: 19),
-                label: Text(
-                  cam.isConnecting ? '正在连接…' : '下载照片',
-                  style: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ),
-
-            if (cam.isConnecting) ...[
-              const SizedBox(height: 10),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  key: const Key('btn_cancel_connect'),
-                  onPressed: cam.cancelSmartConnect,
-                  icon: const Icon(Icons.close_rounded, size: 17),
-                  label: const Text('取消连接'),
-                ),
-              ),
-            ],
-
-            // Quiet secondary outlined demo CTA when demo simulator is enabled
-            if (AppBuildConfig.enableDemoSim) ...[
-              const SizedBox(height: 10),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton(
-                  key: const Key('btn_sim_power_off_wake'),
-                  onPressed: cam.isConnecting
-                      ? null
-                      : () async {
-                          final ok = await cam.wakePowerOffCameraAndConnect(
-                            brand: _selectedBrand,
-                            ble: _effectiveBle,
-                            simulated: true,
-                          );
-                          if (ok && mounted) {
-                            widget.onConnectedGoGallery();
-                          }
-                        },
-                  child: const Text('模拟关机唤醒'),
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
 }
 
-class _SectionLabel extends StatelessWidget {
-  const _SectionLabel({required this.title});
-
-  final String title;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2),
-      child: Text(
-        title,
-        style: const TextStyle(
-          fontSize: 13.5,
-          fontWeight: FontWeight.w700,
-          color: ShutterDropColors.textSecondary,
-          letterSpacing: 0.1,
-        ),
-      ),
-    );
-  }
-}
-
-class _HelperActionRow extends StatelessWidget {
-  const _HelperActionRow({
-    super.key,
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        child: Row(
-          children: [
-            Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(
-                color: ShutterDropColors.surfaceElevated,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Icon(
-                icon,
-                size: 18,
-                color: ShutterDropColors.textPrimary,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: ShutterDropColors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: ShutterDropColors.textSecondary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            const Icon(
-              Icons.chevron_right_rounded,
-              size: 18,
-              color: ShutterDropColors.textMuted,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SimulatorRow extends StatelessWidget {
-  const _SimulatorRow({
-    super.key,
+class _EditorialSpecItem extends StatelessWidget {
+  const _EditorialSpecItem({
+    required this.label,
+    required this.value,
     required this.dotColor,
-    required this.title,
-    required this.subtitle,
-    required this.enabled,
-    required this.onTap,
+    required this.color,
   });
-
-  final Color dotColor;
-  final String title;
-  final String subtitle;
-  final bool enabled;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: enabled ? onTap : null,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-        child: Row(
-          children: [
-            Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(
-                color: dotColor,
-                shape: BoxShape.circle,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: ShutterDropColors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: ShutterDropColors.textSecondary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const Icon(
-              Icons.chevron_right_rounded,
-              size: 18,
-              color: ShutterDropColors.textMuted,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _KeyValueLine extends StatelessWidget {
-  const _KeyValueLine({required this.label, required this.value});
 
   final String label;
   final String value;
+  final Color dotColor;
+  final ShutterDropPalette color;
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Text(
-          label,
-          style: const TextStyle(
-            fontSize: 12.5,
-            color: ShutterDropColors.textSecondary,
+    return Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 4,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: dotColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: color.textMuted,
+                  ),
+                ),
+              ),
+            ],
           ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Text(
+          const SizedBox(height: 3),
+          Text(
             value,
-            textAlign: TextAlign.end,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: ShutterDropColors.textPrimary,
-              fontFeatures: [FontFeature.tabularFigures()],
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w700,
+              color: color.textPrimary,
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
+}
+
+class _EditorialSpecDivider extends StatelessWidget {
+  const _EditorialSpecDivider({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 1,
+      height: 28,
+      margin: const EdgeInsets.symmetric(horizontal: 10),
+      color: color,
+    );
+  }
+}
+
+class _HeroAtmospherePill extends StatelessWidget {
+  const _HeroAtmospherePill({
+    required this.icon,
+    required this.iconColor,
+    required this.label,
+  });
+
+  final IconData icon;
+  final Color iconColor;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return WildlightGlassBox(
+      isDarkGlass: true,
+      borderRadius: 999,
+      backgroundColor: const Color(0x6E121A14),
+      borderColor: const Color(0x28FFFFFF),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13.5, color: iconColor),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: Color(0xFFFFF8EA),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LiveViewfinderOverlayPainter extends CustomPainter {
+  const _LiveViewfinderOverlayPainter({required this.reticleColor});
+
+  final Color reticleColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final gridPaint = Paint()
+      ..color = const Color(0x38FFFFFF)
+      ..strokeWidth = 0.8;
+    for (final ratio in [1 / 3, 2 / 3]) {
+      canvas.drawLine(
+        Offset(size.width * ratio, 0),
+        Offset(size.width * ratio, size.height),
+        gridPaint,
+      );
+      canvas.drawLine(
+        Offset(0, size.height * ratio),
+        Offset(size.width, size.height * ratio),
+        gridPaint,
+      );
+    }
+
+    final fx = Rect.fromCenter(
+      center: Offset(size.width * 0.56, size.height * 0.44),
+      width: 64,
+      height: 50,
+    );
+    final bracket = Paint()
+      ..color = reticleColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.8;
+    const arm = 12.0;
+    for (final (origin, sx, sy) in [
+      (fx.topLeft, 1.0, 1.0),
+      (fx.topRight, -1.0, 1.0),
+      (fx.bottomLeft, 1.0, -1.0),
+      (fx.bottomRight, -1.0, -1.0),
+    ]) {
+      canvas.drawLine(origin, origin + Offset(arm * sx, 0), bracket);
+      canvas.drawLine(origin, origin + Offset(0, arm * sy), bracket);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _LiveViewfinderOverlayPainter oldDelegate) =>
+      oldDelegate.reticleColor != reticleColor;
+}
+
+class _MiniHistogramPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final pathA = Path()
+      ..moveTo(0, size.height)
+      ..lineTo(size.width * 0.14, size.height * 0.78)
+      ..lineTo(size.width * 0.28, size.height * 0.62)
+      ..lineTo(size.width * 0.44, size.height * 0.34)
+      ..lineTo(size.width * 0.60, size.height * 0.20)
+      ..lineTo(size.width * 0.78, size.height * 0.46)
+      ..lineTo(size.width, size.height * 0.88)
+      ..lineTo(size.width, size.height)
+      ..close();
+    canvas.drawPath(
+      pathA,
+      Paint()..color = const Color(0x8CFFDF9E),
+    );
+    final pathB = Path()
+      ..moveTo(0, size.height)
+      ..lineTo(size.width * 0.22, size.height * 0.86)
+      ..lineTo(size.width * 0.48, size.height * 0.56)
+      ..lineTo(size.width * 0.70, size.height * 0.66)
+      ..lineTo(size.width, size.height * 0.94)
+      ..lineTo(size.width, size.height)
+      ..close();
+    canvas.drawPath(
+      pathB,
+      Paint()..color = const Color(0x7DFF6A2C),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

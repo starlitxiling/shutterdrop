@@ -12,6 +12,7 @@ class TransfersScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.sdColors;
     final tasks = controller.tasks;
     final totalMb =
         (controller.totalTransferredBytes / (1024 * 1024)).toStringAsFixed(2);
@@ -41,7 +42,7 @@ class TransfersScreen extends StatelessWidget {
                       Container(
                         width: 1,
                         height: 30,
-                        color: ShutterDropColors.border,
+                        color: c.border,
                       ),
                       const SizedBox(width: 14),
                       Expanded(
@@ -53,7 +54,7 @@ class TransfersScreen extends StatelessWidget {
                       Container(
                         width: 1,
                         height: 30,
-                        color: ShutterDropColors.border,
+                        color: c.border,
                       ),
                       const SizedBox(width: 14),
                       Expanded(
@@ -85,12 +86,12 @@ class TransfersScreen extends StatelessWidget {
           child: Row(
             children: [
               Text(
-                '传输与接收队列 (${tasks.length})',
-                style: const TextStyle(
+                '传输队列 (${tasks.length})',
+                style: TextStyle(
                   fontSize: 13.5,
                   fontWeight: FontWeight.w700,
-                  color: ShutterDropColors.textPrimary,
-                  fontFeatures: [FontFeature.tabularFigures()],
+                  color: c.textPrimary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
               const Spacer(),
@@ -113,33 +114,33 @@ class TransfersScreen extends StatelessWidget {
                         Container(
                           width: 48,
                           height: 48,
-                          decoration: const BoxDecoration(
-                            color: ShutterDropColors.surfaceElevated,
+                          decoration: BoxDecoration(
+                            color: c.surfaceElevated,
                             shape: BoxShape.circle,
                           ),
-                          child: const Icon(
+                          child: Icon(
                             Icons.swap_vert_rounded,
                             size: 22,
-                            color: ShutterDropColors.textSecondary,
+                            color: c.textSecondary,
                           ),
                         ),
                         const SizedBox(height: 12),
-                        const Text(
+                        Text(
                           '暂无传输任务',
                           style: TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w600,
-                            color: ShutterDropColors.textPrimary,
+                            color: c.textPrimary,
                           ),
                         ),
                         const SizedBox(height: 6),
-                        const Text(
-                          '在“相册”中选择照片导入，或在连接页开启 FTP 自动传图。',
+                        Text(
+                          '在“照片”标签挑选原片批量导入，进度与成片状态会显示在这里。',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 13,
                             height: 1.5,
-                            color: ShutterDropColors.textSecondary,
+                            color: c.textSecondary,
                           ),
                         ),
                       ],
@@ -174,14 +175,15 @@ class _StatColumn extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.sdColors;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
           label,
-          style: const TextStyle(
+          style: TextStyle(
             fontSize: 11.5,
-            color: ShutterDropColors.textSecondary,
+            color: c.textSecondary,
           ),
         ),
         const SizedBox(height: 4),
@@ -193,9 +195,7 @@ class _StatColumn extends StatelessWidget {
             fontSize: 15,
             fontWeight: FontWeight.w700,
             fontFeatures: const [FontFeature.tabularFigures()],
-            color: highlight
-                ? ShutterDropColors.accent
-                : ShutterDropColors.textPrimary,
+            color: highlight ? c.accent : c.textPrimary,
           ),
         ),
       ],
@@ -211,6 +211,7 @@ class _TransferTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.sdColors;
     final totalMb = (task.item.sizeBytes / (1024 * 1024)).toStringAsFixed(2);
     final mbps = (task.speedBytesPerSec / (1024 * 1024)).toStringAsFixed(1);
 
@@ -222,27 +223,27 @@ class _TransferTile extends StatelessWidget {
           children: [
             Row(
               children: [
-                _statusDot(task.status),
+                _statusDot(c, task.status),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     task.item.filename,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontWeight: FontWeight.w600,
                       fontSize: 13.5,
-                      color: ShutterDropColors.textPrimary,
+                      color: c.textPrimary,
                     ),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Text(
                   '$totalMb MB',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12,
-                    color: ShutterDropColors.textSecondary,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                    color: c.textSecondary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
                 const SizedBox(width: 4),
@@ -252,10 +253,10 @@ class _TransferTile extends StatelessWidget {
                     tooltip: '取消',
                     visualDensity: VisualDensity.compact,
                     onPressed: () => controller.cancelTask(task),
-                    icon: const Icon(
+                    icon: Icon(
                       Icons.close_rounded,
                       size: 18,
-                      color: ShutterDropColors.textSecondary,
+                      color: c.textSecondary,
                     ),
                   )
                 else if (task.status == TransferStatus.completed)
@@ -263,10 +264,10 @@ class _TransferTile extends StatelessWidget {
                     tooltip: '分享',
                     visualDensity: VisualDensity.compact,
                     onPressed: () => _handleShareCompletedTask(context),
-                    icon: const Icon(
+                    icon: Icon(
                       Icons.ios_share_rounded,
                       size: 18,
-                      color: ShutterDropColors.ink,
+                      color: c.ink,
                     ),
                   )
                 else if (task.status == TransferStatus.failed ||
@@ -284,14 +285,12 @@ class _TransferTile extends StatelessWidget {
                 value: task.status == TransferStatus.completed
                     ? 1.0
                     : task.progress,
-                backgroundColor: ShutterDropColors.surfaceElevated,
+                backgroundColor: c.surfaceElevated,
                 color: switch (task.status) {
-                  TransferStatus.failed => ShutterDropColors.danger,
-                  TransferStatus.completed => ShutterDropColors.success,
-                  TransferStatus.downloading => ShutterDropColors.ink,
-                  TransferStatus.queued ||
-                  TransferStatus.cancelled =>
-                    ShutterDropColors.textMuted,
+                  TransferStatus.failed => c.danger,
+                  TransferStatus.completed => c.success,
+                  TransferStatus.downloading => c.ink,
+                  TransferStatus.queued || TransferStatus.cancelled => c.textMuted,
                 },
                 minHeight: 4,
               ),
@@ -311,8 +310,8 @@ class _TransferTile extends StatelessWidget {
                 fontSize: 12,
                 fontFeatures: const [FontFeature.tabularFigures()],
                 color: task.status == TransferStatus.failed
-                    ? ShutterDropColors.danger
-                    : ShutterDropColors.textSecondary,
+                    ? c.danger
+                    : c.textSecondary,
               ),
             ),
           ],
@@ -323,15 +322,17 @@ class _TransferTile extends StatelessWidget {
 
   Future<void> _handleShareCompletedTask(BuildContext context) async {
     if (task.item.isRaw && task.localFilePath != null) {
+      final c = context.sdColors;
       final preferOriginalRaw = await showModalBottomSheet<bool>(
         context: context,
         useSafeArea: true,
         showDragHandle: false,
-        backgroundColor: ShutterDropColors.surface,
+        backgroundColor: c.surface,
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
         builder: (sheetContext) {
+          final sc = sheetContext.sdColors;
           return Padding(
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
             child: Column(
@@ -343,7 +344,7 @@ class _TransferTile extends StatelessWidget {
                     width: 36,
                     height: 4,
                     decoration: BoxDecoration(
-                      color: ShutterDropColors.borderStrong,
+                      color: sc.borderStrong,
                       borderRadius: BorderRadius.circular(999),
                     ),
                   ),
@@ -353,26 +354,26 @@ class _TransferTile extends StatelessWidget {
                   '分享 ${task.item.filename}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w700,
-                    color: ShutterDropColors.textPrimary,
+                    color: sc.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 4),
                 Text(
                   '${CameraMediaItem.describeRawFormat(task.item.filename)} 原生 RAW · 选择发送格式',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12.5,
-                    color: ShutterDropColors.textSecondary,
+                    color: sc.textSecondary,
                   ),
                 ),
                 const SizedBox(height: 14),
                 Material(
-                  color: ShutterDropColors.canvas,
+                  color: sc.canvas,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(14),
-                    side: const BorderSide(color: ShutterDropColors.border),
+                    side: BorderSide(color: sc.border),
                   ),
                   clipBehavior: Clip.antiAlias,
                   child: Column(
@@ -384,34 +385,34 @@ class _TransferTile extends StatelessWidget {
                           width: 36,
                           height: 36,
                           decoration: BoxDecoration(
-                            color: ShutterDropColors.accentSoft,
+                            color: sc.accentSoft,
                             borderRadius: BorderRadius.circular(10),
                           ),
-                          child: const Icon(
+                          child: Icon(
                             Icons.raw_on_rounded,
                             size: 20,
-                            color: ShutterDropColors.accent,
+                            color: sc.accent,
                           ),
                         ),
                         title: Text(
                           '分享原格式 RAW (.${task.item.formatTag})',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w600,
-                            color: ShutterDropColors.textPrimary,
+                            color: sc.textPrimary,
                           ),
                         ),
-                        subtitle: const Text(
+                        subtitle: Text(
                           '无损原文件，直达 Lightroom / Capture One / 附近互传',
                           style: TextStyle(
                             fontSize: 12,
-                            color: ShutterDropColors.textSecondary,
+                            color: sc.textSecondary,
                           ),
                         ),
-                        trailing: const Icon(
+                        trailing: Icon(
                           Icons.chevron_right_rounded,
                           size: 18,
-                          color: ShutterDropColors.textMuted,
+                          color: sc.textMuted,
                         ),
                         onTap: () => Navigator.of(sheetContext).pop(true),
                       ),
@@ -422,34 +423,34 @@ class _TransferTile extends StatelessWidget {
                           width: 36,
                           height: 36,
                           decoration: BoxDecoration(
-                            color: ShutterDropColors.surfaceElevated,
+                            color: sc.surfaceElevated,
                             borderRadius: BorderRadius.circular(10),
                           ),
-                          child: const Icon(
+                          child: Icon(
                             Icons.photo_outlined,
                             size: 19,
-                            color: ShutterDropColors.textPrimary,
+                            color: sc.textPrimary,
                           ),
                         ),
-                        title: const Text(
+                        title: Text(
                           '分享高清预览图',
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w600,
-                            color: ShutterDropColors.textPrimary,
+                            color: sc.textPrimary,
                           ),
                         ),
-                        subtitle: const Text(
+                        subtitle: Text(
                           '快速发送高清直出图，方便微信与社交平台直接查看',
                           style: TextStyle(
                             fontSize: 12,
-                            color: ShutterDropColors.textSecondary,
+                            color: sc.textSecondary,
                           ),
                         ),
-                        trailing: const Icon(
+                        trailing: Icon(
                           Icons.chevron_right_rounded,
                           size: 18,
-                          color: ShutterDropColors.textMuted,
+                          color: sc.textMuted,
                         ),
                         onTap: () => Navigator.of(sheetContext).pop(false),
                       ),
@@ -482,13 +483,13 @@ class _TransferTile extends StatelessWidget {
     }
   }
 
-  Widget _statusDot(TransferStatus status) {
+  Widget _statusDot(ShutterDropPalette c, TransferStatus status) {
     final color = switch (status) {
-      TransferStatus.queued => ShutterDropColors.textMuted,
-      TransferStatus.downloading => ShutterDropColors.accent,
-      TransferStatus.completed => ShutterDropColors.success,
-      TransferStatus.failed => ShutterDropColors.danger,
-      TransferStatus.cancelled => ShutterDropColors.textMuted,
+      TransferStatus.queued => c.textMuted,
+      TransferStatus.downloading => c.accent,
+      TransferStatus.completed => c.success,
+      TransferStatus.failed => c.danger,
+      TransferStatus.cancelled => c.textMuted,
     };
     return Container(
       width: 6,
