@@ -56,6 +56,8 @@ class GuestDropController extends ChangeNotifier {
   String _cloudRelayUrl = '';
 
   bool _isBusy = false;
+  int _preparingIndex = 0;
+  int _preparingTotal = 0;
   bool _loaded = false;
   bool _disposed = false;
   bool _showWifiQr = false;
@@ -95,10 +97,26 @@ class GuestDropController extends ChangeNotifier {
   String get cloudRelayUrl => _cloudRelayUrl;
 
   bool get isBusy => _isBusy;
+  int get preparingIndex => _preparingIndex;
+  int get preparingTotal => _preparingTotal;
+  bool get isPreparing => _isBusy && _preparingTotal > 0;
   bool get hasActiveSession =>
       _activeShareUrl != null &&
       _expiresAt != null &&
       DateTime.now().isBefore(_expiresAt!);
+  Duration get remainingDuration {
+    final exp = _expiresAt;
+    if (exp == null) return Duration.zero;
+    final diff = exp.difference(DateTime.now());
+    return diff.isNegative ? Duration.zero : diff;
+  }
+
+  String get formattedRemainingCountdown {
+    final d = remainingDuration;
+    final mins = d.inMinutes.clamp(0, 999);
+    final secs = d.inSeconds % 60;
+    return '${mins.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
+  }
   bool get showWifiQr => _showWifiQr;
   String? get lastError => _lastError;
   CloudDropFailureReason? get lastFailureReason => _lastFailureReason;
@@ -356,7 +374,12 @@ class GuestDropController extends ChangeNotifier {
         : null;
 
     final prepared = <GuestDropPhoto>[];
+    _preparingTotal = items.length;
+    _preparingIndex = 0;
+    _safeNotify();
     for (var i = 0; i < items.length; i++) {
+      _preparingIndex = i + 1;
+      _safeNotify();
       final item = items[i];
       if (_sendOriginalRaw && item.isRaw) {
         final rawBytes = await cam.readOriginalMediaBytes(item);
@@ -486,6 +509,8 @@ class GuestDropController extends ChangeNotifier {
       return false;
     } finally {
       _isBusy = false;
+      _preparingIndex = 0;
+      _preparingTotal = 0;
       _safeNotify();
     }
   }
@@ -553,7 +578,34 @@ class GuestDropController extends ChangeNotifier {
       return false;
     } finally {
       _isBusy = false;
+      _preparingIndex = 0;
+      _preparingTotal = 0;
       _safeNotify();
+    }
+  }
+
+  /// Shares the currently active Guest Drop photo via OS share sheet without
+  /// re-fetching from camera.
+  Future<bool> shareActiveSessionViaSystem() async {
+    if (_activePhotos.isEmpty) return false;
+    final targetIndex = _activePhotoLinkIndex.clamp(0, _activePhotos.length - 1);
+    final photo = _activePhotos[targetIndex];
+    try {
+      final feedback = await saveAndShareMediaBytes(
+        bytes: photo.bytes,
+        filename: photo.filename,
+        mimeType: photo.mimeType,
+        shareText: _activeShareUrl != null
+            ? 'ShutterDrop 取图链接：$_activeShareUrl'
+            : 'ShutterDrop 原图分享',
+      );
+      _statusNote = feedback;
+      _safeNotify();
+      return true;
+    } catch (e) {
+      _lastError = '系统分享失败: $e';
+      _safeNotify();
+      return false;
     }
   }
 

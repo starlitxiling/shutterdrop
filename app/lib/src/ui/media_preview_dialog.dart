@@ -15,12 +15,14 @@ class MediaPreviewDialog extends StatefulWidget {
     required this.controller,
     required this.filterController,
     required this.onQueuedDownload,
+    this.onOpenGuestDrop,
   });
 
   final CameraMediaItem item;
   final CameraSessionController controller;
   final FilterLibraryController filterController;
   final VoidCallback onQueuedDownload;
+  final ValueChanged<CameraMediaItem>? onOpenGuestDrop;
 
   @override
   State<MediaPreviewDialog> createState() => _MediaPreviewDialogState();
@@ -928,48 +930,92 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                       ),
                       const SizedBox(height: 2),
                       Center(
-                        child: TextButton.icon(
-                          key: const Key('btn_share_watermark'),
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 4,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            TextButton.icon(
+                              key: const Key('btn_share_watermark'),
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                                minimumSize: const Size(0, 30),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: cam.isSharing
+                                  ? null
+                                  : () async {
+                                      try {
+                                        final msg = await cam
+                                            .sharePreviewWithWatermark(
+                                          item: widget.item,
+                                          style: _watermarkStyle,
+                                          filterPreset: flt.exportPreset,
+                                          filterIntensity: flt.intensity,
+                                          crossBrandMatch: flt.crossBrandMatch,
+                                        );
+                                        if (mounted) {
+                                          setState(() {
+                                            _shareFeedbackIsError = false;
+                                            _shareFeedback = msg;
+                                          });
+                                        }
+                                      } catch (e) {
+                                        if (mounted) {
+                                          setState(() {
+                                            _shareFeedbackIsError = true;
+                                            _shareFeedback = '生成分享图失败: $e';
+                                          });
+                                        }
+                                      }
+                                    },
+                              icon:
+                                  const Icon(Icons.ios_share_rounded, size: 14),
+                              label: Text(
+                                cam.isSharing ? '合成中…' : '分享成片',
+                                style: const TextStyle(fontSize: 12),
+                              ),
                             ),
-                            minimumSize: const Size(0, 30),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          onPressed: cam.isSharing
-                              ? null
-                              : () async {
-                                  try {
-                                    final msg =
-                                        await cam.sharePreviewWithWatermark(
-                                      item: widget.item,
-                                      style: _watermarkStyle,
-                                      filterPreset: flt.exportPreset,
-                                      filterIntensity: flt.intensity,
-                                      crossBrandMatch: flt.crossBrandMatch,
-                                    );
-                                    if (mounted) {
-                                      setState(() {
-                                        _shareFeedbackIsError = false;
-                                        _shareFeedback = msg;
-                                      });
-                                    }
-                                  } catch (e) {
-                                    if (mounted) {
-                                      setState(() {
-                                        _shareFeedbackIsError = true;
-                                        _shareFeedback = '生成分享图失败: $e';
-                                      });
-                                    }
-                                  }
+                            if (widget.onOpenGuestDrop != null) ...[
+                              Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 2),
+                                child: Text(
+                                  '·',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                    color: c.textMuted,
+                                  ),
+                                ),
+                              ),
+                              TextButton.icon(
+                                key: const Key('btn_preview_guest_drop'),
+                                style: TextButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                  minimumSize: const Size(0, 30),
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                onPressed: () {
+                                  Navigator.of(context).pop();
+                                  widget.onOpenGuestDrop!(widget.item);
                                 },
-                          icon: const Icon(Icons.ios_share_rounded, size: 14),
-                          label: Text(
-                            cam.isSharing ? '合成中…' : '分享成片',
-                            style: const TextStyle(fontSize: 12),
-                          ),
+                                icon: const Icon(
+                                  Icons.qr_code_2_rounded,
+                                  size: 14,
+                                ),
+                                label: const Text(
+                                  '送给路人',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     ],

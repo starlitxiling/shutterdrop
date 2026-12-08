@@ -88,6 +88,7 @@ class _ShellSettingsSheetState extends State<ShellSettingsSheet> {
     return AnimatedBuilder(
       animation: Listenable.merge([
         widget.themeModeController,
+        cam,
         cam.savedCameras,
       ]),
       builder: (context, _) {
@@ -204,6 +205,15 @@ class _ShellSettingsSheetState extends State<ShellSettingsSheet> {
                           ],
                           if (savedCameras.isNotEmpty)
                             const Divider(height: 1, indent: 64),
+                          _AutoSleepSwitchRow(
+                            brand: widget.activeBrand,
+                            enabled: cam.autoSleepOnClose,
+                            onChanged: (value) => cam.setAutoSleepOnClose(
+                              value,
+                              brand: widget.activeBrand,
+                            ),
+                          ),
+                          const Divider(height: 1, indent: 64),
                           _SheetActionRow(
                             key: const Key('btn_settings_pair_camera'),
                             icon: Icons.add_rounded,
@@ -922,6 +932,87 @@ class _SavedCameraRow extends StatelessWidget {
                 size: 18,
                 color: c.success,
               ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AutoSleepSwitchRow extends StatelessWidget {
+  const _AutoSleepSwitchRow({
+    required this.brand,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final CameraBrand brand;
+  final bool enabled;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.sdColors;
+    final supported = CameraSessionController.brandSupportsRemoteSleep(brand);
+    final activeTrack =
+        c.isDark ? ShutterDropPalette.ember : ShutterDropPalette.moss;
+
+    return Opacity(
+      opacity: supported ? 1.0 : 0.52,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        child: Row(
+          children: [
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: c.surfaceElevated,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: c.border, width: 1),
+              ),
+              child: Icon(
+                Icons.bedtime_rounded,
+                size: 18,
+                color: c.textPrimary,
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '划掉 App 时让相机休眠',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    supported
+                        ? '从最近任务划掉 ShutterDrop 后，远程让相机待机省电；半按快门或下次打开 App 即可唤醒'
+                        : '当前机型暂不支持远程休眠',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Switch(
+              key: const Key('switch_auto_sleep_on_close'),
+              value: supported && enabled,
+              activeThumbColor: Colors.white,
+              activeTrackColor: activeTrack,
+              onChanged: supported ? onChanged : null,
+            ),
           ],
         ),
       ),

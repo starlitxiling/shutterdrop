@@ -83,7 +83,10 @@ class TactileSurfaceCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.sdColors;
-    final body = padding != null ? Padding(padding: padding!, child: child) : child;
+    final body = Material(
+      type: MaterialType.transparency,
+      child: padding != null ? Padding(padding: padding!, child: child) : child,
+    );
 
     return DecoratedBox(
       decoration: buildTactileCardDecoration(c, radius: radius),
@@ -1525,4 +1528,44 @@ class GreasePencilMarkPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant GreasePencilMarkPainter oldDelegate) =>
       oldDelegate.selected != selected || oldDelegate.color != color;
+}
+
+/// Reusable 35mm perforated sprocket hole row painter for contact sheets and
+/// Guest Drop film-strip thumbnail rails.
+class FilmSprocketRowPainter extends CustomPainter {
+  const FilmSprocketRowPainter({
+    this.holeColor = const Color(0x8CEFE2CD),
+    this.inset = 6.0,
+  });
+
+  final Color holeColor;
+  final double inset;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = holeColor;
+    const holeW = 7.0;
+    const holeH = 4.5;
+    const step = 15.0;
+    for (var x = 8.0; x < size.width - holeW - 6; x += step) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(x, inset, holeW, holeH),
+          const Radius.circular(1.2),
+        ),
+        paint,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(x, size.height - inset - holeH, holeW, holeH),
+          const Radius.circular(1.2),
+        ),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant FilmSprocketRowPainter oldDelegate) =>
+      oldDelegate.holeColor != holeColor || oldDelegate.inset != inset;
 }

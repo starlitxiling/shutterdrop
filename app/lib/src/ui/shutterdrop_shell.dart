@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:camera_core/camera_core.dart';
@@ -8,13 +9,18 @@ import '../config/app_build_config.dart';
 import '../state/ble_gps_controller.dart';
 import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
+import '../state/foreground_service_coordinator.dart';
+import '../state/guest_drop_controller.dart';
 import '../state/theme_mode_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 import 'ble_gps_screen.dart';
 import 'camera_pairing_sheet.dart';
 import 'connect_screen.dart';
 import 'gallery_screen.dart';
+import 'guest_drop_screen.dart';
+import 'media_preview_dialog.dart';
 import 'shell_sheets.dart';
+import 'transfer_progress_sheet.dart';
 import 'transfers_screen.dart';
 import 'widgets/optical_craft_widgets.dart';
 
@@ -24,6 +30,7 @@ class ShutterDropShell extends StatefulWidget {
     required this.cameraController,
     required this.filterController,
     required this.bleController,
+    this.guestDropController,
     this.themeModeController,
     this.enableDeveloperTools,
   });
@@ -31,6 +38,7 @@ class ShutterDropShell extends StatefulWidget {
   final CameraSessionController cameraController;
   final FilterLibraryController filterController;
   final BleGpsController bleController;
+  final GuestDropController? guestDropController;
   final ThemeModeController? themeModeController;
   final bool? enableDeveloperTools;
 
@@ -42,10 +50,23 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
   int _tabIndex = 0;
   CameraBrand _activeBrand = CameraBrand.nikon;
   ThemeModeController? _fallbackThemeController;
+  GuestDropController? _fallbackGuestDropController;
+  late final ForegroundServiceCoordinator _serviceCoordinator;
+
+  bool _transferSheetOpen = false;
+  bool _gallerySelectionBarVisible = false;
+  int _activeCompletedPillBatchId = -1;
+  int _dismissedCompletedPillBatchId = -1;
+  Timer? _completedPillTimer;
+  Timer? _guestDropPillTimer;
 
   ThemeModeController get _effectiveThemeController =>
       widget.themeModeController ??
       (_fallbackThemeController ??= ThemeModeController());
+
+  GuestDropController get _effectiveGuestDropController =>
+      widget.guestDropController ??
+      (_fallbackGuestDropController ??= GuestDropController());
 
   bool get _showDebugTools =>
       widget.enableDeveloperTools ?? AppBuildConfig.enableDemoSim;
@@ -61,9 +82,64 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
   }
 
   @override
+  void initState() {
+    super.initState();
+    _serviceCoordinator = ForegroundServiceCoordinator(
+      cameraController: widget.cameraController,
+      bleController: widget.bleController,
+      guestDropController: _effectiveGuestDropController,
+      onOpenTransferProgress: _openTransferProgressSheet,
+      onOpenGallery: () {
+        if (mounted) _switchTab(1);
+      },
+      onOpenGuestDrop: () => _openGuestDropScreen(),
+    )..start();
+    widget.cameraController.addListener(_onControllersChanged);
+    _effectiveGuestDropController.addListener(_onControllersChanged);
+  }
+
+  @override
   void dispose() {
+    widget.cameraController.removeListener(_onControllersChanged);
+    _effectiveGuestDropController.removeListener(_onControllersChanged);
+    _completedPillTimer?.cancel();
+    _guestDropPillTimer?.cancel();
+    _serviceCoordinator.dispose();
     _fallbackThemeController?.dispose();
+    _fallbackGuestDropController?.dispose();
     super.dispose();
+  }
+
+  void _onControllersChanged() {
+    if (!mounted) return;
+    final batch = widget.cameraController.transferBatch;
+    if (batch.isCompleted &&
+        batch.batchId != _activeCompletedPillBatchId &&
+        batch.batchId != _dismissedCompletedPillBatchId) {
+      _activeCompletedPillBatchId = batch.batchId;
+      _completedPillTimer?.cancel();
+      _completedPillTimer = Timer(const Duration(milliseconds: 2500), () {
+        if (!mounted) return;
+        setState(() {
+          _dismissedCompletedPillBatchId = batch.batchId;
+        });
+      });
+    }
+
+    final gdActive = _effectiveGuestDropController.hasActiveSession;
+    if (gdActive && _guestDropPillTimer == null) {
+      _guestDropPillTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        if (!_effectiveGuestDropController.hasActiveSession) {
+          _guestDropPillTimer?.cancel();
+          _guestDropPillTimer = null;
+        }
+        setState(() {});
+      });
+    } else if (!gdActive && _guestDropPillTimer != null) {
+      _guestDropPillTimer?.cancel();
+      _guestDropPillTimer = null;
+    }
   }
 
   void _switchTab(int index) {
@@ -119,6 +195,70 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
         animation: widget.cameraController,
         builder: (context, _) =>
             TransfersScreen(controller: widget.cameraController),
+      ),
+    );
+  }
+
+  void _openTransferProgressSheet() {
+    if (!mounted || _transferSheetOpen) return;
+    setState(() => _transferSheetOpen = true);
+    TransferProgressSheet.show(
+      context,
+      controller: widget.cameraController,
+      onOpenQueue: _openTransfersSheet,
+      onGoDarkroom: _handleGoDarkroom,
+    ).whenComplete(() {
+      if (mounted) {
+        setState(() => _transferSheetOpen = false);
+      }
+    });
+  }
+
+  void _handleGoDarkroom() {
+    if (!mounted) return;
+    _switchTab(1);
+    final cam = widget.cameraController;
+    final latestCompleted = cam.tasks
+        .where((t) => t.status == TransferStatus.completed)
+        .firstOrNull;
+    final targetItem = latestCompleted?.item ?? cam.filteredMedia.firstOrNull;
+    if (targetItem == null) return;
+    showDialog<void>(
+      context: context,
+      useSafeArea: false,
+      builder: (_) => MediaPreviewDialog(
+        item: targetItem,
+        controller: cam,
+        filterController: widget.filterController,
+        onQueuedDownload: _openTransferProgressSheet,
+        onOpenGuestDrop: (item) =>
+            _openGuestDropScreen(initialItems: [item], autoStart: true),
+      ),
+    );
+  }
+
+  void _openGuestDropScreen({
+    List<CameraMediaItem>? initialItems,
+    bool autoStart = false,
+  }) {
+    if (!mounted) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (routeContext) => GuestDropScreen(
+          cameraController: widget.cameraController,
+          filterController: widget.filterController,
+          guestDropController: _effectiveGuestDropController,
+          initialItems: initialItems,
+          autoStart: autoStart,
+          onGoConnect: () {
+            Navigator.of(routeContext).pop();
+            _switchTab(0);
+          },
+          onGoGallery: () {
+            Navigator.of(routeContext).pop();
+            _switchTab(1);
+          },
+        ),
       ),
     );
   }
@@ -195,15 +335,18 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
 
   @override
   Widget build(BuildContext context) {
+    final gd = _effectiveGuestDropController;
     return AnimatedBuilder(
       animation: Listenable.merge([
         widget.cameraController,
         widget.filterController,
         widget.bleController,
+        gd,
       ]),
       builder: (context, _) {
         final c = context.sdColors;
         final cam = widget.cameraController;
+        final batch = cam.transferBatch;
         final activeTransfers = cam.activeTransferCount > 0;
         final bleConnected = widget.bleController.isConnected;
         final activeBrand = _resolvedBrand;
@@ -213,6 +356,12 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
         final isImmersiveDarkBar = isFullBleedHero ||
             (_tabIndex == 1 && cam.isConnected && !c.isDark) ||
             c.isDark;
+        final hideActivityPill = _transferSheetOpen ||
+            (_tabIndex == 1 && _gallerySelectionBarVisible);
+        final showCompletedPill = batch.isCompleted &&
+            batch.batchId == _activeCompletedPillBatchId &&
+            batch.batchId != _dismissedCompletedPillBatchId;
+        final bottomNavInset = MediaQuery.paddingOf(context).bottom + 74;
 
         return Scaffold(
           extendBody: true,
@@ -345,28 +494,57 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                     child: Divider(height: 1),
                   ),
           ),
-          body: IndexedStack(
-            index: _tabIndex,
+          body: Stack(
             children: [
-              ConnectScreen(
-                controller: cam,
-                bleController: widget.bleController,
-                activeBrand: activeBrand,
-                onConnectedGoGallery: () => _switchTab(1),
-                onOpenGuidedPairing: _openGuidedPairingSheet,
-                onBrandRemembered: (brand) {
-                  if (mounted && _activeBrand != brand) {
-                    setState(() => _activeBrand = brand);
-                  }
-                },
+              IndexedStack(
+                index: _tabIndex,
+                children: [
+                  ConnectScreen(
+                    controller: cam,
+                    bleController: widget.bleController,
+                    activeBrand: activeBrand,
+                    onConnectedGoGallery: () => _switchTab(1),
+                    onOpenGuidedPairing: _openGuidedPairingSheet,
+                    onBrandRemembered: (brand) {
+                      if (mounted && _activeBrand != brand) {
+                        setState(() => _activeBrand = brand);
+                      }
+                    },
+                  ),
+                  GalleryScreen(
+                    controller: cam,
+                    filterController: widget.filterController,
+                    onGoConnect: () => _switchTab(0),
+                    onGoTransfers: _openTransfersSheet,
+                    onStartedTransfer: _openTransferProgressSheet,
+                    onOpenGuestDrop: (items) => _openGuestDropScreen(
+                      initialItems: items,
+                      autoStart: true,
+                    ),
+                    onSelectionBarVisibilityChanged: (visible) {
+                      if (mounted && _gallerySelectionBarVisible != visible) {
+                        setState(() => _gallerySelectionBarVisible = visible);
+                      }
+                    },
+                    isActive: _tabIndex == 1,
+                  ),
+                ],
               ),
-              GalleryScreen(
-                controller: cam,
-                filterController: widget.filterController,
-                onGoConnect: () => _switchTab(0),
-                onGoTransfers: _openTransfersSheet,
-                isActive: _tabIndex == 1,
-              ),
+              if (!hideActivityPill)
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: bottomNavInset,
+                  child: Center(
+                    child: _WildlightActivityPill(
+                      batch: batch,
+                      showCompleted: showCompletedPill,
+                      guestDrop: gd,
+                      onOpenTransfer: _openTransferProgressSheet,
+                      onOpenGuestDrop: () => _openGuestDropScreen(),
+                    ),
+                  ),
+                ),
             ],
           ),
           bottomNavigationBar: _DualOpticalToggleDock(
@@ -696,6 +874,169 @@ class _ToggleSegmentButton extends StatelessWidget {
                   ),
                 ],
               ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WildlightActivityPill extends StatelessWidget {
+  const _WildlightActivityPill({
+    required this.batch,
+    required this.showCompleted,
+    required this.guestDrop,
+    required this.onOpenTransfer,
+    required this.onOpenGuestDrop,
+  });
+
+  final TransferBatchSnapshot batch;
+  final bool showCompleted;
+  final GuestDropController guestDrop;
+  final VoidCallback onOpenTransfer;
+  final VoidCallback onOpenGuestDrop;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.sdColors;
+    final bool isActiveTransfer = batch.isActive;
+    final bool isFailedTransfer = !isActiveTransfer && batch.hasPartialFailure;
+    final bool isCompletedTransfer =
+        !isActiveTransfer && !isFailedTransfer && showCompleted;
+    final bool isGuestDrop = !isActiveTransfer &&
+        !isFailedTransfer &&
+        !isCompletedTransfer &&
+        guestDrop.hasActiveSession;
+
+    if (!isActiveTransfer &&
+        !isFailedTransfer &&
+        !isCompletedTransfer &&
+        !isGuestDrop) {
+      return const SizedBox.shrink();
+    }
+
+    final bg = c.isDark ? const Color(0xF0171A15) : const Color(0xEB142B20);
+    final borderColor = c.isDark
+        ? ShutterDropPalette.ember.withValues(alpha: 0.35)
+        : const Color(0x28FFD58C);
+    final ringColor =
+        c.isDark ? ShutterDropPalette.ember : ShutterDropPalette.amber;
+    final defaultFg =
+        c.isDark ? c.textPrimary : ShutterDropPalette.honey;
+
+    final Widget leading;
+    final String label;
+    final Color labelColor;
+    final bool showChevron;
+    final VoidCallback onTap;
+
+    if (isActiveTransfer) {
+      leading = SizedBox(
+        width: 22,
+        height: 22,
+        child: CircularProgressIndicator(
+          value: batch.overallProgress.clamp(0.0, 1.0),
+          strokeWidth: 2.3,
+          backgroundColor: ringColor.withValues(alpha: 0.22),
+          valueColor: AlwaysStoppedAnimation<Color>(ringColor),
+        ),
+      );
+      label =
+          '导入 ${batch.currentIndex}/${batch.totalCount} · ${batch.progressPercent}%';
+      labelColor = defaultFg;
+      showChevron = true;
+      onTap = onOpenTransfer;
+    } else if (isFailedTransfer) {
+      leading = const Icon(
+        Icons.error_outline_rounded,
+        size: 18,
+        color: Color(0xFFFF7A66),
+      );
+      label = '${batch.failedCount} 张失败 · 重试';
+      labelColor = const Color(0xFFFF7A66);
+      showChevron = true;
+      onTap = onOpenTransfer;
+    } else if (isCompletedTransfer) {
+      leading = const Icon(
+        Icons.check_rounded,
+        size: 18,
+        color: Color(0xFF8FE0A6),
+      );
+      label = '${batch.completedCount} 张已导入';
+      labelColor = const Color(0xFF8FE0A6);
+      showChevron = false;
+      onTap = onOpenTransfer;
+    } else {
+      leading = Icon(
+        Icons.qr_code_2_rounded,
+        size: 18,
+        color: ringColor,
+      );
+      label =
+          '送图中 · 已存 ${guestDrop.totalDownloadCount} · ${guestDrop.formattedRemainingCountdown}';
+      labelColor = defaultFg;
+      showChevron = false;
+      onTap = onOpenGuestDrop;
+    }
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 260),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              key: const Key('pill_global_activity'),
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(999),
+              child: Container(
+                height: 40,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(
+                  color: bg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: borderColor, width: 1),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x47000000),
+                      blurRadius: 16,
+                      offset: Offset(0, 6),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    leading,
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          fontFamily: 'monospace',
+                          color: labelColor,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    if (showChevron) ...[
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.keyboard_arrow_up_rounded,
+                        size: 16,
+                        color: labelColor.withValues(alpha: 0.8),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
           ),
         ),

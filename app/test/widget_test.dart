@@ -354,7 +354,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('3FR 内嵌高清预览'), findsOneWidget);
-    expect(find.byKey(const Key('btn_preview_guest_drop')), findsNothing);
+    expect(find.byKey(const Key('btn_preview_guest_drop')), findsOneWidget);
     final wmDarkFilm = find.byKey(const Key('wm_darkFilm'));
     await tester.ensureVisible(wmDarkFilm);
     await tester.pumpAndSettle();
@@ -368,6 +368,15 @@ void main() {
     await tester.tap(dlOrigBtn);
     await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 120)));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('sheet_transfer_progress')), findsOneWidget);
+    if (find.byKey(const Key('btn_transfer_sheet_queue')).evaluate().isNotEmpty) {
+      await tester.tap(find.byKey(const Key('btn_transfer_sheet_queue')));
+    } else {
+      await tester.tap(find.byKey(const Key('btn_transfer_done_close')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('btn_open_transfers')));
+    }
     await tester.pumpAndSettle();
     expect(find.textContaining('传输队列'), findsWidgets);
     expect(find.textContaining('B000101.3FR'), findsWidgets);
@@ -608,7 +617,7 @@ void main() {
     expect(pinnedBar, findsOneWidget);
     expect(exportBtn, findsOneWidget);
     expect(dlBtn, findsOneWidget);
-    expect(find.byKey(const Key('btn_preview_guest_drop')), findsNothing);
+    expect(find.byKey(const Key('btn_preview_guest_drop')), findsOneWidget);
     expect(find.text('导出成片'), findsOneWidget);
 
     final exportRect = tester.getRect(exportBtn);
@@ -781,7 +790,7 @@ void main() {
     expect(find.byType(MediaPreviewDialog), findsNothing);
     expect(find.text('已选 1 项'), findsOneWidget);
     expect(find.byKey(const Key('btn_batch_import_originals')), findsOneWidget);
-    expect(find.byKey(const Key('btn_batch_guest_drop')), findsNothing);
+    expect(find.byKey(const Key('btn_batch_guest_drop')), findsOneWidget);
 
     // 2. While selection is non-empty, tapping second photo body selects it
     await tester.tap(find.text(secondItem.filename));
@@ -965,6 +974,11 @@ void main() {
 
     expect(cam.completedTransferCount, 1);
     expect(cam.tasks.first.savedLocation, 'Download/ShutterDrop');
+    expect(find.byKey(const Key('sheet_transfer_progress')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn_transfer_done_close')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_open_transfers')));
+    await tester.pumpAndSettle();
     expect(find.text('Download/ShutterDrop'), findsOneWidget);
 
     recordedNativeCalls.clear();

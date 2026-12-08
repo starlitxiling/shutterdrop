@@ -78,6 +78,68 @@ class TransferTaskItem {
       : 0.0;
 }
 
+class TransferBatchSnapshot {
+  const TransferBatchSnapshot({
+    required this.batchId,
+    required this.totalCount,
+    required this.completedCount,
+    required this.failedCount,
+    required this.activeCount,
+    required this.currentIndex,
+    required this.currentTask,
+    required this.totalBytes,
+    required this.transferredBytes,
+    required this.overallProgress,
+    required this.speedBytesPerSec,
+    required this.etaSeconds,
+    required this.elapsed,
+    required this.completedAt,
+    required this.failureSummary,
+  });
+
+  static const TransferBatchSnapshot empty = TransferBatchSnapshot(
+    batchId: 0,
+    totalCount: 0,
+    completedCount: 0,
+    failedCount: 0,
+    activeCount: 0,
+    currentIndex: 0,
+    currentTask: null,
+    totalBytes: 0,
+    transferredBytes: 0,
+    overallProgress: 0.0,
+    speedBytesPerSec: 0.0,
+    etaSeconds: null,
+    elapsed: Duration.zero,
+    completedAt: null,
+    failureSummary: null,
+  );
+
+  final int batchId;
+  final int totalCount;
+  final int completedCount;
+  final int failedCount;
+  final int activeCount;
+  final int currentIndex;
+  final TransferTaskItem? currentTask;
+  final int totalBytes;
+  final int transferredBytes;
+  final double overallProgress;
+  final double speedBytesPerSec;
+  final int? etaSeconds;
+  final Duration elapsed;
+  final DateTime? completedAt;
+  final String? failureSummary;
+
+  bool get isEmpty => totalCount == 0;
+  bool get isActive => activeCount > 0;
+  bool get isCompleted =>
+      !isActive && totalCount > 0 && completedCount > 0 && failedCount == 0;
+  bool get hasPartialFailure => !isActive && failedCount > 0;
+  int get remainingCount => activeCount;
+  int get progressPercent => (overallProgress * 100).round().clamp(0, 100);
+}
+
 class CameraSessionController extends ChangeNotifier {
   static const int mediaPageSize = 36;
 
@@ -178,6 +240,11 @@ class CameraSessionController extends ChangeNotifier {
   final Set<String> _selectedIds = {};
 
   final List<TransferTaskItem> _tasks = [];
+  final List<TransferTaskItem> _batchTasks = [];
+  int _batchId = 0;
+  DateTime? _batchStartedAt;
+  DateTime? _batchEndedAt;
+  bool _autoSleepOnClose = true;
   bool _processingQueue = false;
   bool _disposed = false;
   int _totalTransferredBytes = 0;
@@ -191,6 +258,8 @@ class CameraSessionController extends ChangeNotifier {
 
   SavedCameraStore get savedCameras => _savedCameras;
   bool get isConnected => _session?.isConnected == true;
+  bool get isLocalFileSession => _session is LocalFileCameraSession;
+  List<CameraMediaItem> get allMedia => List.unmodifiable(_allMedia);
   bool get isConnecting => _isConnecting;
   bool get isLoadingMedia => _isLoadingMedia;
   bool get isLoadingMoreMedia => _isLoadingMoreMedia;
@@ -233,6 +302,151 @@ class CameraSessionController extends ChangeNotifier {
 
   int get completedTransferCount =>
       _tasks.where((t) => t.status == TransferStatus.completed).length;
+
+  int get failedTransferCount =>
+      _tasks.where((t) => t.status == TransferStatus.failed).length;
+
+  bool get autoSleepOnClose => _autoSleepOnClose;
+
+  static bool brandSupportsRemoteSleep(CameraBrand brand) {
+    if (brand == CameraBrand.generic) return false;
+    final profile = PowerOffWakeupCatalog.forBrand(brand);
+    return profile.isVerifiedHardwareProtocol &&
+        profile.sleepPayloadBytes.isNotEmpty;
+  }
+
+  Future<void> setAutoSleepOnClose(
+    bool enabled, {
+    CameraBrand? brand,
+  }) async {
+    if (_autoSleepOnClose == enabled && brand == null) return;
+    _autoSleepOnClose = enabled;
+    _safeNotify();
+    await _syncAutoSleepNativeConfig(brand: brand);
+  }
+
+  Future<void> _syncAutoSleepNativeConfig({CameraBrand? brand}) async {
+    final targetBrand = brand ??
+        (activeBrand != CameraBrand.generic
+            ? activeBrand
+            : (_savedCameras.mostRecent?.brand ?? CameraBrand.nikon));
+    final profile = PowerOffWakeupCatalog.forBrand(targetBrand);
+    final supports = brandSupportsRemoteSleep(targetBrand);
+    try {
+      await _native.setAutoSleepOnClose(
+        enabled: _autoSleepOnClose,
+        sleepCharacteristicUuid:
+            supports ? profile.wakeupCharacteristicUuid : null,
+        sleepPayload:
+            supports ? Uint8List.fromList(profile.sleepPayloadBytes) : null,
+      );
+    } catch (e) {
+      debugPrint('ShutterDrop setAutoSleepOnClose sync failed: $e');
+    }
+  }
+
+  TransferBatchSnapshot get transferBatch {
+    final liveTasks = _batchTasks
+        .where((t) => t.status != TransferStatus.cancelled)
+        .toList(growable: false);
+    if (liveTasks.isEmpty) {
+      return TransferBatchSnapshot.empty;
+    }
+
+    var completed = 0;
+    var failed = 0;
+    var active = 0;
+    var totalBytes = 0;
+    var transferredBytes = 0;
+    TransferTaskItem? downloading;
+    TransferTaskItem? firstQueued;
+    String? failureSummary;
+
+    for (final t in liveTasks) {
+      final size = t.item.sizeBytes > 0 ? t.item.sizeBytes : 0;
+      totalBytes += size;
+      switch (t.status) {
+        case TransferStatus.completed:
+          completed++;
+          transferredBytes += size > 0 ? size : t.bytesReceived;
+        case TransferStatus.failed:
+          failed++;
+          transferredBytes += t.bytesReceived.clamp(0, size > 0 ? size : t.bytesReceived);
+          failureSummary ??= _summarizeTransferError(t.errorMessage);
+        case TransferStatus.downloading:
+          active++;
+          downloading ??= t;
+          transferredBytes += size > 0
+              ? t.bytesReceived.clamp(0, size)
+              : t.bytesReceived;
+        case TransferStatus.queued:
+          active++;
+          firstQueued ??= t;
+        case TransferStatus.cancelled:
+          break;
+      }
+    }
+
+    final totalCount = liveTasks.length;
+    final currentTask = downloading ?? firstQueued;
+    final currentIndex = active > 0
+        ? (completed + failed + 1).clamp(1, totalCount)
+        : completed;
+    final double overallProgress;
+    if (totalBytes > 0) {
+      overallProgress = (transferredBytes / totalBytes).clamp(0.0, 1.0);
+    } else if (totalCount > 0) {
+      overallProgress = ((completed + (downloading?.progress ?? 0.0)) / totalCount)
+          .clamp(0.0, 1.0);
+    } else {
+      overallProgress = 0.0;
+    }
+
+    final speed = _currentSpeedBytesPerSec > 0
+        ? _currentSpeedBytesPerSec
+        : (downloading?.speedBytesPerSec ?? 0.0);
+    final remainingBytes = (totalBytes - transferredBytes).clamp(0, totalBytes);
+    final int? etaSeconds = (active > 0 && speed > 1024 && remainingBytes > 0)
+        ? (remainingBytes / speed).ceil()
+        : null;
+    final startedAt = _batchStartedAt;
+    final elapsed = startedAt == null
+        ? Duration.zero
+        : (_batchEndedAt ?? DateTime.now()).difference(startedAt);
+
+    return TransferBatchSnapshot(
+      batchId: _batchId,
+      totalCount: totalCount,
+      completedCount: completed,
+      failedCount: failed,
+      activeCount: active,
+      currentIndex: currentIndex,
+      currentTask: currentTask,
+      totalBytes: totalBytes,
+      transferredBytes: transferredBytes,
+      overallProgress: overallProgress,
+      speedBytesPerSec: speed,
+      etaSeconds: etaSeconds,
+      elapsed: elapsed.isNegative ? Duration.zero : elapsed,
+      completedAt: _batchEndedAt,
+      failureSummary: failureSummary,
+    );
+  }
+
+  static String _summarizeTransferError(String? raw) {
+    final msg = (raw ?? '').trim();
+    if (msg.isEmpty) return '相机 Wi-Fi 断开';
+    final lower = msg.toLowerCase();
+    if (lower.contains('socket') ||
+        lower.contains('broken pipe') ||
+        lower.contains('connection') ||
+        lower.contains('未连接') ||
+        lower.contains('timeout') ||
+        lower.contains('closed')) {
+      return '相机 Wi-Fi 断开';
+    }
+    return msg.length > 28 ? '${msg.substring(0, 28)}…' : msg;
+  }
 
   int get pickedCount => _allMedia.where(isPicked).length;
 
@@ -631,6 +845,12 @@ class CameraSessionController extends ChangeNotifier {
   Future<void> init() async {
     await _ledger.load();
     await _ensureSavedCamerasLoaded();
+    try {
+      _autoSleepOnClose = await _native.getAutoSleepOnClose();
+    } catch (_) {
+      _autoSleepOnClose = true;
+    }
+    unawaited(_syncAutoSleepNativeConfig());
     _nativeSub ??= _native.nativeEvents.listen(_onNativeEvent);
     await refreshUsbCameras();
     _localIpAddress = await _native.getLocalIpAddress();
@@ -663,6 +883,7 @@ class CameraSessionController extends ChangeNotifier {
 
   Future<bool> _attachSession(CameraSession session) async {
     _session = session;
+    unawaited(_syncAutoSleepNativeConfig(brand: session.brand));
     _sessionSub = session.events.listen(_onSessionEvent);
     _storages = await session.listStorages();
     await reloadMedia();
@@ -2506,6 +2727,14 @@ class CameraSessionController extends ChangeNotifier {
   }
 
   void enqueueItems(List<CameraMediaItem> items) {
+    if (items.isEmpty) return;
+    final startingFreshBatch = activeTransferCount == 0;
+    if (startingFreshBatch) {
+      _batchTasks.clear();
+      _batchId++;
+      _batchStartedAt = DateTime.now();
+      _batchEndedAt = null;
+    }
     for (final item in items) {
       final alreadyQueued = _tasks.any(
         (t) =>
@@ -2514,7 +2743,9 @@ class CameraSessionController extends ChangeNotifier {
                 t.status == TransferStatus.downloading),
       );
       if (!alreadyQueued) {
-        _tasks.insert(0, TransferTaskItem(item: item));
+        final task = TransferTaskItem(item: item);
+        _tasks.insert(0, task);
+        _batchTasks.add(task);
       }
     }
     notifyListeners();
@@ -2537,6 +2768,9 @@ class CameraSessionController extends ChangeNotifier {
     } finally {
       _processingQueue = false;
       _currentSpeedBytesPerSec = 0;
+      if (_batchTasks.isNotEmpty && activeTransferCount == 0) {
+        _batchEndedAt = DateTime.now();
+      }
       notifyListeners();
     }
   }
@@ -2642,13 +2876,63 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
+  void cancelActiveTransfers() {
+    var changed = false;
+    for (final t in _tasks) {
+      if (t.status == TransferStatus.queued ||
+          t.status == TransferStatus.downloading) {
+        t.cancelToken.cancel();
+        if (t.status == TransferStatus.queued) {
+          t.status = TransferStatus.cancelled;
+        }
+        changed = true;
+      }
+    }
+    if (changed) {
+      _currentSpeedBytesPerSec = 0;
+      notifyListeners();
+    }
+  }
+
+  void retryFailedTransfers() {
+    final failed = _tasks
+        .where((t) => t.status == TransferStatus.failed)
+        .toList(growable: false);
+    if (failed.isEmpty) return;
+    final retryItems = failed.map((t) => t.item).toList(growable: false);
+    for (final t in failed) {
+      _tasks.remove(t);
+      _batchTasks.remove(t);
+    }
+    if (_batchTasks.isEmpty) {
+      _batchId++;
+      _batchStartedAt = DateTime.now();
+    }
+    _batchEndedAt = null;
+    for (final item in retryItems) {
+      final task = TransferTaskItem(item: item);
+      _tasks.insert(0, task);
+      _batchTasks.add(task);
+    }
+    notifyListeners();
+    if (!_processingQueue) {
+      unawaited(_drainQueue());
+    }
+  }
+
   void retryTask(TransferTaskItem task) {
     _tasks.remove(task);
+    _batchTasks.remove(task);
     enqueueItems([task.item]);
   }
 
   void clearCompletedTasks() {
     _tasks.removeWhere(
+      (t) =>
+          t.status == TransferStatus.completed ||
+          t.status == TransferStatus.cancelled,
+    );
+    _batchTasks.removeWhere(
       (t) =>
           t.status == TransferStatus.completed ||
           t.status == TransferStatus.cancelled,

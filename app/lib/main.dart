@@ -38,10 +38,12 @@ class ShutterDropApp extends StatefulWidget {
 class _ShutterDropAppState extends State<ShutterDropApp> {
   late final CameraSessionController _cameraController;
   late final FilterLibraryController _filterController;
+  late final GuestDropController _guestDropController;
   late final BleGpsController _bleController;
   late final ThemeModeController _themeModeController;
   late final bool _ownsCamera;
   late final bool _ownsFilters;
+  late final bool _ownsGuestDrop;
   late final bool _ownsBle;
   late final bool _ownsThemeMode;
 
@@ -50,17 +52,21 @@ class _ShutterDropAppState extends State<ShutterDropApp> {
     super.initState();
     _ownsCamera = widget.cameraController == null;
     _ownsFilters = widget.filterController == null;
+    _ownsGuestDrop = widget.guestDropController == null;
     _ownsBle = widget.bleController == null;
     _ownsThemeMode = widget.themeModeController == null;
 
     _cameraController = widget.cameraController ?? CameraSessionController();
     _filterController = widget.filterController ?? FilterLibraryController();
+    _guestDropController =
+        widget.guestDropController ?? GuestDropController();
     _bleController = widget.bleController ?? BleGpsController();
     _themeModeController =
         widget.themeModeController ?? ThemeModeController();
 
     _cameraController.init();
     _filterController.init();
+    _guestDropController.init();
     _bleController.attachSavedCameras(_cameraController.savedCameras);
     _bleController.init();
     _themeModeController.init();
@@ -70,6 +76,7 @@ class _ShutterDropAppState extends State<ShutterDropApp> {
   void dispose() {
     if (_ownsCamera) _cameraController.dispose();
     if (_ownsFilters) _filterController.dispose();
+    if (_ownsGuestDrop) _guestDropController.dispose();
     if (_ownsBle) _bleController.dispose();
     if (_ownsThemeMode) _themeModeController.dispose();
     super.dispose();
@@ -89,6 +96,7 @@ class _ShutterDropAppState extends State<ShutterDropApp> {
           home: ShutterDropShell(
             cameraController: _cameraController,
             filterController: _filterController,
+            guestDropController: _guestDropController,
             bleController: _bleController,
             themeModeController: _themeModeController,
             enableDeveloperTools: widget.enableDeveloperTools,
