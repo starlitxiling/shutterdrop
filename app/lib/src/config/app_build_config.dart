@@ -4,7 +4,7 @@ class AppBuildConfig {
   const AppBuildConfig._();
 
   /// Fallback version string synchronized with `app/pubspec.yaml`.
-  static const String appVersion = '0.3.0';
+  static const String appVersion = '0.4.0';
 
   /// GitHub repository slug (`owner/repo`) used for in-app Release checks.
   static const String githubRepo = 'starlitxiling/shutterdrop';
