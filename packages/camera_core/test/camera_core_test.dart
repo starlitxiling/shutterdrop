@@ -843,6 +843,19 @@ LUT_1D_SIZE 3
       expect(transport.propListCalls, 0);
       expect(transport.getObjectInfoCalls, 10);
     });
+
+    test('BuiltInFilterPresets ships 45 unique presets across expanded categories', () {
+      expect(BuiltInFilterPresets.all.length, 45);
+      final ids = BuiltInFilterPresets.all.map((p) => p.id).toSet();
+      expect(ids.length, BuiltInFilterPresets.all.length);
+      expect(BuiltInFilterPresets.categories, containsAll(['理光·徕卡', '氛围电影']));
+      for (final p in BuiltInFilterPresets.all) {
+        if (p.recipe != null) {
+          final lut = p.lut;
+          expect(lut, isNotNull, reason: 'Preset ${p.id} must build a LUT');
+        }
+      }
+    });
   });
 
   group('Multi-brand real-world RAW classification, preview & EXIF', () {

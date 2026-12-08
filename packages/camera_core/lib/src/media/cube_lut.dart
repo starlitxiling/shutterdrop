@@ -413,6 +413,8 @@ abstract final class BuiltInFilterPresets {
     '哈苏自然',
     '佳能人像',
     '经典胶片',
+    '理光·徕卡',
+    '氛围电影',
     '自定义',
   ];
 
@@ -898,6 +900,247 @@ abstract final class BuiltInFilterPresets {
     gradingBlending: 48,
   );
 
+  // --- Extended Built-in Recipes (Fuji / Film / Ricoh & Leica / Cinema) ---
+
+  static const NikonNp3Recipe _fujiPro400hRecipe = NikonNp3Recipe(
+    name: '富士 Pro 400H',
+    description: '通透空气感奶油青绿 · 柔美高光过曝宽容度',
+    contrast: -10,
+    brightness: 6,
+    saturation: -6,
+    highlights: -18,
+    shadows: 24,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'green': Np3ColorChannelAdj(hue: 8, chroma: 6, brightness: 8),
+      'cyan': Np3ColorChannelAdj(hue: -8, chroma: 14, brightness: 10),
+      'orange': Np3ColorChannelAdj(hue: 4, chroma: -6, brightness: 8),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 172, chroma: 10, brightness: 4),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 54, chroma: 8, brightness: 2),
+    gradingBlending: 46,
+  );
+
+  static const NikonNp3Recipe _fujiNostalgicNegRecipe = NikonNp3Recipe(
+    name: '富士 Nostalgic Neg',
+    description: '琥珀暖棕高光 + 浓郁层次的七十年代美国新彩色胶片感',
+    contrast: 8,
+    brightness: 2,
+    saturation: 4,
+    highlights: -12,
+    shadows: 12,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'orange': Np3ColorChannelAdj(hue: -4, chroma: 12, brightness: 4),
+      'yellow': Np3ColorChannelAdj(hue: -10, chroma: 14, brightness: 2),
+      'blue': Np3ColorChannelAdj(hue: -10, chroma: -8, brightness: -4),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 32, chroma: 12, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 42, chroma: 18, brightness: 2),
+    gradingBlending: 56,
+  );
+
+  static const NikonNp3Recipe _fujiEternaRecipe = NikonNp3Recipe(
+    name: '富士 Eterna 电影',
+    description: '低反差电影底片曲线 · 沉静柔和暗部与细腻青绿',
+    contrast: -14,
+    brightness: 2,
+    saturation: -16,
+    highlights: -20,
+    shadows: 26,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'green': Np3ColorChannelAdj(hue: 10, chroma: -10, brightness: 2),
+      'cyan': Np3ColorChannelAdj(hue: -6, chroma: 8, brightness: 0),
+      'red': Np3ColorChannelAdj(hue: 4, chroma: -8, brightness: 0),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 186, chroma: 14, brightness: 2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 48, chroma: 8, brightness: -2),
+    gradingBlending: 52,
+  );
+
+  static const NikonNp3Recipe _fujiAstiaRecipe = NikonNp3Recipe(
+    name: '富士 ASTIA 柔和',
+    description: '温和明快的反转片人像与日常晴天色调',
+    contrast: 4,
+    brightness: 5,
+    saturation: 6,
+    highlights: -10,
+    shadows: 14,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'orange': Np3ColorChannelAdj(hue: 3, chroma: 8, brightness: 8),
+      'red': Np3ColorChannelAdj(hue: 2, chroma: 6, brightness: 4),
+      'blue': Np3ColorChannelAdj(hue: -4, chroma: 10, brightness: 4),
+    },
+    highlightsWheel: Np3ColorWheel(hueDegrees: 40, chroma: 8, brightness: 2),
+    gradingBlending: 38,
+  );
+
+  static const NikonNp3Recipe _kodakEktarRecipe = NikonNp3Recipe(
+    name: 'Kodak Ektar 100',
+    description: '浓郁鲜明色彩与锐利微反差的风光负片之王',
+    contrast: 18,
+    brightness: 2,
+    saturation: 20,
+    highlights: -8,
+    shadows: 6,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: -2, chroma: 18, brightness: 2),
+      'blue': Np3ColorChannelAdj(hue: 4, chroma: 18, brightness: -4),
+      'yellow': Np3ColorChannelAdj(hue: -4, chroma: 14, brightness: 4),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 210, chroma: 8, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 38, chroma: 10, brightness: 2),
+    gradingBlending: 44,
+  );
+
+  static const NikonNp3Recipe _kodakTriXRecipe = NikonNp3Recipe(
+    name: 'Kodak Tri-X 400',
+    description: '经典街头纪实银盐黑白 · 硬朗扎实中灰反差',
+    contrast: 24,
+    brightness: -2,
+    saturation: -100,
+    highlights: -6,
+    shadows: -10,
+  );
+
+  static const NikonNp3Recipe _ilfordHp5Recipe = NikonNp3Recipe(
+    name: 'Ilford HP5 Plus',
+    description: '英伦宽容度柔和黑白 · 细腻暗部过渡适合人像与阴天',
+    contrast: 10,
+    brightness: 4,
+    saturation: -100,
+    highlights: -14,
+    shadows: 14,
+  );
+
+  static const NikonNp3Recipe _agfaVistaRecipe = NikonNp3Recipe(
+    name: 'Agfa Vista 200',
+    description: '微醺品红高光 + 鲜活街角红蓝胶片质感',
+    contrast: 12,
+    brightness: 4,
+    saturation: 10,
+    highlights: -8,
+    shadows: 10,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: 6, chroma: 16, brightness: 4),
+      'magenta': Np3ColorChannelAdj(hue: -6, chroma: 12, brightness: 4),
+      'green': Np3ColorChannelAdj(hue: -8, chroma: 10, brightness: 2),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 196, chroma: 10, brightness: 0),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 336, chroma: 10, brightness: 2),
+    gradingBlending: 48,
+  );
+
+  static const NikonNp3Recipe _ricohPositiveRecipe = NikonNp3Recipe(
+    name: '理光 GR 正片',
+    description: '经典 GR Positive Film · 深邃青蓝阴影与浓厚街拍色调',
+    contrast: 22,
+    brightness: -4,
+    saturation: 8,
+    highlights: -10,
+    shadows: -10,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'blue': Np3ColorChannelAdj(hue: 6, chroma: 16, brightness: -10),
+      'cyan': Np3ColorChannelAdj(hue: 4, chroma: 14, brightness: -6),
+      'yellow': Np3ColorChannelAdj(hue: -6, chroma: 10, brightness: -2),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 208, chroma: 16, brightness: -4),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 42, chroma: 8, brightness: 0),
+    gradingBlending: 56,
+  );
+
+  static const NikonNp3Recipe _ricohHiBwRecipe = NikonNp3Recipe(
+    name: '理光 GR 高反差黑白',
+    description: 'GR Hi-Contrast B&W · 极致黑白光影切割与粗颗粒街拍味',
+    contrast: 38,
+    brightness: -6,
+    saturation: -100,
+    highlights: 8,
+    shadows: -22,
+  );
+
+  static const NikonNp3Recipe _leicaMClassicRecipe = NikonNp3Recipe(
+    name: '徕卡 M 德味浓彩',
+    description: '厚重沉稳暗部与油润高光 · 极具立体感的光学德味',
+    contrast: 16,
+    brightness: -2,
+    saturation: 6,
+    highlights: -12,
+    shadows: -8,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: -4, chroma: 16, brightness: -2),
+      'orange': Np3ColorChannelAdj(hue: -4, chroma: 10, brightness: 2),
+      'blue': Np3ColorChannelAdj(hue: 4, chroma: 14, brightness: -8),
+      'green': Np3ColorChannelAdj(hue: -6, chroma: 8, brightness: -4),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 220, chroma: 10, brightness: -4),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 38, chroma: 12, brightness: 0),
+    gradingBlending: 52,
+  );
+
+  static const NikonNp3Recipe _leicaMonochromRecipe = NikonNp3Recipe(
+    name: '徕卡 Monochrom',
+    description: '高阶灰微反差单色 · 通透细腻像金属雕琢般的纯黑白影调',
+    contrast: 18,
+    brightness: 2,
+    saturation: -100,
+    highlights: -12,
+    shadows: 8,
+  );
+
+  static const NikonNp3Recipe _kyotoAutumnRecipe = NikonNp3Recipe(
+    name: '京都秋枫 · 暖棕',
+    description: '寺庙木棕 + 浓郁秋枫暖橙 · 沉静醇厚的复古旅拍调色',
+    contrast: 10,
+    brightness: 0,
+    saturation: 4,
+    highlights: -12,
+    shadows: 10,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: 4, chroma: 18, brightness: 2),
+      'orange': Np3ColorChannelAdj(hue: -4, chroma: 16, brightness: 4),
+      'yellow': Np3ColorChannelAdj(hue: -10, chroma: 8, brightness: 0),
+      'green': Np3ColorChannelAdj(hue: -12, chroma: -18, brightness: -4),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 32, chroma: 14, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 42, chroma: 16, brightness: 2),
+    gradingBlending: 54,
+  );
+
+  static const NikonNp3Recipe _forestCreamRecipe = NikonNp3Recipe(
+    name: '森系 · 奶油青调',
+    description: '低饱和柔雾绿意与干净灰白高光 · 治愈森系氛围感',
+    contrast: -8,
+    brightness: 4,
+    saturation: -12,
+    highlights: -16,
+    shadows: 20,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'green': Np3ColorChannelAdj(hue: 10, chroma: -10, brightness: 6),
+      'yellow': Np3ColorChannelAdj(hue: 12, chroma: -14, brightness: 6),
+      'cyan': Np3ColorChannelAdj(hue: -6, chroma: 12, brightness: 6),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 164, chroma: 14, brightness: 2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 50, chroma: 6, brightness: 2),
+    gradingBlending: 48,
+  );
+
+  static const NikonNp3Recipe _blueHourRecipe = NikonNp3Recipe(
+    name: '蓝调时刻 · 夜景',
+    description: '暮光深邃冷蓝与街灯暧昧暖橙碰撞的城市夜拍预设',
+    contrast: 14,
+    brightness: -2,
+    saturation: 6,
+    highlights: -10,
+    shadows: 8,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'blue': Np3ColorChannelAdj(hue: -6, chroma: 22, brightness: 4),
+      'cyan': Np3ColorChannelAdj(hue: 6, chroma: 16, brightness: 4),
+      'orange': Np3ColorChannelAdj(hue: -6, chroma: 16, brightness: 6),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 214, chroma: 20, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 36, chroma: 16, brightness: 2),
+    gradingBlending: 60,
+  );
+
   static const List<ColorFilterPreset> _allPresets = <ColorFilterPreset>[
     original,
     ColorFilterPreset(
@@ -1109,6 +1352,145 @@ abstract final class BuiltInFilterPresets {
     kodakGold,
     cinestill800t,
     streetMono,
+    ColorFilterPreset(
+      id: 'fuji_pro400h',
+      name: '富士 Pro 400H',
+      subtitle: '空气感奶油青绿日常胶片',
+      category: '富士胶片',
+      sceneTag: '景&人',
+      sourceBrand: CameraBrand.fujifilm,
+      accentHex: 0xFF00A86B,
+      recipe: _fujiPro400hRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'fuji_nostalgic_neg',
+      name: '富士 Nostalgic',
+      subtitle: '琥珀暖棕高光怀旧负片',
+      category: '富士胶片',
+      sceneTag: '景&人',
+      sourceBrand: CameraBrand.fujifilm,
+      accentHex: 0xFFF59E0B,
+      recipe: _fujiNostalgicNegRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'fuji_eterna',
+      name: '富士 Eterna',
+      subtitle: '低反差柔和银幕青绿电影感',
+      category: '富士胶片',
+      sceneTag: '拍景',
+      sourceBrand: CameraBrand.fujifilm,
+      accentHex: 0xFF14B8A6,
+      recipe: _fujiEternaRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'fuji_astia',
+      name: '富士 ASTIA',
+      subtitle: '温和通透肤色与明快日常调',
+      category: '富士胶片',
+      sceneTag: '拍人',
+      sourceBrand: CameraBrand.fujifilm,
+      accentHex: 0xFFFB7185,
+      recipe: _fujiAstiaRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'kodak_ektar_100',
+      name: 'Ektar 100',
+      subtitle: '高饱和鲜明风光负片',
+      category: '经典胶片',
+      sceneTag: '拍景',
+      accentHex: 0xFFEF4444,
+      recipe: _kodakEktarRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'kodak_trix_400',
+      name: 'Tri-X 400',
+      subtitle: '经典新闻纪实厚重黑白',
+      category: '经典胶片',
+      sceneTag: '拍景',
+      accentHex: 0xFF94A3B8,
+      recipe: _kodakTriXRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'ilford_hp5',
+      name: 'Ilford HP5',
+      subtitle: '柔和宽容度灰阶人文黑白',
+      category: '经典胶片',
+      sceneTag: '拍人',
+      accentHex: 0xFFCBD5E1,
+      recipe: _ilfordHp5Recipe,
+    ),
+    ColorFilterPreset(
+      id: 'agfa_vista_200',
+      name: 'Agfa Vista 200',
+      subtitle: '品红暖阳鲜活街角胶片',
+      category: '经典胶片',
+      sceneTag: '景&人',
+      accentHex: 0xFFF43F5E,
+      recipe: _agfaVistaRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'ricoh_gr_positive',
+      name: '理光 GR 正片',
+      subtitle: '高对比深青蓝街拍正片',
+      category: '理光·徕卡',
+      sceneTag: '拍景',
+      accentHex: 0xFF0EA5E9,
+      recipe: _ricohPositiveRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'ricoh_gr_hi_bw',
+      name: 'GR 高反差黑白',
+      subtitle: '硬派粗粝光影街拍单色',
+      category: '理光·徕卡',
+      sceneTag: '拍景',
+      accentHex: 0xFF64748B,
+      recipe: _ricohHiBwRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'leica_m_classic',
+      name: '徕卡 M 德味',
+      subtitle: '深沉暗部油润浓厚光学感',
+      category: '理光·徕卡',
+      sceneTag: '景&人',
+      accentHex: 0xFFDC2626,
+      recipe: _leicaMClassicRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'leica_monochrom',
+      name: '徕卡 Monochrom',
+      subtitle: '金属细腻微反差纯黑白',
+      category: '理光·徕卡',
+      sceneTag: '景&人',
+      accentHex: 0xFFE2E8F0,
+      recipe: _leicaMonochromRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'cinema_kyoto_autumn',
+      name: '京都秋枫 · 暖棕',
+      subtitle: '赤陶枫红与醇厚木棕调',
+      category: '氛围电影',
+      sceneTag: '拍景',
+      accentHex: 0xFFD97706,
+      recipe: _kyotoAutumnRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'cinema_forest_cream',
+      name: '森系 · 奶油青',
+      subtitle: '低饱和治愈森林雾绿感',
+      category: '氛围电影',
+      sceneTag: '景&人',
+      accentHex: 0xFF10B981,
+      recipe: _forestCreamRecipe,
+    ),
+    ColorFilterPreset(
+      id: 'cinema_blue_hour',
+      name: '蓝调时刻 · 夜景',
+      subtitle: '暮光深蓝与城市暖灯对比',
+      category: '氛围电影',
+      sceneTag: '拍景',
+      accentHex: 0xFF3B82F6,
+      recipe: _blueHourRecipe,
+    ),
   ];
 
   static List<ColorFilterPreset> get all => _allPresets;
