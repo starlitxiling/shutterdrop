@@ -4185,11 +4185,13 @@ void main() {
     });
 
     test(
-        'connectDevice(freshPairing: true) refreshes Nikon clientDeviceId and surfaces GATT 147 timeout hint',
+        'connectDevice(freshPairing: true) refreshes Nikon clientDeviceId, forces Classic re-bond even when bonded=true, and surfaces GATT 147 timeout hint',
         () async {
       final stored = <String>[];
       int? observedClientId;
       int? observedClientNonce;
+      var wroteTime2006 = false;
+      bool? observedForceRebond;
 
       nativeCallOverride = (call) async {
         switch (call.method) {
@@ -4213,6 +4215,25 @@ void main() {
             return null;
           case 'bleHasClassicCameraBond':
             return true;
+          case 'blePairClassicCamera':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            observedForceRebond = args['forceRebond'] == true;
+            return true;
+          case 'bleStartScan':
+            scheduleMicrotask(() {
+              emitNativeEvent({
+                'type': 'ble_device_found',
+                'deviceId': 'D2:31:5A:40:9A:01',
+                'name': 'Z_5_8002847',
+                'rssi': -41,
+                'bonded': true,
+                'isCamera': true,
+                'fromLiveScan': true,
+                'manufacturerCompanyId': NikonBleUuids.companyId,
+                'manufacturerData': [0x01, 0x01, 0x34, 0x12, 0x00],
+              });
+            });
+            return null;
           case 'bleConnect':
             return true;
           case 'bleEnableSubscription':
@@ -4221,10 +4242,13 @@ void main() {
             final args = Map<Object?, Object?>.from(call.arguments as Map);
             final uuid = args['characteristicUuid'].toString().toLowerCase();
             final copy = Uint8List.fromList(args['bytes'] as Uint8List);
-            if (uuid == NikonBleUuids.pairCharacteristic && copy[0] == 0x01) {
+            if (uuid == NikonBleUuids.timeCharacteristic) {
+              wroteTime2006 = true;
+            } else if (uuid == NikonBleUuids.pairCharacteristic &&
+                copy[0] == 0x01) {
               final stage1View = ByteData.sublistView(copy);
-              observedClientId = stage1View.getUint32(9, Endian.little);
-              observedClientNonce = stage1View.getUint32(13, Endian.little);
+              observedClientId ??= stage1View.getUint32(9, Endian.little);
+              observedClientNonce ??= stage1View.getUint32(13, Endian.little);
               final camTs8 = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
               final ourView = ByteData.sublistView(copy, 1, 9);
               final camView = ByteData.sublistView(camTs8);
@@ -4266,6 +4290,11 @@ void main() {
             }
             return true;
           case 'bleReadCharacteristic':
+            final args = Map<Object?, Object?>.from(call.arguments as Map);
+            final uuid = args['characteristicUuid'].toString().toLowerCase();
+            if (uuid == NikonBleUuids.serverDeviceNameCharacteristic) {
+              return Uint8List.fromList(ascii.encode('Z_5_8002847'));
+            }
             return Uint8List(0);
           default:
             return null;
@@ -4298,15 +4327,17 @@ void main() {
 
       const device = NativeBleDevice(
         deviceId: 'D2:31:5A:40:9A:00',
-        name: 'Nikon Camera',
+        name: 'Z_5_8002847',
         rssi: -42,
-        bonded: false,
+        bonded: true,
         isCamera: true,
         fromLiveScan: true,
         manufacturerCompanyId: NikonBleUuids.companyId,
         manufacturerData: [0x01, 0x01, 0x34, 0x12, 0x00],
       );
       expect(await ble.connectDevice(device, freshPairing: true), isTrue);
+      expect(wroteTime2006, isTrue);
+      expect(observedForceRebond, isTrue);
       expect(observedClientId, isNotNull);
       expect(observedClientId! & 0xFF, 0x01);
       final regeneratedIdentity =

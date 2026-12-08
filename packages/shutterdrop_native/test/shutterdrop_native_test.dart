@@ -581,6 +581,15 @@ void main() {
       ),
       isTrue,
     );
+    expect(
+      await ShutterDropNative.instance.blePairClassicCamera(
+        cameraName: 'Z 5_8002847',
+        serverDeviceName: 'Z_5_8002847',
+        timeout: const Duration(seconds: 30),
+        forceRebond: true,
+      ),
+      isTrue,
+    );
 
     expect(recordedCalls.map((c) => c.method), [
       'bindToCameraWifi',
@@ -593,6 +602,7 @@ void main() {
       'bleEnableSubscription',
       'bleCreateBond',
       'bleHasClassicCameraBond',
+      'blePairClassicCamera',
       'blePairClassicCamera',
     ]);
     expect(recordedCalls[0].arguments, {
@@ -627,6 +637,12 @@ void main() {
       'cameraName': 'Z 5_8002847',
       'serverDeviceName': 'Z_5_8002847',
       'timeoutMs': 30000,
+    });
+    expect(recordedCalls[11].arguments, {
+      'cameraName': 'Z 5_8002847',
+      'serverDeviceName': 'Z_5_8002847',
+      'timeoutMs': 30000,
+      'forceRebond': true,
     });
   });
 

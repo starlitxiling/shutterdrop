@@ -643,10 +643,12 @@ class ShutterDropNativePlugin :
                 val cameraName = call.argument<String>("cameraName") ?: ""
                 val serverDeviceName = call.argument<String>("serverDeviceName")
                 val timeoutMs = call.argument<Number>("timeoutMs")?.toLong() ?: 45_000L
+                val forceRebond = call.argument<Boolean>("forceRebond") ?: false
                 bleManager.pairClassicCamera(
                     cameraName = cameraName,
                     serverDeviceName = serverDeviceName,
                     timeoutMs = timeoutMs,
+                    forceRebond = forceRebond,
                 ) { ok ->
                     replyMain(result, ok)
                 }

@@ -444,11 +444,13 @@ class ShutterDropNative {
     required String cameraName,
     String? serverDeviceName,
     Duration timeout = const Duration(seconds: 45),
+    bool forceRebond = false,
   }) async {
     final ok = await _invokeSafe<bool>('blePairClassicCamera', {
       'cameraName': cameraName,
       if (serverDeviceName != null) 'serverDeviceName': serverDeviceName,
       'timeoutMs': timeout.inMilliseconds,
+      if (forceRebond) 'forceRebond': true,
     });
     return ok == true;
   }

@@ -768,10 +768,33 @@ class BleGattManager(
         return null
     }
 
+    private fun removeBondSafely(device: BluetoothDevice): Boolean {
+        return try {
+            val method = device.javaClass.getMethod("removeBond")
+            val result = (method.invoke(device) as? Boolean) ?: false
+            emitGattLog(
+                if (result) "INFO" else "ERR",
+                "",
+                ByteArray(0),
+                "Classic BT removeBond(${device.address}) returned $result",
+            )
+            result
+        } catch (e: Exception) {
+            emitGattLog(
+                "ERR",
+                "",
+                ByteArray(0),
+                "Classic BT removeBond(${device.address}) threw ${e.javaClass.simpleName}: ${e.message}",
+            )
+            false
+        }
+    }
+
     fun pairClassicCamera(
         cameraName: String,
         serverDeviceName: String?,
         timeoutMs: Long = 45_000L,
+        forceRebond: Boolean = false,
         onResult: (Boolean) -> Unit,
     ) {
         val btAdapter = adapter
@@ -803,7 +826,7 @@ class BleGattManager(
             null
         }
 
-        // 1. Short-circuit if an already-bonded Classic/Dual device matches the camera.
+        // 1. Check for an already-bonded Classic/Dual device matching the camera.
         val existingBonded = findBondedClassicDevice(
             btAdapter = btAdapter,
             localAdapterName = localAdapterName,
@@ -816,16 +839,182 @@ class BleGattManager(
             } catch (_: SecurityException) {
                 null
             } ?: cameraName
+            if (!forceRebond) {
+                emitGattLog(
+                    "INFO",
+                    "",
+                    ByteArray(0),
+                    "Classic BT already bonded with $bondedName (${existingBonded.address})",
+                )
+                onResult(true)
+                return
+            }
+
+            // Fresh manual pairing requested while Android still holds a stale Classic bond:
+            // remove the stale bond first so Android actually triggers a fresh 6-digit SSP pairing
+            // prompt on both the phone and the camera LCD.
+            cleanupClassicPairing()
+            stopScan()
+            val staleAddr = existingBonded.address?.uppercase()
             emitGattLog(
                 "INFO",
                 "",
                 ByteArray(0),
-                "Classic BT already bonded with $bondedName (${existingBonded.address})",
+                "Fresh pairing requested; removing stale Classic BT bond for $bondedName ($staleAddr)",
             )
-            onResult(true)
+            if (!removeBondSafely(existingBonded)) {
+                emitBleError(
+                    status = -1,
+                    operation = "removeBond",
+                    detail = "手机系统蓝牙仍保留旧的「$bondedName」配对记录且无法自动清除，请先在手机「设置 → 蓝牙」中取消配对该相机后再点配对",
+                )
+                onResult(false)
+                return
+            }
+
+            val unbondDone = AtomicBoolean(false)
+            var unbondReceiver: BroadcastReceiver? = null
+            lateinit var unbondPoll: Runnable
+            val unbondTimeout = Runnable {
+                if (!unbondDone.compareAndSet(false, true)) return@Runnable
+                mainHandler.removeCallbacks(unbondPoll)
+                unbondReceiver?.let {
+                    try {
+                        context.unregisterReceiver(it)
+                    } catch (_: Exception) {
+                    }
+                }
+                val stillBonded = try {
+                    existingBonded.bondState != BluetoothDevice.BOND_NONE
+                } catch (_: SecurityException) {
+                    true
+                }
+                if (stillBonded) {
+                    emitBleError(
+                        status = -1,
+                        operation = "removeBond",
+                        detail = "清除手机系统蓝牙中的旧「$bondedName」配对记录超时，请先在手机「设置 → 蓝牙」中手动取消配对后再点配对",
+                    )
+                    onResult(false)
+                } else {
+                    mainHandler.postDelayed({
+                        startClassicDiscoveryAndBond(
+                            btAdapter = btAdapter,
+                            localAdapterName = localAdapterName,
+                            cameraName = cameraName,
+                            serverDeviceName = serverDeviceName,
+                            staleClassicAddress = staleAddr,
+                            forceRebond = true,
+                            timeoutMs = timeoutMs,
+                            onResult = onResult,
+                        )
+                    }, 450L)
+                }
+            }
+
+            fun onUnbondCleared() {
+                if (!unbondDone.compareAndSet(false, true)) return
+                mainHandler.removeCallbacks(unbondPoll)
+                mainHandler.removeCallbacks(unbondTimeout)
+                unbondReceiver?.let {
+                    try {
+                        context.unregisterReceiver(it)
+                    } catch (_: Exception) {
+                    }
+                }
+                emitGattLog(
+                    "INFO",
+                    "",
+                    ByteArray(0),
+                    "Cleared stale Classic BT bond for $bondedName ($staleAddr); starting fresh Classic pairing",
+                )
+                mainHandler.postDelayed({
+                    startClassicDiscoveryAndBond(
+                        btAdapter = btAdapter,
+                        localAdapterName = localAdapterName,
+                        cameraName = cameraName,
+                        serverDeviceName = serverDeviceName,
+                        staleClassicAddress = staleAddr,
+                        forceRebond = true,
+                        timeoutMs = timeoutMs,
+                        onResult = onResult,
+                    )
+                }, 450L)
+            }
+
+            unbondPoll = Runnable {
+                if (unbondDone.get()) return@Runnable
+                val state = try {
+                    existingBonded.bondState
+                } catch (_: SecurityException) {
+                    BluetoothDevice.BOND_BONDED
+                }
+                if (state == BluetoothDevice.BOND_NONE) {
+                    onUnbondCleared()
+                } else {
+                    mainHandler.postDelayed(unbondPoll, 250L)
+                }
+            }
+
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+                    val dev = extractBluetoothDevice(intent) ?: return
+                    if (staleAddr != null && !dev.address.equals(staleAddr, ignoreCase = true)) return
+                    val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                    if (state == BluetoothDevice.BOND_NONE) {
+                        onUnbondCleared()
+                    }
+                }
+            }
+            unbondReceiver = receiver
+            try {
+                ContextCompat.registerReceiver(
+                    context,
+                    receiver,
+                    IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
+                    ContextCompat.RECEIVER_EXPORTED,
+                )
+            } catch (_: Exception) {
+                unbondReceiver = null
+            }
+
+            val initialState = try {
+                existingBonded.bondState
+            } catch (_: SecurityException) {
+                BluetoothDevice.BOND_BONDED
+            }
+            if (initialState == BluetoothDevice.BOND_NONE) {
+                onUnbondCleared()
+            } else {
+                mainHandler.postDelayed(unbondPoll, 250L)
+                mainHandler.postDelayed(unbondTimeout, 3_500L)
+            }
             return
         }
 
+        startClassicDiscoveryAndBond(
+            btAdapter = btAdapter,
+            localAdapterName = localAdapterName,
+            cameraName = cameraName,
+            serverDeviceName = serverDeviceName,
+            staleClassicAddress = null,
+            forceRebond = forceRebond,
+            timeoutMs = timeoutMs,
+            onResult = onResult,
+        )
+    }
+
+    private fun startClassicDiscoveryAndBond(
+        btAdapter: BluetoothAdapter,
+        localAdapterName: String?,
+        cameraName: String,
+        serverDeviceName: String?,
+        staleClassicAddress: String?,
+        forceRebond: Boolean,
+        timeoutMs: Long,
+        onResult: (Boolean) -> Unit,
+    ) {
         // 2. Clean up any prior classic pairing attempt and stop LE scanning so BR/EDR inquiry succeeds.
         cleanupClassicPairing()
         stopScan()
@@ -887,6 +1076,8 @@ class BleGattManager(
                         }
                         if (alreadyBonding) return
                         val found = extractBluetoothDevice(intent) ?: return
+                        val addressMatchesStale = !staleClassicAddress.isNullOrEmpty() &&
+                            found.address?.equals(staleClassicAddress, ignoreCase = true) == true
                         val foundName = try {
                             found.name?.trim()?.takeIf { it.isNotEmpty() }
                         } catch (_: SecurityException) {
@@ -894,14 +1085,16 @@ class BleGattManager(
                         } ?: intent.getStringExtra(BluetoothDevice.EXTRA_NAME)
                             ?.trim()
                             ?.takeIf { it.isNotEmpty() }
-                            ?: return
-                        if (localAdapterName != null &&
-                            foundName.equals(localAdapterName, ignoreCase = true)
-                        ) {
-                            return
-                        }
-                        if (!classicNamesMatch(foundName, cameraName, serverDeviceName)) {
-                            return
+                            ?: (if (addressMatchesStale) cameraName else return)
+                        if (!addressMatchesStale) {
+                            if (localAdapterName != null &&
+                                foundName.equals(localAdapterName, ignoreCase = true)
+                            ) {
+                                return
+                            }
+                            if (!classicNamesMatch(foundName, cameraName, serverDeviceName)) {
+                                return
+                            }
                         }
                         val foundType = try {
                             found.type
@@ -932,6 +1125,15 @@ class BleGattManager(
                             BluetoothDevice.BOND_NONE
                         }
                         if (currentBondState == BluetoothDevice.BOND_BONDED) {
+                            if (forceRebond) {
+                                emitBleError(
+                                    status = -1,
+                                    operation = "createBond",
+                                    detail = "手机系统蓝牙仍保留旧的「$foundName」配对记录，请先在手机「设置 → 蓝牙」中取消配对后重试",
+                                )
+                                completeClassic(false)
+                                return
+                            }
                             emitGattLog(
                                 "INFO",
                                 "",
