@@ -499,29 +499,22 @@ void main() {
       final gd = GuestDropController();
       addTearDown(gd.dispose);
 
-      // 1. ConnectScreen actions
+      // 1. Settings sheet actions on Shell (cleanly moved off home ConnectScreen)
       await tester.pumpWidget(
-        MaterialApp(
-          theme: buildShutterDropTheme(),
-          home: Scaffold(
-            body: ConnectScreen(
-              controller: cam,
-              onConnectedGoGallery: () {},
-              onConnectedGoTransfers: () {},
-            ),
-          ),
+        ShutterDropApp(
+          cameraController: cam,
+          filterController: filters,
+          guestDropController: gd,
         ),
       );
       await tester.pumpAndSettle();
 
-      final galleryRow = find.byKey(const Key('row_open_local_raw'));
-      await tester.scrollUntilVisible(
-        galleryRow,
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
+      await tester.tap(find.byKey(const Key('btn_open_settings')));
       await tester.pumpAndSettle();
-      expect(find.text('打开系统相册选原片'), findsOneWidget);
+      final galleryRow = find.byKey(const Key('row_open_local_raw'));
+      await tester.ensureVisible(galleryRow);
+      await tester.pumpAndSettle();
+      expect(find.text('从系统相册选原片'), findsOneWidget);
       await tester.tap(galleryRow);
       for (var i = 0; i < 40 && (cam.isConnecting || pickedGalleryCalls.isEmpty); i++) {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
@@ -529,12 +522,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(pickedGalleryCalls, [true]);
 
+      await tester.tap(find.byKey(const Key('btn_open_settings')));
+      await tester.pumpAndSettle();
       final fileMgrBtn = find.byKey(const Key('btn_connect_open_local_raw_files'));
-      await tester.scrollUntilVisible(
-        fileMgrBtn,
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
+      await tester.ensureVisible(fileMgrBtn);
       await tester.pumpAndSettle();
       await tester.tap(fileMgrBtn);
       for (var i = 0; i < 40 && (cam.isConnecting || pickedGalleryCalls.length < 2); i++) {
@@ -555,9 +546,7 @@ void main() {
               builder: (context, _) => GalleryScreen(
                 controller: cam,
                 filterController: filters,
-                guestDropController: gd,
                 onGoConnect: () {},
-                onGoGuestDrop: () {},
                 onGoTransfers: () {},
               ),
             ),
@@ -568,7 +557,7 @@ void main() {
 
       expect(cam.isConnected, isFalse);
       expect(cam.isConnecting, isFalse);
-      expect(find.text('打开系统相册选原片'), findsOneWidget);
+      expect(find.text('从系统相册选原片'), findsOneWidget);
       expect(find.text('从文件管理选 RAW'), findsOneWidget);
       await tester.tap(find.byKey(const Key('btn_open_local_raw')));
       for (var i = 0; i < 40 && (cam.isConnecting || !cam.isConnected); i++) {
@@ -3835,7 +3824,7 @@ void main() {
       expect(cam.isConnected, isFalse);
     });
 
-    testWidgets('ConnectScreen surfaces row_hero_ble_pairing inside main card and triggers callback', (tester) async {
+    testWidgets('ConnectScreen adapts unpaired guided-pair vs paired hero actions and triggers callback', (tester) async {
       final store = SavedCameraStore();
       final cam = CameraSessionController(
         savedCameras: store,
@@ -3845,7 +3834,8 @@ void main() {
       final ble = BleGpsController(savedCameras: store);
       addTearDown(ble.dispose);
 
-      var bleSheetOpened = false;
+      var guidedOpened = false;
+      var repairedOpened = false;
       await tester.pumpWidget(
         MaterialApp(
           theme: buildShutterDropTheme(),
@@ -3855,20 +3845,100 @@ void main() {
               bleController: ble,
               onConnectedGoGallery: () {},
               onConnectedGoTransfers: () {},
-              onOpenBleCompanion: () => bleSheetOpened = true,
+              onOpenGuidedPairing: ({initialBrand}) async {
+                guidedOpened = true;
+              },
+              onOpenBleCompanion: () => repairedOpened = true,
             ),
           ),
         ),
       );
       await tester.pumpAndSettle();
 
-      final bleRow = find.byKey(const Key('row_hero_ble_pairing'));
-      expect(bleRow, findsOneWidget);
-      expect(find.text('第一步：配对相机蓝牙（推荐）'), findsOneWidget);
-      await tester.ensureVisible(bleRow);
-      await tester.tap(bleRow);
+      final pairBtn = find.byKey(const Key('btn_guided_pair_camera'));
+      expect(pairBtn, findsOneWidget);
+      await tester.tap(pairBtn);
       await tester.pumpAndSettle();
-      expect(bleSheetOpened, isTrue);
+      expect(guidedOpened, isTrue);
+
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'NIKON Z 5',
+          wifiSsid: 'Z_5_8002847_SnapBridge',
+          lastGatewayHost: '192.168.1.1',
+          bleDeviceId: 'AA:BB:CC:DD:EE:11',
+          bleDeviceName: 'Z_5_8002847',
+          lastConnectedAt: DateTime(2026, 12, 8),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('btn_guided_pair_camera')), findsNothing);
+      final repairBtn = find.byKey(const Key('row_hero_ble_pairing'));
+      expect(repairBtn, findsOneWidget);
+      await tester.ensureVisible(repairBtn);
+      await tester.tap(repairBtn);
+      await tester.pumpAndSettle();
+      expect(repairedOpened, isTrue);
+    });
+
+    testWidgets('ShutterDropApp(enableDeveloperTools: false) hides debug tools, simulators, and home utility clutter', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      final cam = CameraSessionController();
+      addTearDown(cam.dispose);
+      final ble = BleGpsController();
+      addTearDown(ble.dispose);
+
+      await tester.pumpWidget(
+        ShutterDropApp(
+          cameraController: cam,
+          bleController: ble,
+          enableDeveloperTools: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('btn_open_debug_tools')), findsNothing);
+      expect(find.byKey(const Key('btn_open_ble_gps')), findsNothing);
+      expect(find.byKey(const Key('btn_sim_power_off_wake')), findsNothing);
+      expect(find.text('连接助手'), findsNothing);
+      expect(find.byKey(const Key('btn_open_settings')), findsOneWidget);
+      expect(find.byKey(const Key('btn_guided_pair_camera')), findsOneWidget);
+    });
+
+    test('VPN active + TimeoutException flags vpnHijackDetected for consumer diagnostic prompt', () async {
+      nativeCallOverride = (call) async {
+        switch (call.method) {
+          case 'bindToCurrentCameraWifi':
+            return <String, Object?>{
+              'bound': true,
+              'ssid': 'Z_5_8002847',
+              'gatewayIp': '192.168.1.1',
+            };
+          case 'isVpnActive':
+            return true;
+          default:
+            return null;
+        }
+      };
+
+      final cam = CameraSessionController(
+        wifiConnector: ({required protocol, required host, required port}) async {
+          throw TimeoutException('PTP/IP handshake timed out');
+        },
+      );
+      addTearDown(cam.dispose);
+      final ble = BleGpsController();
+      addTearDown(ble.dispose);
+
+      final ok = await cam.smartDownloadConnect(
+        brand: CameraBrand.nikon,
+        ble: ble,
+      );
+      expect(ok, isFalse);
+      expect(cam.vpnHijackDetected, isTrue);
+      expect(cam.statusError, contains('绕过局域网'));
     });
 
     test('CameraSessionController pages media (36/page) and caches empty thumbnail failures', () async {
@@ -3945,9 +4015,7 @@ void main() {
             body: GalleryScreen(
               controller: cam,
               filterController: filters,
-              guestDropController: gd,
               onGoConnect: () {},
-              onGoGuestDrop: () {},
               onGoTransfers: () {},
               isActive: isActive,
             ),
