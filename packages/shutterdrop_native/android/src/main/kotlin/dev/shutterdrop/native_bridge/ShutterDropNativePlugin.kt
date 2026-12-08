@@ -21,6 +21,8 @@ import android.webkit.MimeTypeMap
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import dev.shutterdrop.native_bridge.ble.BleGattManager
+import dev.shutterdrop.native_bridge.service.ShutterDropForegroundService
+import dev.shutterdrop.native_bridge.service.TaskRemovedContext
 import dev.shutterdrop.native_bridge.share.NativeShareHelper
 import dev.shutterdrop.native_bridge.storage.MediaStoreSaver
 import dev.shutterdrop.native_bridge.usb.AndroidUsbBulkChannel
@@ -48,7 +50,8 @@ class ShutterDropNativePlugin :
     EventChannel.StreamHandler,
     ActivityAware,
     PluginRegistry.ActivityResultListener,
-    PluginRegistry.RequestPermissionsResultListener {
+    PluginRegistry.RequestPermissionsResultListener,
+    PluginRegistry.NewIntentListener {
 
     companion object {
         private const val FILE_PICK_REQ_CODE = 42091
@@ -56,6 +59,7 @@ class ShutterDropNativePlugin :
         private const val LOCATION_PERMISSION_REQ_CODE = 42093
         private const val LOCAL_MEDIA_PICK_REQ_CODE = 42094
         private const val MEDIA_LOCATION_PERMISSION_REQ_CODE = 42095
+        private const val NOTIFICATION_PERMISSION_REQ_CODE = 42096
         private const val MAX_TEXT_FILE_BYTES = 8 * 1024 * 1024
         internal const val MAX_LOCAL_MEDIA_FILE_BYTES = 512L * 1024L * 1024L
         internal const val FILE_COPY_BUFFER_BYTES = 256 * 1024
@@ -187,6 +191,7 @@ class ShutterDropNativePlugin :
     private val pendingPermissionResults = mutableMapOf<Int, MutableList<MethodChannel.Result>>()
 
     private var eventSink: EventChannel.EventSink? = null
+    private var pendingServiceAction: String? = null
     private var usbChannel: AndroidUsbBulkChannel? = null
     private var usbProtocol: UsbPtpProtocol? = null
 
@@ -222,9 +227,21 @@ class ShutterDropNativePlugin :
         mediaSaver = MediaStoreSaver(context)
         shareHelper = NativeShareHelper(context)
         bleManager = BleGattManager(context) { event -> emitEvent(event) }
+
+        ShutterDropForegroundService.autoSleepOnClose =
+            ShutterDropForegroundService.readPersistedAutoSleep(context)
+        ShutterDropForegroundService.actionListener = { action ->
+            handleServiceNotificationAction(action)
+        }
+        ShutterDropForegroundService.taskRemovedHandler = { taskCtx ->
+            handleTaskRemovedCleanup(taskCtx)
+        }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        ShutterDropForegroundService.actionListener = null
+        ShutterDropForegroundService.taskRemovedHandler = null
+        ShutterDropForegroundService.stopFromPlugin(context, cancelAlerts = false)
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         for (waiters in pendingPermissionResults.values) {
@@ -243,10 +260,76 @@ class ShutterDropNativePlugin :
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events
+        val queued = pendingServiceAction
+        if (queued != null && events != null) {
+            pendingServiceAction = null
+            emitEvent(mapOf("type" to "service_action", "action" to queued))
+        }
     }
 
     override fun onCancel(arguments: Any?) {
         eventSink = null
+    }
+
+    private fun handleServiceNotificationAction(action: String) {
+        if (eventSink != null) {
+            emitEvent(mapOf("type" to "service_action", "action" to action))
+            return
+        }
+        when (action) {
+            ShutterDropForegroundService.SERVICE_ACTION_SLEEP_CAMERA -> {
+                dispatchNativeBestEffortSleep()
+                wifiBinder.unbind()
+                wifiBinder.unbindCellularInternet()
+                ShutterDropForegroundService.stopFromPlugin(context, cancelAlerts = false)
+            }
+            ShutterDropForegroundService.SERVICE_ACTION_DISCONNECT_CAMERA -> {
+                wifiBinder.unbind()
+                wifiBinder.unbindCellularInternet()
+                ShutterDropForegroundService.stopFromPlugin(context, cancelAlerts = false)
+            }
+            else -> {
+                pendingServiceAction = action
+            }
+        }
+    }
+
+    private fun handleTaskRemovedCleanup(taskCtx: TaskRemovedContext): Boolean {
+        if (taskCtx.wasTransferring) {
+            emitEvent(mapOf("type" to "service_action", "action" to "task_removed_abort_transfer"))
+            closeUsb()
+        }
+        var dispatchedSleep = false
+        if (taskCtx.wasConnected && taskCtx.autoSleepOnClose) {
+            emitEvent(mapOf("type" to "service_action", "action" to "task_removed_sleep"))
+            dispatchedSleep = dispatchNativeBestEffortSleep()
+        }
+        wifiBinder.unbind()
+        wifiBinder.unbindCellularInternet()
+        return dispatchedSleep
+    }
+
+    private fun dispatchNativeBestEffortSleep(): Boolean {
+        val charUuid = ShutterDropForegroundService.sleepCharacteristicUuid
+        val payload = ShutterDropForegroundService.sleepPayloadBytes
+        if (!bleManager.isGattConnected() || charUuid.isBlank() || payload.isEmpty()) {
+            return false
+        }
+        bleManager.writeCharacteristic(charUuid, payload) { _ -> }
+        return true
+    }
+
+    private fun consumeServiceActionFromIntent(intent: Intent?) {
+        val action = intent?.getStringExtra(ShutterDropForegroundService.EXTRA_SERVICE_ACTION)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return
+        intent.removeExtra(ShutterDropForegroundService.EXTRA_SERVICE_ACTION)
+        if (eventSink != null) {
+            emitEvent(mapOf("type" to "service_action", "action" to action))
+        } else {
+            pendingServiceAction = action
+        }
     }
 
     private fun emitEvent(payload: Map<String, Any?>) {
@@ -305,6 +388,82 @@ class ShutterDropNativePlugin :
                     requireAll = false,
                     result = result,
                 )
+            }
+
+            "requestNotificationPermission" -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    result.success(true)
+                } else {
+                    requestRuntimePermissions(
+                        requestCode = NOTIFICATION_PERMISSION_REQ_CODE,
+                        permissions = arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        requireAll = true,
+                        result = result,
+                    )
+                }
+            }
+
+            "getAutoSleepOnClose" -> {
+                result.success(ShutterDropForegroundService.readPersistedAutoSleep(context))
+            }
+
+            "setAutoSleepOnClose" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: true
+                ShutterDropForegroundService.savePersistedAutoSleep(context, enabled)
+                val sleepUuid = call.argument<String>("sleepCharacteristicUuid")
+                if (!sleepUuid.isNullOrBlank()) {
+                    ShutterDropForegroundService.sleepCharacteristicUuid = sleepUuid
+                }
+                val rawPayload = call.argument<Any>("sleepPayload")
+                if (rawPayload != null) {
+                    val bytes = extractByteArray(rawPayload)
+                    if (bytes.isNotEmpty()) {
+                        ShutterDropForegroundService.sleepPayloadBytes = bytes
+                    }
+                }
+                result.success(null)
+            }
+
+            "updateForegroundService" -> {
+                val mode = call.argument<String>("mode") ?: ShutterDropForegroundService.MODE_CONNECTED_IDLE
+                val title = call.argument<String>("title") ?: "ShutterDrop"
+                val text = call.argument<String>("text") ?: ""
+                val bigText = call.argument<String>("bigText")
+                val subText = call.argument<String>("subText")
+                val progress = call.argument<Number>("progress")?.toInt()
+                val maxProgress = call.argument<Number>("maxProgress")?.toInt()
+                val cameraModel = call.argument<String>("cameraModel")
+                val completedCount = call.argument<Number>("completedCount")?.toInt()
+                val totalCount = call.argument<Number>("totalCount")?.toInt()
+                val autoSleep = call.argument<Boolean>("autoSleepOnClose")
+                val sleepCharUuid = call.argument<String>("sleepCharacteristicUuid")
+                val rawSleepPayload = call.argument<Any>("sleepPayload")
+                val sleepPayload = if (rawSleepPayload != null) extractByteArray(rawSleepPayload) else null
+                val stopForegroundOnAlert = call.argument<Boolean>("stopForegroundOnAlert") ?: false
+                val ok = ShutterDropForegroundService.updateFromPlugin(
+                    context = context,
+                    mode = mode,
+                    title = title,
+                    text = text,
+                    bigText = bigText,
+                    subText = subText,
+                    progress = progress,
+                    maxProgress = maxProgress,
+                    cameraModel = cameraModel,
+                    completedCount = completedCount,
+                    totalCount = totalCount,
+                    autoSleep = autoSleep,
+                    sleepCharUuid = sleepCharUuid,
+                    sleepPayload = sleepPayload,
+                    stopForegroundOnAlert = stopForegroundOnAlert,
+                )
+                result.success(ok)
+            }
+
+            "stopForegroundService" -> {
+                val cancelAlerts = call.argument<Boolean>("cancelAlerts") ?: false
+                ShutterDropForegroundService.stopFromPlugin(context, cancelAlerts = cancelAlerts)
+                result.success(null)
             }
 
             "listUsbCameras" -> {
@@ -739,11 +898,14 @@ class ShutterDropNativePlugin :
         activityBinding = binding
         binding.addActivityResultListener(this)
         binding.addRequestPermissionsResultListener(this)
+        binding.addOnNewIntentListener(this)
+        consumeServiceActionFromIntent(binding.activity.intent)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
         activityBinding?.removeActivityResultListener(this)
         activityBinding?.removeRequestPermissionsResultListener(this)
+        activityBinding?.removeOnNewIntentListener(this)
         activityBinding = null
         activity = null
     }
@@ -755,8 +917,14 @@ class ShutterDropNativePlugin :
     override fun onDetachedFromActivity() {
         activityBinding?.removeActivityResultListener(this)
         activityBinding?.removeRequestPermissionsResultListener(this)
+        activityBinding?.removeOnNewIntentListener(this)
         activityBinding = null
         activity = null
+    }
+
+    override fun onNewIntent(intent: Intent): Boolean {
+        consumeServiceActionFromIntent(intent)
+        return false
     }
 
     override fun onRequestPermissionsResult(
@@ -777,12 +945,15 @@ class ShutterDropNativePlugin :
             }
             return true
         }
-        if (requestCode != BLE_PERMISSION_REQ_CODE && requestCode != LOCATION_PERMISSION_REQ_CODE) {
+        if (requestCode != BLE_PERMISSION_REQ_CODE &&
+            requestCode != LOCATION_PERMISSION_REQ_CODE &&
+            requestCode != NOTIFICATION_PERMISSION_REQ_CODE
+        ) {
             return false
         }
         val waiters = pendingPermissionResults.remove(requestCode) ?: return true
         val granted = when (requestCode) {
-            BLE_PERMISSION_REQ_CODE ->
+            BLE_PERMISSION_REQ_CODE, NOTIFICATION_PERMISSION_REQ_CODE ->
                 grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             LOCATION_PERMISSION_REQ_CODE ->
                 grantResults.any { it == PackageManager.PERMISSION_GRANTED }

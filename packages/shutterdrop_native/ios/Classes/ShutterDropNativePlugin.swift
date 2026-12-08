@@ -249,6 +249,24 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
             UserDefaults.standard.set(values, forKey: key)
             result(nil)
 
+        case "requestNotificationPermission":
+            result(true)
+
+        case "getAutoSleepOnClose":
+            let value = UserDefaults.standard.object(forKey: "auto_sleep_on_close") as? Bool ?? true
+            result(value)
+
+        case "setAutoSleepOnClose":
+            let enabled = args["enabled"] as? Bool ?? true
+            UserDefaults.standard.set(enabled, forKey: "auto_sleep_on_close")
+            result(nil)
+
+        case "updateForegroundService":
+            result(true)
+
+        case "stopForegroundService":
+            result(nil)
+
         default:
             result(FlutterMethodNotImplemented)
         }

@@ -861,4 +861,95 @@ void main() {
       await sub.cancel();
     });
   });
+
+  group('Foreground service, notifications & auto-sleep bridge', () {
+    const cameraChannel = MethodChannel('dev.shutterdrop.app/camera');
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, null);
+    });
+
+    test('forwards foreground service updates, notification permission, and auto-sleep prefs', () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'requestNotificationPermission':
+            return true;
+          case 'getAutoSleepOnClose':
+            return false;
+          case 'updateForegroundService':
+            return true;
+          default:
+            return null;
+        }
+      });
+
+      final perm =
+          await ShutterDropNative.instance.requestNotificationPermission();
+      expect(perm, isTrue);
+
+      final autoSleep = await ShutterDropNative.instance.getAutoSleepOnClose();
+      expect(autoSleep, isFalse);
+
+      await ShutterDropNative.instance.setAutoSleepOnClose(
+        enabled: true,
+        sleepCharacteristicUuid: '00002005-3dd4-4255-8d62-6dc7b9bd5561',
+        sleepPayload: Uint8List.fromList([0x80]),
+      );
+
+      final updated = await ShutterDropNative.instance.updateForegroundService(
+        mode: 'transferring',
+        title: '正在导入 1/3 张 · Nikon Z 5',
+        text: 'DSC_0001.JPG · 10.0 MB/s · 剩余约 2 秒',
+        subText: '33%',
+        progress: 33,
+        maxProgress: 100,
+        cameraModel: 'Nikon Z 5',
+        completedCount: 0,
+        totalCount: 3,
+        autoSleepOnClose: true,
+        sleepCharacteristicUuid: '00002005-3dd4-4255-8d62-6dc7b9bd5561',
+        sleepPayload: Uint8List.fromList([0x80]),
+      );
+      expect(updated, isTrue);
+
+      await ShutterDropNative.instance.stopForegroundService(cancelAlerts: true);
+
+      expect(
+        calls.map((c) => c.method).toList(),
+        [
+          'requestNotificationPermission',
+          'getAutoSleepOnClose',
+          'setAutoSleepOnClose',
+          'updateForegroundService',
+          'stopForegroundService',
+        ],
+      );
+      final setArgs = Map<Object?, Object?>.from(calls[2].arguments as Map);
+      expect(setArgs['enabled'], isTrue);
+      expect(
+        setArgs['sleepCharacteristicUuid'],
+        '00002005-3dd4-4255-8d62-6dc7b9bd5561',
+      );
+      expect(setArgs['sleepPayload'], Uint8List.fromList([0x80]));
+
+      final fgsArgs = Map<Object?, Object?>.from(calls[3].arguments as Map);
+      expect(fgsArgs['mode'], 'transferring');
+      expect(fgsArgs['progress'], 33);
+      expect(fgsArgs['subText'], '33%');
+
+      final stopArgs = Map<Object?, Object?>.from(calls[4].arguments as Map);
+      expect(stopArgs['cancelAlerts'], isTrue);
+    });
+
+    test('getAutoSleepOnClose defaults to true when plugin is absent', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, null);
+      final autoSleep = await ShutterDropNative.instance.getAutoSleepOnClose();
+      expect(autoSleep, isTrue);
+    });
+  });
 }

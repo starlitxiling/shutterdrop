@@ -643,6 +643,8 @@ class BleGattManager(
         }
     }
 
+    fun isGattConnected(): Boolean = synchronized(gattLock) { activeGatt != null }
+
     fun disconnect() {
         cleanupClassicPairing()
         val gattToClose: BluetoothGatt?

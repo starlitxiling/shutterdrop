@@ -349,6 +349,77 @@ class ShutterDropNative {
     return ok == true;
   }
 
+  // --- Foreground Service, Notifications & Auto-Sleep on App Close ---
+
+  Future<bool> requestNotificationPermission() async {
+    final ok = await _invokeSafe<bool>('requestNotificationPermission');
+    return ok == true;
+  }
+
+  Future<bool> getAutoSleepOnClose() async {
+    final enabled = await _invokeSafe<bool>('getAutoSleepOnClose');
+    return enabled ?? true;
+  }
+
+  Future<void> setAutoSleepOnClose({
+    required bool enabled,
+    String? sleepCharacteristicUuid,
+    Uint8List? sleepPayload,
+  }) async {
+    await _invokeSafe<void>('setAutoSleepOnClose', {
+      'enabled': enabled,
+      if (sleepCharacteristicUuid != null &&
+          sleepCharacteristicUuid.trim().isNotEmpty)
+        'sleepCharacteristicUuid': sleepCharacteristicUuid.trim(),
+      if (sleepPayload != null && sleepPayload.isNotEmpty)
+        'sleepPayload': sleepPayload,
+    });
+  }
+
+  Future<bool> updateForegroundService({
+    required String mode,
+    required String title,
+    required String text,
+    String? bigText,
+    String? subText,
+    int? progress,
+    int? maxProgress,
+    String? cameraModel,
+    int? completedCount,
+    int? totalCount,
+    bool? autoSleepOnClose,
+    String? sleepCharacteristicUuid,
+    Uint8List? sleepPayload,
+    bool stopForegroundOnAlert = false,
+  }) async {
+    final ok = await _invokeSafe<bool>('updateForegroundService', {
+      'mode': mode,
+      'title': title,
+      'text': text,
+      if (bigText != null) 'bigText': bigText,
+      if (subText != null) 'subText': subText,
+      if (progress != null) 'progress': progress,
+      if (maxProgress != null) 'maxProgress': maxProgress,
+      if (cameraModel != null) 'cameraModel': cameraModel,
+      if (completedCount != null) 'completedCount': completedCount,
+      if (totalCount != null) 'totalCount': totalCount,
+      if (autoSleepOnClose != null) 'autoSleepOnClose': autoSleepOnClose,
+      if (sleepCharacteristicUuid != null &&
+          sleepCharacteristicUuid.trim().isNotEmpty)
+        'sleepCharacteristicUuid': sleepCharacteristicUuid.trim(),
+      if (sleepPayload != null && sleepPayload.isNotEmpty)
+        'sleepPayload': sleepPayload,
+      if (stopForegroundOnAlert) 'stopForegroundOnAlert': true,
+    });
+    return ok == true;
+  }
+
+  Future<void> stopForegroundService({bool cancelAlerts = false}) async {
+    await _invokeSafe<void>('stopForegroundService', {
+      if (cancelAlerts) 'cancelAlerts': true,
+    });
+  }
+
   Future<void> bleStartScan({String? serviceUuid}) async {
     await _invokeSafe<void>('bleStartScan', {
       if (serviceUuid != null) 'serviceUuid': serviceUuid,
