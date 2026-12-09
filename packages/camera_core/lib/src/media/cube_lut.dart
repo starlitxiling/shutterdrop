@@ -613,11 +613,36 @@ abstract final class BuiltInFilterPresets {
     category: '哈苏自然',
     sourceBrand: CameraBrand.hasselblad,
     accentHex: 0xFFFF7A2F,
+    // Row sums === 1.000, zero offset: boosts color purity while anchoring gray/white.
     colorMatrix: <double>[
-      1.06, -0.02, -0.02, 0, 2,
-      -0.01, 1.05, -0.01, 0, 2,
-      -0.02, 0.01, 1.07, 0, 1,
+      1.04, -0.02, -0.02, 0, 0,
+      -0.015, 1.03, -0.015, 0, 0,
+      -0.015, -0.015, 1.03, 0, 0,
       0, 0, 0, 1, 0,
+    ],
+  );
+
+  static const NikonNp3Recipe _classicChromeRecipe = NikonNp3Recipe(
+    name: '富士 CC',
+    description: '经典负片低饱和纪实 · 砖红克制、暗部扎实与深青天空',
+    contrast: 14,
+    saturation: -12,
+    highlights: -10,
+    shadows: -6,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: 6, chroma: -14, brightness: -4),
+      'orange': Np3ColorChannelAdj(hue: 2, chroma: -8, brightness: 4),
+      'green': Np3ColorChannelAdj(hue: 10, chroma: -24, brightness: -8),
+      'blue': Np3ColorChannelAdj(hue: -10, chroma: -8, brightness: -10),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 195, chroma: 6, brightness: 0),
+    gradingBlending: 46,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.20, 0.17),
+      (0.50, 0.50),
+      (0.82, 0.85),
+      (1.0, 1.0),
     ],
   );
 
@@ -626,14 +651,10 @@ abstract final class BuiltInFilterPresets {
     name: '富士 CC',
     subtitle: '经典负片低饱和纪实',
     category: '富士胶片',
+    sceneTag: '拍景',
     sourceBrand: CameraBrand.fujifilm,
     accentHex: 0xFF00A86B,
-    colorMatrix: <double>[
-      0.92, 0.08, 0.02, 0, -4,
-      0.03, 0.94, 0.05, 0, -2,
-      0.02, 0.07, 0.98, 0, 4,
-      0, 0, 0, 1, 0,
-    ],
+    recipe: _classicChromeRecipe,
   );
 
   static const fujiAcros = ColorFilterPreset(
@@ -643,10 +664,11 @@ abstract final class BuiltInFilterPresets {
     category: '富士胶片',
     sourceBrand: CameraBrand.fujifilm,
     accentHex: 0xFFCBD5E1,
+    // Orthopanchromatic green-sensitized silver halide weights (0->0, 255->255).
     colorMatrix: <double>[
-      0.26, 0.62, 0.14, 0, -8,
-      0.26, 0.62, 0.14, 0, -8,
-      0.26, 0.62, 0.14, 0, -8,
+      0.25, 0.65, 0.135, 0, -5,
+      0.25, 0.65, 0.135, 0, -5,
+      0.25, 0.65, 0.135, 0, -5,
       0, 0, 0, 1, 0,
     ],
   );
@@ -658,11 +680,35 @@ abstract final class BuiltInFilterPresets {
     category: '索尼创意',
     sourceBrand: CameraBrand.sony,
     accentHex: 0xFFF26522,
+    // Row sums === 1.000, zero offset: vibrant separation without +6% highlight clip.
     colorMatrix: <double>[
-      1.12, -0.04, -0.02, 0, 4,
-      -0.02, 1.10, -0.02, 0, 4,
-      -0.03, -0.01, 1.12, 0, 4,
+      1.09, -0.06, -0.03, 0, 0,
+      -0.03, 1.07, -0.04, 0, 0,
+      -0.04, -0.05, 1.09, 0, 0,
       0, 0, 0, 1, 0,
+    ],
+  );
+
+  static const NikonNp3Recipe _portra400Recipe = NikonNp3Recipe(
+    name: 'Portra 400',
+    description: 'Kodak Portra 400 · 干净白点、柔和高光滚降与暖蜜桃肤色',
+    contrast: -4,
+    brightness: 3,
+    saturation: -2,
+    highlights: -16,
+    shadows: 12,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'orange': Np3ColorChannelAdj(hue: -2, chroma: -4, brightness: 8),
+      'yellow': Np3ColorChannelAdj(hue: -8, chroma: -6, brightness: 4),
+      'blue': Np3ColorChannelAdj(hue: -8, chroma: 6, brightness: 2),
+    },
+    midtonesWheel: Np3ColorWheel(hueDegrees: 36, chroma: 6, brightness: 0),
+    gradingBlending: 48,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.25, 0.24),
+      (0.75, 0.77),
+      (1.0, 0.99),
     ],
   );
 
@@ -671,12 +717,31 @@ abstract final class BuiltInFilterPresets {
     name: 'Portra 400',
     subtitle: '人像暖肤柔和光影',
     category: '经典胶片',
+    sceneTag: '拍人',
     accentHex: 0xFFF5B731,
-    colorMatrix: <double>[
-      1.10, 0.06, -0.04, 0, 8,
-      0.02, 1.04, 0.00, 0, 4,
-      -0.03, 0.02, 0.92, 0, -2,
-      0, 0, 0, 1, 0,
+    recipe: _portra400Recipe,
+  );
+
+  static const NikonNp3Recipe _kodakGoldRecipe = NikonNp3Recipe(
+    name: 'Gold 200',
+    description: 'Kodak Gold 200 · 阳光琥珀暖中调与干净白点守恒',
+    contrast: 8,
+    saturation: 8,
+    highlights: -10,
+    shadows: 6,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'yellow': Np3ColorChannelAdj(hue: -8, chroma: 14, brightness: 4),
+      'orange': Np3ColorChannelAdj(hue: -2, chroma: 8, brightness: 4),
+      'blue': Np3ColorChannelAdj(hue: -4, chroma: 10, brightness: -4),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 35, chroma: 6, brightness: 0),
+    midtonesWheel: Np3ColorWheel(hueDegrees: 42, chroma: 10, brightness: 0),
+    gradingBlending: 50,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.22, 0.20),
+      (0.76, 0.80),
+      (1.0, 1.0),
     ],
   );
 
@@ -685,12 +750,33 @@ abstract final class BuiltInFilterPresets {
     name: 'Gold 200',
     subtitle: '阳光琥珀复古暖调',
     category: '经典胶片',
+    sceneTag: '景&人',
     accentHex: 0xFFEAB308,
-    colorMatrix: <double>[
-      1.14, 0.04, -0.06, 0, 10,
-      0.04, 1.03, -0.03, 0, 4,
-      -0.05, 0.00, 0.86, 0, -6,
-      0, 0, 0, 1, 0,
+    recipe: _kodakGoldRecipe,
+  );
+
+  static const NikonNp3Recipe _cinestill800tRecipe = NikonNp3Recipe(
+    name: '800T 夜景',
+    description: 'CineStill 800T · 冷青夜色阴影 + 暖钨丝肤色与霓虹红高光分离',
+    contrast: 12,
+    saturation: -4,
+    highlights: -10,
+    shadows: 6,
+    colorBlender: <String, Np3ColorChannelAdj>{
+      'red': Np3ColorChannelAdj(hue: 4, chroma: 20, brightness: 4),
+      'orange': Np3ColorChannelAdj(hue: -2, chroma: 8, brightness: 6),
+      'cyan': Np3ColorChannelAdj(hue: -6, chroma: 16, brightness: 2),
+      'blue': Np3ColorChannelAdj(hue: -10, chroma: 14, brightness: -2),
+    },
+    shadowsWheel: Np3ColorWheel(hueDegrees: 196, chroma: 18, brightness: 0),
+    midtonesWheel: Np3ColorWheel(hueDegrees: 202, chroma: 8, brightness: 0),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 28, chroma: 10, brightness: 0),
+    gradingBlending: 56,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.20, 0.18),
+      (0.78, 0.82),
+      (1.0, 1.0),
     ],
   );
 
@@ -699,13 +785,9 @@ abstract final class BuiltInFilterPresets {
     name: '800T 夜景',
     subtitle: '冷青暗部电影钨丝感',
     category: '经典胶片',
+    sceneTag: '拍景',
     accentHex: 0xFF38BDF8,
-    colorMatrix: <double>[
-      0.96, -0.02, 0.08, 0, -6,
-      0.02, 1.02, 0.06, 0, 2,
-      0.06, 0.10, 1.12, 0, 12,
-      0, 0, 0, 1, 0,
-    ],
+    recipe: _cinestill800tRecipe,
   );
 
   static const streetMono = ColorFilterPreset(
@@ -714,10 +796,11 @@ abstract final class BuiltInFilterPresets {
     subtitle: '高反差街头单色颗粒',
     category: '经典胶片',
     accentHex: 0xFFE5E7EB,
+    // Calibrated slope 1.08 centered with -10 toe so top highlights stay intact.
     colorMatrix: <double>[
-      0.34, 0.66, 0.14, 0, -16,
-      0.34, 0.66, 0.14, 0, -16,
-      0.34, 0.66, 0.14, 0, -16,
+      0.34, 0.64, 0.10, 0, -10,
+      0.34, 0.64, 0.10, 0, -10,
+      0.34, 0.64, 0.10, 0, -10,
       0, 0, 0, 1, 0,
     ],
   );
@@ -782,24 +865,30 @@ abstract final class BuiltInFilterPresets {
 
   static const NikonNp3Recipe _nikonRichPortraitRecipe = NikonNp3Recipe(
     name: '云创·浓郁人像',
-    description: 'EXPEED 7 柔和肤色与通透暗部人像预设',
+    description: 'EXPEED 7 奶油暖调中灰与柔和肤色人像预设',
     contrast: 4,
-    brightness: 4,
+    brightness: 3,
     saturation: 4,
     highlights: -12,
-    shadows: 14,
+    shadows: 12,
     colorBlender: <String, Np3ColorChannelAdj>{
-      'orange': Np3ColorChannelAdj(hue: 3, chroma: 10, brightness: 10),
-      'red': Np3ColorChannelAdj(hue: 4, chroma: 6, brightness: 4),
-      'yellow': Np3ColorChannelAdj(hue: -4, chroma: -6, brightness: 4),
+      'orange': Np3ColorChannelAdj(hue: -1, chroma: 6, brightness: 8),
+      'red': Np3ColorChannelAdj(hue: 2, chroma: 6, brightness: 4),
+      'yellow': Np3ColorChannelAdj(hue: -6, chroma: -8, brightness: 4),
     },
-    highlightsWheel: Np3ColorWheel(hueDegrees: 38, chroma: 10, brightness: 2),
-    gradingBlending: 40,
+    midtonesWheel: Np3ColorWheel(hueDegrees: 34, chroma: 8, brightness: 0),
+    gradingBlending: 42,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.25, 0.25),
+      (0.65, 0.68),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _fujiClassicNegRecipe = NikonNp3Recipe(
     name: '富士 Classic Neg',
-    description: '高反差经典负片 · 青红撞色氛围感',
+    description: '高反差经典负片 · 砖红青绿撞色与硬朗胶片曲线',
     contrast: 16,
     brightness: 2,
     saturation: -6,
@@ -807,13 +896,20 @@ abstract final class BuiltInFilterPresets {
     shadows: -6,
     colorBlender: <String, Np3ColorChannelAdj>{
       'red': Np3ColorChannelAdj(hue: 8, chroma: 12, brightness: -4),
-      'orange': Np3ColorChannelAdj(hue: -6, chroma: -8, brightness: 6),
+      'orange': Np3ColorChannelAdj(hue: 3, chroma: -6, brightness: 5),
       'green': Np3ColorChannelAdj(hue: 12, chroma: -16, brightness: -6),
       'cyan': Np3ColorChannelAdj(hue: -8, chroma: 14, brightness: 4),
     },
     shadowsWheel: Np3ColorWheel(hueDegrees: 175, chroma: 14, brightness: -2),
-    highlightsWheel: Np3ColorWheel(hueDegrees: 38, chroma: 12, brightness: 0),
-    gradingBlending: 58,
+    highlightsWheel: Np3ColorWheel(hueDegrees: 38, chroma: 10, brightness: 0),
+    gradingBlending: 56,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.18, 0.14),
+      (0.52, 0.54),
+      (0.85, 0.90),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _fujiVelviaRecipe = NikonNp3Recipe(
@@ -850,15 +946,16 @@ abstract final class BuiltInFilterPresets {
 
   static const NikonNp3Recipe _sonyInMatteRecipe = NikonNp3Recipe(
     name: '索尼 IN 拍立得',
-    description: 'Sony 创意外观 IN · 柔和空气雾感胶片',
+    description: 'Sony 创意外观 IN · 柔和空气雾感与显式微抬胶片黑位',
     contrast: -12,
-    brightness: 6,
+    brightness: 4,
     saturation: -16,
     highlights: -16,
-    shadows: 24,
-    shadowsWheel: Np3ColorWheel(hueDegrees: 192, chroma: 10, brightness: 4),
-    highlightsWheel: Np3ColorWheel(hueDegrees: 46, chroma: 10, brightness: 0),
-    gradingBlending: 52,
+    shadows: 18,
+    blackLift: 0.032,
+    shadowsWheel: Np3ColorWheel(hueDegrees: 192, chroma: 8, brightness: 2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 46, chroma: 8, brightness: 0),
+    gradingBlending: 50,
   );
 
   static const NikonNp3Recipe _hasselbladXpanRecipe = NikonNp3Recipe(
@@ -880,36 +977,46 @@ abstract final class BuiltInFilterPresets {
 
   static const NikonNp3Recipe _hasselbladPortraitRecipe = NikonNp3Recipe(
     name: '哈苏柔和人像',
-    description: 'HNCS 通透肤色过渡 + 高光柔滑收敛',
+    description: 'HNCS 纯净中性高光肩部过渡 · 真实通透肤色还原',
     contrast: -4,
-    brightness: 4,
-    saturation: 4,
-    highlights: -14,
-    shadows: 16,
+    brightness: 2,
+    saturation: 2,
+    highlights: -12,
+    shadows: 12,
     colorBlender: <String, Np3ColorChannelAdj>{
-      'orange': Np3ColorChannelAdj(hue: 2, chroma: 6, brightness: 12),
-      'red': Np3ColorChannelAdj(hue: 4, chroma: 4, brightness: 6),
+      'orange': Np3ColorChannelAdj(hue: -1, chroma: 4, brightness: 8),
+      'red': Np3ColorChannelAdj(hue: 2, chroma: 4, brightness: 4),
     },
-    highlightsWheel: Np3ColorWheel(hueDegrees: 38, chroma: 8, brightness: 2),
-    gradingBlending: 42,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.50, 0.52),
+      (0.85, 0.89),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _canonPortraitPinkRecipe = NikonNp3Recipe(
     name: '佳能粉嫩人像',
-    description: 'Canon 标志性粉嫩通透白皙肤色与蓝调天空',
+    description: 'Canon 标志性粉嫩蜜桃肤色 · 褪黄透亮与干净高光',
     contrast: -6,
-    brightness: 6,
-    saturation: 4,
-    highlights: -16,
-    shadows: 20,
+    brightness: 4,
+    saturation: 2,
+    highlights: -14,
+    shadows: 16,
     colorBlender: <String, Np3ColorChannelAdj>{
-      'red': Np3ColorChannelAdj(hue: 4, chroma: 6, brightness: 10),
-      'orange': Np3ColorChannelAdj(hue: 6, chroma: 8, brightness: 18),
-      'blue': Np3ColorChannelAdj(hue: -6, chroma: 10, brightness: 4),
+      'red': Np3ColorChannelAdj(hue: 2, chroma: 4, brightness: 6),
+      'orange': Np3ColorChannelAdj(hue: -4, chroma: -2, brightness: 12),
+      'yellow': Np3ColorChannelAdj(hue: -6, chroma: -14, brightness: 8),
+      'blue': Np3ColorChannelAdj(hue: -6, chroma: 8, brightness: 4),
     },
-    shadowsWheel: Np3ColorWheel(hueDegrees: 196, chroma: 8, brightness: 2),
-    highlightsWheel: Np3ColorWheel(hueDegrees: 34, chroma: 10, brightness: 2),
-    gradingBlending: 46,
+    highlightsWheel: Np3ColorWheel(hueDegrees: 12, chroma: 6, brightness: 0),
+    gradingBlending: 44,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.28, 0.29),
+      (0.72, 0.75),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _canonEosCyanRecipe = NikonNp3Recipe(
@@ -969,12 +1076,21 @@ abstract final class BuiltInFilterPresets {
 
   static const NikonNp3Recipe _adamsRecipe = NikonNp3Recipe(
     name: '亚当斯 · 区域黑白',
-    description: '安塞尔·亚当斯风光 Zone System 高动态范围银盐黑白',
-    contrast: 28,
+    description: '安塞尔·亚当斯 Zone System · 橙红滤镜压暗蓝天凸显云层银盐黑白',
+    contrast: 26,
     brightness: -2,
     saturation: -100,
-    highlights: -10,
-    shadows: -12,
+    isMonochrome: true,
+    monochromeWeights: (0.42, 0.52, 0.06),
+    highlights: -8,
+    shadows: -10,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.18, 0.13),
+      (0.50, 0.51),
+      (0.82, 0.87),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _saulLeiterRecipe = NikonNp3Recipe(
@@ -1018,48 +1134,66 @@ abstract final class BuiltInFilterPresets {
 
   static const NikonNp3Recipe _kawauchiRecipe = NikonNp3Recipe(
     name: '川内伦子 · 柔和光晕',
-    description: '高调柔光梦境 · 微凉青粉光影诗意人像',
-    contrast: -16,
-    brightness: 10,
+    description: '高调柔光梦境 · 微凉青粉光影与轻柔胶片黑位',
+    contrast: -14,
+    brightness: 8,
     saturation: -10,
     highlights: -14,
-    shadows: 28,
+    shadows: 22,
+    blackLift: 0.026,
     colorBlender: <String, Np3ColorChannelAdj>{
-      'magenta': Np3ColorChannelAdj(hue: -6, chroma: 8, brightness: 10),
-      'cyan': Np3ColorChannelAdj(hue: -6, chroma: 10, brightness: 12),
-      'orange': Np3ColorChannelAdj(hue: 2, chroma: -6, brightness: 14),
+      'magenta': Np3ColorChannelAdj(hue: -6, chroma: 8, brightness: 8),
+      'cyan': Np3ColorChannelAdj(hue: -6, chroma: 10, brightness: 10),
+      'orange': Np3ColorChannelAdj(hue: -2, chroma: -6, brightness: 10),
     },
-    shadowsWheel: Np3ColorWheel(hueDegrees: 210, chroma: 10, brightness: 6),
-    highlightsWheel: Np3ColorWheel(hueDegrees: 32, chroma: 8, brightness: 4),
+    shadowsWheel: Np3ColorWheel(hueDegrees: 210, chroma: 8, brightness: 4),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 24, chroma: 6, brightness: 2),
     gradingBlending: 46,
   );
 
   static const NikonNp3Recipe _lindberghRecipe = NikonNp3Recipe(
     name: '林德伯格 · 黑白人像',
-    description: '彼得·林德伯格电影银盐质感 · 富有张力的皮肤灰阶',
-    contrast: 20,
+    description: '彼得·林德伯格电影银盐人像 · 暖肤提亮与富有张力的皮肤灰阶',
+    contrast: 18,
     brightness: 0,
     saturation: -100,
+    isMonochrome: true,
+    monochromeWeights: (0.34, 0.58, 0.08),
     highlights: -8,
     shadows: 8,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.22, 0.19),
+      (0.55, 0.58),
+      (0.85, 0.89),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _editorialSkinRecipe = NikonNp3Recipe(
     name: '陈漫 · 杂志瓷肌',
     description: '高级时装杂志棚拍 · 透亮暖瓷肤色与冷锐暗调反差',
     contrast: 10,
-    brightness: 4,
+    brightness: 3,
     saturation: 4,
     highlights: -12,
-    shadows: 10,
+    shadows: 8,
     colorBlender: <String, Np3ColorChannelAdj>{
-      'orange': Np3ColorChannelAdj(hue: 4, chroma: 8, brightness: 16),
-      'red': Np3ColorChannelAdj(hue: 4, chroma: 10, brightness: 6),
+      'orange': Np3ColorChannelAdj(hue: -2, chroma: 4, brightness: 12),
+      'yellow': Np3ColorChannelAdj(hue: -4, chroma: -10, brightness: 6),
+      'red': Np3ColorChannelAdj(hue: 2, chroma: 8, brightness: 4),
       'cyan': Np3ColorChannelAdj(hue: -4, chroma: 8, brightness: -4),
     },
-    shadowsWheel: Np3ColorWheel(hueDegrees: 212, chroma: 12, brightness: -2),
-    highlightsWheel: Np3ColorWheel(hueDegrees: 36, chroma: 10, brightness: 4),
-    gradingBlending: 50,
+    shadowsWheel: Np3ColorWheel(hueDegrees: 212, chroma: 10, brightness: -2),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 26, chroma: 6, brightness: 2),
+    gradingBlending: 48,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.20, 0.18),
+      (0.56, 0.59),
+      (0.86, 0.90),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _iwaiRecipe = NikonNp3Recipe(
@@ -1102,55 +1236,73 @@ abstract final class BuiltInFilterPresets {
 
   static const NikonNp3Recipe _fujiNostalgicNegRecipe = NikonNp3Recipe(
     name: '富士 Nostalgic Neg',
-    description: '琥珀暖棕高光 + 浓郁层次的七十年代美国新彩色胶片感',
+    description: '琥珀暖中调 + 深沉墨青阴影 · 七十年代美国新彩色胶片感',
     contrast: 8,
     brightness: 2,
     saturation: 4,
     highlights: -12,
-    shadows: 12,
+    shadows: 8,
     colorBlender: <String, Np3ColorChannelAdj>{
-      'orange': Np3ColorChannelAdj(hue: -4, chroma: 12, brightness: 4),
-      'yellow': Np3ColorChannelAdj(hue: -10, chroma: 14, brightness: 2),
+      'orange': Np3ColorChannelAdj(hue: -4, chroma: 10, brightness: 4),
+      'yellow': Np3ColorChannelAdj(hue: -10, chroma: 12, brightness: 2),
       'blue': Np3ColorChannelAdj(hue: -10, chroma: -8, brightness: -4),
     },
-    shadowsWheel: Np3ColorWheel(hueDegrees: 32, chroma: 12, brightness: -2),
-    highlightsWheel: Np3ColorWheel(hueDegrees: 42, chroma: 18, brightness: 2),
-    gradingBlending: 56,
+    shadowsWheel: Np3ColorWheel(hueDegrees: 178, chroma: 8, brightness: -2),
+    midtonesWheel: Np3ColorWheel(hueDegrees: 38, chroma: 12, brightness: 0),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 42, chroma: 8, brightness: 0),
+    gradingBlending: 54,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.24, 0.22),
+      (0.75, 0.78),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _fujiEternaRecipe = NikonNp3Recipe(
     name: '富士 Eterna 电影',
-    description: '低反差电影底片曲线 · 沉静柔和暗部与细腻青绿',
-    contrast: -14,
+    description: '低反差电影底片曲线 · 温和抬黑与细腻青绿影调',
+    contrast: -12,
     brightness: 2,
     saturation: -16,
-    highlights: -20,
-    shadows: 26,
+    highlights: -18,
+    shadows: 20,
+    blackLift: 0.022,
     colorBlender: <String, Np3ColorChannelAdj>{
       'green': Np3ColorChannelAdj(hue: 10, chroma: -10, brightness: 2),
       'cyan': Np3ColorChannelAdj(hue: -6, chroma: 8, brightness: 0),
       'red': Np3ColorChannelAdj(hue: 4, chroma: -8, brightness: 0),
     },
-    shadowsWheel: Np3ColorWheel(hueDegrees: 186, chroma: 14, brightness: 2),
-    highlightsWheel: Np3ColorWheel(hueDegrees: 48, chroma: 8, brightness: -2),
-    gradingBlending: 52,
+    shadowsWheel: Np3ColorWheel(hueDegrees: 186, chroma: 12, brightness: 0),
+    highlightsWheel: Np3ColorWheel(hueDegrees: 48, chroma: 6, brightness: -2),
+    gradingBlending: 50,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.25, 0.27),
+      (0.75, 0.73),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _fujiAstiaRecipe = NikonNp3Recipe(
     name: '富士 ASTIA 柔和',
-    description: '温和明快的反转片人像与日常晴天色调',
-    contrast: 4,
-    brightness: 5,
+    description: '反转片明快微反差与纯净肤色 · 零色轮污染日常直出',
+    contrast: 10,
+    brightness: 3,
     saturation: 6,
     highlights: -10,
-    shadows: 14,
+    shadows: 4,
     colorBlender: <String, Np3ColorChannelAdj>{
-      'orange': Np3ColorChannelAdj(hue: 3, chroma: 8, brightness: 8),
+      'orange': Np3ColorChannelAdj(hue: -1, chroma: 6, brightness: 6),
       'red': Np3ColorChannelAdj(hue: 2, chroma: 6, brightness: 4),
       'blue': Np3ColorChannelAdj(hue: -4, chroma: 10, brightness: 4),
     },
-    highlightsWheel: Np3ColorWheel(hueDegrees: 40, chroma: 8, brightness: 2),
-    gradingBlending: 38,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.22, 0.20),
+      (0.78, 0.81),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _kodakEktarRecipe = NikonNp3Recipe(
@@ -1174,21 +1326,38 @@ abstract final class BuiltInFilterPresets {
   static const NikonNp3Recipe _kodakTriXRecipe = NikonNp3Recipe(
     name: 'Kodak Tri-X 400',
     description: '经典街头纪实银盐黑白 · 硬朗扎实中灰反差',
-    contrast: 24,
+    contrast: 22,
     brightness: -2,
     saturation: -100,
+    isMonochrome: true,
+    monochromeWeights: (0.30, 0.61, 0.09),
     highlights: -6,
-    shadows: -10,
+    shadows: -8,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.20, 0.15),
+      (0.50, 0.50),
+      (0.80, 0.85),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _ilfordHp5Recipe = NikonNp3Recipe(
     name: 'Ilford HP5 Plus',
     description: '英伦宽容度柔和黑白 · 细腻暗部过渡适合人像与阴天',
     contrast: 10,
-    brightness: 4,
+    brightness: 2,
     saturation: -100,
-    highlights: -14,
-    shadows: 14,
+    isMonochrome: true,
+    monochromeWeights: (0.25, 0.63, 0.12),
+    highlights: -12,
+    shadows: 12,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.22, 0.24),
+      (0.76, 0.77),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _agfaVistaRecipe = NikonNp3Recipe(
@@ -1229,12 +1398,21 @@ abstract final class BuiltInFilterPresets {
 
   static const NikonNp3Recipe _ricohHiBwRecipe = NikonNp3Recipe(
     name: '理光 GR 高反差黑白',
-    description: 'GR Hi-Contrast B&W · 极致黑白光影切割与粗颗粒街拍味',
-    contrast: 38,
-    brightness: -6,
+    description: 'GR Hi-Contrast B&W · 极致黑白光影切割与硬派街拍味',
+    contrast: 34,
+    brightness: -4,
     saturation: -100,
-    highlights: 8,
-    shadows: -22,
+    isMonochrome: true,
+    monochromeWeights: (0.36, 0.54, 0.10),
+    highlights: 6,
+    shadows: -18,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.16, 0.10),
+      (0.50, 0.50),
+      (0.84, 0.91),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _leicaMClassicRecipe = NikonNp3Recipe(
@@ -1258,12 +1436,20 @@ abstract final class BuiltInFilterPresets {
 
   static const NikonNp3Recipe _leicaMonochromRecipe = NikonNp3Recipe(
     name: '徕卡 Monochrom',
-    description: '高阶灰微反差单色 · 通透细腻像金属雕琢般的纯黑白影调',
-    contrast: 18,
-    brightness: 2,
+    description: '无滤镜片纯净光度单色 · 通透细腻像金属雕琢般的纯黑白影调',
+    contrast: 16,
+    brightness: 1,
     saturation: -100,
-    highlights: -12,
-    shadows: 8,
+    isMonochrome: true,
+    monochromeWeights: (0.2126, 0.7152, 0.0722),
+    highlights: -10,
+    shadows: 6,
+    toneCurvePoints: <(double, double)>[
+      (0.0, 0.0),
+      (0.25, 0.23),
+      (0.75, 0.78),
+      (1.0, 1.0),
+    ],
   );
 
   static const NikonNp3Recipe _kyotoAutumnRecipe = NikonNp3Recipe(
