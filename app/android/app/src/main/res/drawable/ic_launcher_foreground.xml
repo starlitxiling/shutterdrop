@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- res/drawable/ic_launcher_foreground.xml — ShutterDrop · Wildlight -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFF8EA"
+        android:pathData="M54,26a28,28 0,1 1,0 56a28,28 0,1 1,0 -56z" />
+    <path
+        android:strokeColor="#142B20"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="butt"
+        android:pathData="M54,38L67.14,30.42M67.86,46L81,53.59M67.86,62L67.86,77.17M54,70L40.86,77.59M40.14,62L27,54.41M40.14,46L40.14,30.83" />
+    <group>
+        <clip-path android:pathData="M54,38L67.86,46L67.86,62L54,70L40.14,62L40.14,46Z" />
+        <path android:pathData="M38,36h32v36h-32z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="54" android:startY="38"
+                    android:endX="54" android:endY="70">
+                    <item android:offset="0" android:color="#FFFFD58C" />
+                    <item android:offset="0.55" android:color="#FFF59E2D" />
+                    <item android:offset="1" android:color="#FFFF6A2C" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:fillColor="#FFF8EA"
+            android:pathData="M51,44.5a6.5,6.5 0,1 1,0 13a6.5,6.5 0,1 1,0 -13z" />
+        <path
+            android:fillColor="#142B20"
+            android:pathData="M38,61L45.5,53.5L49.5,56.5L56.5,48.5L63.5,56L70,60.5L70,72L38,72Z" />
+    </group>
+    <path
+        android:strokeColor="#142B20"
+        android:strokeWidth="2.2"
+        android:strokeLineJoin="round"
+        android:pathData="M54,38L67.86,46L67.86,62L54,70L40.14,62L40.14,46Z" />
+</vector>
