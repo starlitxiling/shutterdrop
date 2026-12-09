@@ -10,21 +10,24 @@ class _StoredLutRecord {
     required this.name,
     required this.subtitle,
     required this.category,
-    required this.cubeText,
+    this.cubeText,
+    this.recipeJson,
   });
 
   final String id;
   final String name;
   final String subtitle;
   final String category;
-  final String cubeText;
+  final String? cubeText;
+  final Map<String, Object?>? recipeJson;
 
-  String toJsonString() => jsonEncode(<String, String>{
+  String toJsonString() => jsonEncode(<String, Object?>{
         'id': id,
         'name': name,
         'subtitle': subtitle,
         'category': category,
-        'cubeText': cubeText,
+        if (recipeJson != null) 'recipeJson': recipeJson,
+        if (cubeText != null && cubeText!.isNotEmpty) 'cubeText': cubeText,
       });
 
   static _StoredLutRecord? tryParse(String raw) {
@@ -36,14 +39,21 @@ class _StoredLutRecord {
       final subtitle = map['subtitle']?.toString() ?? '';
       final rawCategory = map['category']?.toString().trim() ?? '';
       final category = rawCategory.isNotEmpty ? rawCategory : '自定义';
-      final cubeText = map['cubeText']?.toString() ?? '';
-      if (id.isEmpty || name.isEmpty || cubeText.isEmpty) return null;
+      final rawRecipe = map['recipeJson'];
+      final recipeJson =
+          rawRecipe is Map ? rawRecipe.cast<String, Object?>() : null;
+      final cubeText = map['cubeText']?.toString();
+      final hasCube = cubeText != null && cubeText.isNotEmpty;
+      if (id.isEmpty || name.isEmpty || (recipeJson == null && !hasCube)) {
+        return null;
+      }
       return _StoredLutRecord(
         id: id,
         name: name,
         subtitle: subtitle,
         category: category,
-        cubeText: cubeText,
+        cubeText: hasCube ? cubeText : null,
+        recipeJson: recipeJson,
       );
     } catch (_) {
       return null;
@@ -51,7 +61,7 @@ class _StoredLutRecord {
   }
 }
 
-/// Manages built-in photographic presets and user-imported `.cube` 3D/1D LUTs.
+/// Manages built-in photographic presets and user-imported `.cube`, `.NP3`, and `.xmp` presets.
 class FilterLibraryController extends ChangeNotifier {
   FilterLibraryController({ShutterDropNative? native})
       : _native = native ?? ShutterDropNative.instance;
@@ -122,22 +132,39 @@ class FilterLibraryController extends ChangeNotifier {
         final rec = _StoredLutRecord.tryParse(raw);
         if (rec == null) continue;
         try {
-          final lut = CubeLut.parse(rec.cubeText, fallbackTitle: rec.name);
           final accentHex = rec.category == '尼康云创 .NP3'
               ? 0xFFFFD100
               : (rec.id.startsWith('xmp_') ? 0xFF38BDF8 : 0xFFFF6B35);
-          _storedRecords.add(rec);
-          _customPresets.add(
-            ColorFilterPreset(
-              id: rec.id,
-              name: rec.name,
-              subtitle: rec.subtitle,
-              category: rec.category,
-              isCustom: true,
-              lut: lut,
-              accentHex: accentHex,
-            ),
-          );
+          if (rec.recipeJson != null) {
+            final recipe = NikonNp3Recipe.fromJson(rec.recipeJson!);
+            _storedRecords.add(rec);
+            _customPresets.add(
+              ColorFilterPreset(
+                id: rec.id,
+                name: rec.name,
+                subtitle: rec.subtitle,
+                category: rec.category,
+                isCustom: true,
+                recipe: recipe,
+                recipeLutSize: 33,
+                accentHex: accentHex,
+              ),
+            );
+          } else if (rec.cubeText != null) {
+            final lut = CubeLut.parse(rec.cubeText!, fallbackTitle: rec.name);
+            _storedRecords.add(rec);
+            _customPresets.add(
+              ColorFilterPreset(
+                id: rec.id,
+                name: rec.name,
+                subtitle: rec.subtitle,
+                category: rec.category,
+                isCustom: true,
+                lut: lut,
+                accentHex: accentHex,
+              ),
+            );
+          }
         } catch (_) {
           // Skip corrupted stored entry without crashing startup.
         }
@@ -229,7 +256,7 @@ class FilterLibraryController extends ChangeNotifier {
   Future<ColorFilterPreset?> importFilterFromDevice() async {
     _lastError = null;
     final picked = await _native.pickBinaryFile(
-      extensions: const ['np3', 'xmp', 'cube'],
+      extensions: const ['np3', 'ncp', 'xmp', 'cube'],
     );
     if (picked == null) {
       return null;
@@ -265,21 +292,21 @@ class FilterLibraryController extends ChangeNotifier {
     _lastError = null;
     try {
       final recipe = XmpPresetParser.parse(xmlText, fallbackName: filename);
-      final lut = recipe.compileToCubeLut(size: 13);
-      final cubeText = lut.toCubeText();
       final cleanName = (customName != null && customName.trim().isNotEmpty)
           ? customName.trim()
           : recipe.name;
       final id = 'xmp_${DateTime.now().microsecondsSinceEpoch}';
       const subtitle = 'Lightroom .XMP · 全品牌通用';
 
+      // Store compact recipe JSON (~400B) and compile lazily into a 33³ tetrahedral LUT!
       final preset = ColorFilterPreset(
         id: id,
         name: cleanName,
         subtitle: subtitle,
         category: '自定义',
         isCustom: true,
-        lut: lut,
+        recipe: recipe,
+        recipeLutSize: 33,
         accentHex: 0xFF38BDF8,
       );
       _customPresets.add(preset);
@@ -289,7 +316,7 @@ class FilterLibraryController extends ChangeNotifier {
           name: cleanName,
           subtitle: subtitle,
           category: preset.category,
-          cubeText: cubeText,
+          recipeJson: recipe.toJson(),
         ),
       );
       _activeId = id;
@@ -318,21 +345,21 @@ class FilterLibraryController extends ChangeNotifier {
     _lastError = null;
     try {
       final recipe = NikonNp3Parser.parse(bytes, fallbackName: filename);
-      final lut = recipe.compileToCubeLut(size: 13);
-      final cubeText = lut.toCubeText();
       final cleanName = (customName != null && customName.trim().isNotEmpty)
           ? customName.trim()
           : recipe.name;
       final id = 'np3_${DateTime.now().microsecondsSinceEpoch}';
       const subtitle = '尼康云创 .NP3 · 灵活色彩';
 
+      // Store compact recipe JSON (~400B) and compile lazily into a 33³ tetrahedral LUT!
       final preset = ColorFilterPreset(
         id: id,
         name: cleanName,
         subtitle: subtitle,
         category: '尼康云创 .NP3',
         isCustom: true,
-        lut: lut,
+        recipe: recipe,
+        recipeLutSize: 33,
         accentHex: 0xFFFFD100,
       );
       _customPresets.add(preset);
@@ -342,7 +369,7 @@ class FilterLibraryController extends ChangeNotifier {
           name: cleanName,
           subtitle: subtitle,
           category: preset.category,
-          cubeText: cubeText,
+          recipeJson: recipe.toJson(),
         ),
       );
       _activeId = id;

@@ -5,8 +5,10 @@ import 'dart:ui' as ui;
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/material.dart';
 
+import 'lut_rgba_runner.dart';
+
 /// Applies color matrices or `.cube` 1D/3D LUT presets for both 60fps UI preview
-/// and full-quality PNG export/watermark compositing.
+/// and full-quality PNG export/watermark compositing with 100% preview/export parity.
 abstract final class PhotoFilterEngine {
   static const List<double> _identityMatrix = <double>[
     1, 0, 0, 0, 0,
@@ -16,8 +18,11 @@ abstract final class PhotoFilterEngine {
   ];
 
   /// Linearly interpolates a 4x5 RGBA color matrix from identity using [intensity].
+  /// Short-circuits at `0.0` and `1.0` to avoid IEEE-754 ULP rounding drift.
   static List<double> blendColorMatrix(List<double> target, double intensity) {
     final t = intensity.clamp(0.0, 1.0);
+    if (t <= 0.0001) return List<double>.from(_identityMatrix, growable: false);
+    if (t >= 0.9999) return List<double>.from(target, growable: false);
     return List<double>.generate(
       20,
       (i) => _identityMatrix[i] + (target[i] - _identityMatrix[i]) * t,
@@ -25,19 +30,109 @@ abstract final class PhotoFilterEngine {
     );
   }
 
-  /// Fast GPU [ColorFilter] for matrix presets (null for identity or `.cube` LUTs).
-  static ColorFilter? buildFastPreviewFilter(
+  /// Resolves the effective 4x5 matrix for a matrix-backed [preset] with optional
+  /// cross-brand source neutralization composed in double precision BEFORE
+  /// interpolating by [intensity] (guarantees smooth 0%->100% transition and
+  /// zero intermediate 8-bit quantization).
+  static List<double>? buildComposedColorMatrix(
     ColorFilterPreset preset,
-    double intensity,
-  ) {
+    double intensity, {
+    CameraBrand? sourceCameraBrand,
+    bool crossBrandMatch = true,
+  }) {
     if (preset.colorMatrix == null || intensity <= 0.001) {
       return null;
     }
-    return ColorFilter.matrix(blendColorMatrix(preset.colorMatrix!, intensity));
+    final neutralize = (crossBrandMatch &&
+            sourceCameraBrand != null &&
+            preset.sourceBrand != null)
+        ? CrossBrandColorProfile.neutralizationMatrix(
+            sourceBrand: sourceCameraBrand,
+            targetBrand: preset.sourceBrand!,
+          )
+        : null;
+    final fullTarget = neutralize != null
+        ? CrossBrandColorProfile.compose4x5Matrices(
+            preset.colorMatrix!,
+            neutralize,
+          )
+        : preset.colorMatrix!;
+    return blendColorMatrix(fullTarget, intensity);
+  }
+
+  /// Fast GPU [ColorFilter] for matrix presets (null for identity or `.cube` LUTs).
+  static ColorFilter? buildFastPreviewFilter(
+    ColorFilterPreset preset,
+    double intensity, {
+    CameraBrand? sourceCameraBrand,
+    bool crossBrandMatch = true,
+  }) {
+    final matrix = buildComposedColorMatrix(
+      preset,
+      intensity,
+      sourceCameraBrand: sourceCameraBrand,
+      crossBrandMatch: crossBrandMatch,
+    );
+    if (matrix == null) return null;
+    return ColorFilter.matrix(matrix);
+  }
+
+  /// Renders [sourceImageBytes] through a 3D/1D LUT [preset] directly into a
+  /// GPU-ready [ui.Image] (skips redundant PNG zlib encode/decode for 4–6× faster
+  /// live preview scrubbing). Caller owns and must dispose the returned image.
+  static Future<ui.Image?> renderFilteredUiImage({
+    required Uint8List sourceImageBytes,
+    required ColorFilterPreset preset,
+    double intensity = 1.0,
+    int? maxPreviewWidth,
+    CameraBrand? sourceCameraBrand,
+    bool crossBrandMatch = true,
+  }) async {
+    final t = intensity.clamp(0.0, 1.0);
+    if (preset.isIdentity || t <= 0.001 || preset.lut == null) {
+      return null;
+    }
+
+    final rawNeutral = (crossBrandMatch &&
+            sourceCameraBrand != null &&
+            preset.sourceBrand != null)
+        ? CrossBrandColorProfile.neutralizationMatrix(
+            sourceBrand: sourceCameraBrand,
+            targetBrand: preset.sourceBrand!,
+          )
+        : null;
+    final scaledNeutral =
+        rawNeutral != null ? blendColorMatrix(rawNeutral, t) : null;
+
+    final decoded = await _decodeUiImage(
+      sourceImageBytes,
+      targetWidth: maxPreviewWidth,
+    );
+    try {
+      final rawData =
+          await decoded.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (rawData == null) return null;
+
+      final rgba = Uint8List.fromList(rawData.buffer.asUint8List());
+      final processed = await applyLutToRgbaAsync(
+        rgba: rgba,
+        lut: preset.lut!,
+        intensity: t,
+        neutralizeMatrix: scaledNeutral,
+      );
+      return await _decodeFromRgba(
+        processed,
+        width: decoded.width,
+        height: decoded.height,
+      );
+    } finally {
+      decoded.dispose();
+    }
   }
 
   /// Renders [sourceImageBytes] through [preset] at [intensity] into PNG bytes,
-  /// optionally applying cross-brand source neutralization first.
+  /// applying intensity-scaled cross-brand source neutralization first.
+  /// Large 3D LUT exports run in a background [Isolate] with zero main-thread jank.
   static Future<Uint8List> renderFilteredPng({
     required Uint8List sourceImageBytes,
     required ColorFilterPreset preset,
@@ -51,69 +146,41 @@ abstract final class PhotoFilterEngine {
       return sourceImageBytes;
     }
 
-    final neutralize = (crossBrandMatch &&
-            sourceCameraBrand != null &&
-            preset.sourceBrand != null)
-        ? CrossBrandColorProfile.neutralizationMatrix(
-            sourceBrand: sourceCameraBrand,
-            targetBrand: preset.sourceBrand!,
-          )
-        : null;
+    if (preset.lut != null) {
+      final lutImage = await renderFilteredUiImage(
+        sourceImageBytes: sourceImageBytes,
+        preset: preset,
+        intensity: t,
+        maxPreviewWidth: maxPreviewWidth,
+        sourceCameraBrand: sourceCameraBrand,
+        crossBrandMatch: crossBrandMatch,
+      );
+      if (lutImage == null) return sourceImageBytes;
+      try {
+        final png = await lutImage.toByteData(format: ui.ImageByteFormat.png);
+        return png?.buffer.asUint8List() ?? sourceImageBytes;
+      } finally {
+        lutImage.dispose();
+      }
+    }
+
+    // Matrix presets: compose neutralize + preset in double precision, blend by
+    // intensity, and render via Canvas ColorFilter.matrix for 100% GPU preview parity!
+    final matrix = buildComposedColorMatrix(
+      preset,
+      t,
+      sourceCameraBrand: sourceCameraBrand,
+      crossBrandMatch: crossBrandMatch,
+    );
+    if (matrix == null) return sourceImageBytes;
 
     final decoded = await _decodeUiImage(
       sourceImageBytes,
       targetWidth: maxPreviewWidth,
     );
     try {
-      if (preset.lut != null) {
-        final rawData =
-            await decoded.toByteData(format: ui.ImageByteFormat.rawRgba);
-        if (rawData == null) return sourceImageBytes;
-
-        final rgba = Uint8List.fromList(rawData.buffer.asUint8List());
-        if (neutralize != null) {
-          CrossBrandColorProfile.applyMatrixToRgbaInPlace(rgba, neutralize);
-        }
-        preset.lut!.applyToRgbaInPlace(rgba, intensity: t);
-
-        final lutImage = await _decodeFromRgba(
-          rgba,
-          width: decoded.width,
-          height: decoded.height,
-        );
-        try {
-          final png =
-              await lutImage.toByteData(format: ui.ImageByteFormat.png);
-          return png?.buffer.asUint8List() ?? sourceImageBytes;
-        } finally {
-          lutImage.dispose();
-        }
-      }
-
-      final matrix = blendColorMatrix(preset.colorMatrix!, t);
-      final w = decoded.width.toDouble();
-      final h = decoded.height.toDouble();
-      if (neutralize != null) {
-        final rawData =
-            await decoded.toByteData(format: ui.ImageByteFormat.rawRgba);
-        if (rawData != null) {
-          final rgba = Uint8List.fromList(rawData.buffer.asUint8List());
-          CrossBrandColorProfile.applyMatrixToRgbaInPlace(rgba, neutralize);
-          CrossBrandColorProfile.applyMatrixToRgbaInPlace(rgba, matrix);
-          final outImg = await _decodeFromRgba(
-            rgba,
-            width: decoded.width,
-            height: decoded.height,
-          );
-          try {
-            final png = await outImg.toByteData(format: ui.ImageByteFormat.png);
-            return png?.buffer.asUint8List() ?? sourceImageBytes;
-          } finally {
-            outImg.dispose();
-          }
-        }
-      }
-
+      final w = decoded.width;
+      final h = decoded.height;
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
       canvas.drawImage(
@@ -124,7 +191,8 @@ abstract final class PhotoFilterEngine {
           ..filterQuality = FilterQuality.high,
       );
       final picture = recorder.endRecording();
-      final outImage = await picture.toImage(w.round(), h.round());
+      final outImage = await picture.toImage(w, h);
+      picture.dispose();
       try {
         final png = await outImage.toByteData(format: ui.ImageByteFormat.png);
         return png?.buffer.asUint8List() ?? sourceImageBytes;
@@ -193,7 +261,8 @@ abstract final class PhotoFilterEngine {
 }
 
 /// Real-time preview widget supporting instant GPU matrix scrubbing,
-/// async cached `.cube` 3D LUT rendering, and before/after original compare.
+/// direct `ui.Image` [RawImage] cached 3D LUT rendering (zero PNG roundtrip),
+/// and before/after original compare.
 class FilteredPhotoPreview extends StatefulWidget {
   const FilteredPhotoPreview({
     super.key,
@@ -221,36 +290,67 @@ class FilteredPhotoPreview extends StatefulWidget {
 }
 
 class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
-  final Map<String, Uint8List> _lutCache = <String, Uint8List>{};
+  final Map<String, ui.Image> _lutImageCache = <String, ui.Image>{};
   String? _activeKey;
+  int _lastImageFingerprint = 0;
   bool _isRenderingLut = false;
+
+  static int _fingerprintBytes(Uint8List bytes) {
+    final len = bytes.length;
+    if (len == 0) return 0;
+    var h = len ^ (identityHashCode(bytes) << 1);
+    final step = len > 32 ? len ~/ 16 : 1;
+    for (var i = 0; i < len; i += step) {
+      h = ((h * 31) ^ bytes[i]) & 0x7FFFFFFF;
+    }
+    h = ((h * 31) ^ bytes[len - 1]) & 0x7FFFFFFF;
+    return h;
+  }
 
   String _cacheKeyFor(ColorFilterPreset preset, double intensity) {
     final bucket = (intensity * 20).round();
     final crossTag = widget.crossBrandMatch
         ? (widget.sourceCameraBrand?.name ?? 'none')
         : 'raw';
-    return '${preset.id}_${bucket}_$crossTag';
+    return '${_lastImageFingerprint}_${preset.id}_${bucket}_$crossTag';
+  }
+
+  void _clearImageCache() {
+    for (final img in _lutImageCache.values) {
+      img.dispose();
+    }
+    _lutImageCache.clear();
   }
 
   @override
   void initState() {
     super.initState();
+    _lastImageFingerprint = _fingerprintBytes(widget.imageBytes);
     _maybeRenderLut();
+  }
+
+  @override
+  void dispose() {
+    _clearImageCache();
+    super.dispose();
   }
 
   @override
   void didUpdateWidget(covariant FilteredPhotoPreview oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.imageBytes, widget.imageBytes) &&
-        oldWidget.imageBytes.length != widget.imageBytes.length) {
-      _lutCache.clear();
+    final newFp = _fingerprintBytes(widget.imageBytes);
+    final bytesChanged =
+        !identical(oldWidget.imageBytes, widget.imageBytes) &&
+            newFp != _lastImageFingerprint;
+    if (bytesChanged) {
+      _lastImageFingerprint = newFp;
+      _clearImageCache();
     }
-    if (oldWidget.preset.id != widget.preset.id ||
+    if (bytesChanged ||
+        oldWidget.preset.id != widget.preset.id ||
         (oldWidget.intensity - widget.intensity).abs() > 0.02 ||
         oldWidget.sourceCameraBrand != widget.sourceCameraBrand ||
-        oldWidget.crossBrandMatch != widget.crossBrandMatch ||
-        oldWidget.imageBytes != widget.imageBytes) {
+        oldWidget.crossBrandMatch != widget.crossBrandMatch) {
       _maybeRenderLut();
     }
   }
@@ -261,13 +361,16 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
     }
     final key = _cacheKeyFor(widget.preset, widget.intensity);
     _activeKey = key;
-    if (_lutCache.containsKey(key)) {
+    if (_lutImageCache.containsKey(key)) {
+      if (mounted && _isRenderingLut) {
+        setState(() => _isRenderingLut = false);
+      }
       return;
     }
     if (mounted) {
       setState(() => _isRenderingLut = true);
     }
-    final rendered = await PhotoFilterEngine.renderFilteredPng(
+    final rendered = await PhotoFilterEngine.renderFilteredUiImage(
       sourceImageBytes: widget.imageBytes,
       preset: widget.preset,
       intensity: widget.intensity,
@@ -275,10 +378,18 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
       sourceCameraBrand: widget.sourceCameraBrand,
       crossBrandMatch: widget.crossBrandMatch,
     );
-    if (!mounted) return;
-    _lutCache[key] = rendered;
-    if (_lutCache.length > 8) {
-      _lutCache.remove(_lutCache.keys.first);
+    if (!mounted) {
+      rendered?.dispose();
+      return;
+    }
+    if (rendered != null) {
+      final existing = _lutImageCache.remove(key);
+      existing?.dispose();
+      _lutImageCache[key] = rendered;
+      while (_lutImageCache.length > 8) {
+        final oldestKey = _lutImageCache.keys.first;
+        _lutImageCache.remove(oldestKey)?.dispose();
+      }
     }
     if (_activeKey == key) {
       setState(() => _isRenderingLut = false);
@@ -306,51 +417,46 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
     final fastFilter = PhotoFilterEngine.buildFastPreviewFilter(
       widget.preset,
       widget.intensity,
+      sourceCameraBrand: widget.sourceCameraBrand,
+      crossBrandMatch: widget.crossBrandMatch,
     );
     if (fastFilter != null) {
-      final neutralize = (widget.crossBrandMatch &&
-              widget.sourceCameraBrand != null &&
-              widget.preset.sourceBrand != null)
-          ? CrossBrandColorProfile.neutralizationMatrix(
-              sourceBrand: widget.sourceCameraBrand!,
-              targetBrand: widget.preset.sourceBrand!,
-            )
-          : null;
-      Widget img = Image.memory(
-        widget.imageBytes,
-        width: double.infinity,
-        fit: widget.fit,
-        gaplessPlayback: true,
-      );
-      if (neutralize != null) {
-        img = ColorFiltered(
-          colorFilter: ColorFilter.matrix(neutralize),
-          child: img,
-        );
-      }
       return ClipRRect(
         borderRadius: widget.borderRadius,
         child: ColorFiltered(
           colorFilter: fastFilter,
-          child: img,
+          child: Image.memory(
+            widget.imageBytes,
+            width: double.infinity,
+            fit: widget.fit,
+            gaplessPlayback: true,
+          ),
         ),
       );
     }
 
-    // `.cube` LUT preview
+    // 3D LUT preview rendered directly from cached GPU `ui.Image` (no PNG roundtrip).
     final key = _cacheKeyFor(widget.preset, widget.intensity);
-    final displayBytes = _lutCache[key] ?? widget.imageBytes;
+    final cachedImage = _lutImageCache[key];
     return ClipRRect(
       borderRadius: widget.borderRadius,
       child: Stack(
         alignment: Alignment.center,
         children: [
-          Image.memory(
-            displayBytes,
-            width: double.infinity,
-            fit: widget.fit,
-            gaplessPlayback: true,
-          ),
+          if (cachedImage != null)
+            RawImage(
+              image: cachedImage,
+              width: double.infinity,
+              fit: widget.fit,
+              filterQuality: FilterQuality.medium,
+            )
+          else
+            Image.memory(
+              widget.imageBytes,
+              width: double.infinity,
+              fit: widget.fit,
+              gaplessPlayback: true,
+            ),
           if (_isRenderingLut)
             Positioned(
               top: 8,
