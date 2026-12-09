@@ -2,21 +2,19 @@
 
 <img src="docs/assets/icon.png" width="112" alt="ShutterDrop icon">
 
-# ShutterDrop · 快门直传
+# ShutterDrop
 
-**拍完即到手机，扫码就能送图。给用无反和单反的摄影师的相机伴侣。**
+**From shutter to phone in seconds, and straight to strangers by QR. A wireless camera companion built for mirrorless and DSLR photographers.**
 
-<sub>Wireless camera companion for Nikon · Sony · Canon · Fujifilm · Hasselblad — wake from bag, preview RAW instantly, hand photos to strangers by QR.</sub>
-
-<br>
+<p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
 [![Release](https://img.shields.io/github/v/release/starlitxiling/shutterdrop?color=F59E2D&label=Release)](https://github.com/starlitxiling/shutterdrop/releases/latest)
-[![Android](https://img.shields.io/badge/Android-8.0%2B-142B20?logo=android&logoColor=white)](#下载)
-[![CI](https://img.shields.io/github/actions/workflows/ci.yml/badge.svg)](https://github.com/starlitxiling/shutterdrop/actions/workflows/ci.yml)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-142B20?logo=android&logoColor=white)](#download)
+[![CI](https://github.com/starlitxiling/shutterdrop/actions/workflows/ci.yml/badge.svg)](https://github.com/starlitxiling/shutterdrop/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2E5B43.svg)](LICENSE)
 
 <a href="https://github.com/starlitxiling/shutterdrop/releases/latest">
-  <img src="https://img.shields.io/badge/下载最新%20APK-Android%208.0+-FF6A2C?style=for-the-badge&logo=android&logoColor=white" alt="下载最新 APK">
+  <img src="https://img.shields.io/badge/Download%20Latest%20APK-Android%208.0+-FF6A2C?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest APK">
 </a>
 
 </div>
@@ -24,74 +22,74 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/01_camera_wake_day.webp"   width="19%" alt="相机：关机唤醒">
-  <img src="docs/assets/02_photos_grid_day.webp"   width="19%" alt="照片：网格选片">
-  <img src="docs/assets/03_preview_grade_night.webp" width="19%" alt="暗房：原片与成片">
-  <img src="docs/assets/04_guest_drop_night.webp"  width="19%" alt="送给路人：扫码取图">
-  <img src="docs/assets/05_settings_card_day.webp" width="19%" alt="设置：摄影师名片">
+  <img src="docs/assets/01_camera_wake_day.webp"   width="19%" alt="Camera: Power-Off Wakeup">
+  <img src="docs/assets/02_photos_grid_day.webp"   width="19%" alt="Photos: Multi-Select Grid">
+  <img src="docs/assets/03_preview_grade_night.webp" width="19%" alt="Darkroom: Film Grading">
+  <img src="docs/assets/04_guest_drop_night.webp"  width="19%" alt="Guest Drop: QR Sharing">
+  <img src="docs/assets/05_settings_card_day.webp" width="19%" alt="Settings: Photographer Card">
 </p>
-<p align="center"><sub>晨雾（日间）与火山暗房（夜间）两种界面氛围，可跟随系统切换</sub></p>
+<p align="center"><sub>Wildlight Morning Mist (Day) and Volcanic Darkroom (Night) themes, with automatic system sync</sub></p>
 
-## 它解决什么
+## What It Solves
 
-| 你遇到的情况 | ShutterDrop 怎么做 |
+| When you're out shooting | How ShutterDrop handles it |
 |---|---|
-| 相机已经关机放进包里，想先把几张发给朋友 | **关机唤醒**：蓝牙把相机叫醒，自动切到相机 Wi-Fi 读取照片，导完一键让相机休眠 |
-| RAW 太大，手机上看不了也不想全导 | **RAW 秒看**：直接读取 RAW 内嵌的预览图和 EXIF，挑中了再导入原片 |
-| 直出不够有味道，又不想打开电脑 | **45 款胶片配方 + 画框水印**：Classic Neg、Portra、Tri-X 等配方，强度可调，可加带机身参数的画框 |
-| 街头给陌生人拍了照，不想互加微信 | **扫码送图**：生成二维码，对方用手机一扫就能保存，链接到期自动失效 |
-| 想让路人知道去哪里找你 | **摄影师名片**：在设置里提前填好署名和主页（小红书 / Instagram / 微博 / 抖音），之后送图自动附带 |
+| Your camera is already powered off in your bag, and you want to send a few shots | **Power-Off Wakeup**: wakes your camera over BLE, auto-joins camera Wi-Fi to browse & import, then puts the camera back to sleep in one tap |
+| RAW files are huge and you don't want to import the whole card just to cull | **Instant RAW Preview**: extracts embedded previews & EXIF directly from `.NEF` / `.ARW` / `.CR3` / `.RAF` / `.3FR` so you only import the keepers |
+| Straight-out-of-camera JPEGs feel flat, and you don't want to open a laptop | **45 Film Recipes & EXIF Frames**: OKLab 33³ tetrahedral 3D LUT engine with Classic Neg, Portra 400, Tri-X, Nikon Cloud `.NP3`, Lightroom `.xmp` & `.cube` import, plus optional camera-parameter frames |
+| You took a street portrait of a stranger and neither of you wants to swap contacts | **QR Guest Drop**: generates a scannable QR code on the spot; they scan and save directly, and links expire automatically |
+| You want strangers to know where to find your portfolio | **Photographer Card**: set your signature & social handle once (Xiaohongshu / Instagram / Weibo / Douyin) and attach it automatically on every drop |
 
-## 扫码送图：两种方式
+## QR Guest Drop: Two Modes
 
-|  | **5G 快传** | **离线热点** |
+|  | **5G Fast Drop** | **Offline Hotspot** |
 |---|---|---|
-| 对方需要 | 手机能上网，扫码即可 | 先扫码连你的临时热点，再扫码取图 |
-| 出码速度 | 极速 2K 档通常 2–5 秒；高清 4K 档通常 5–15 秒 | 无需上传，就绪即出码 |
-| 画质 | 极速 2K / 高清 4K / 原片（单次 ≤ 60 MB） | 高清原图 / 原片（不限大小） |
-| 摄影师名片 | 显示在你的屏幕上，可选择落款到画框 | 对方的取图页上显示完整名片 |
-| 有效期 | 60 分钟后自动失效 | 15 / 30 / 60 分钟，结束送图即关闭 |
-| 适合 | 城市街头、有信号的地方 | 山里没信号、大文件、不想走公网 |
+| What the recipient needs | Mobile signal — scan once and save | Scan to join your temporary hotspot, then scan to save |
+| QR ready speed | Fast 2K usually 2–5 s · HD 4K usually 5–15 s | Instant (no cloud upload) |
+| Quality tiers | Fast 2K / HD 4K / Original (≤ 60 MB per batch) | Full-Res JPEG / Original (no size limit) |
+| Photographer Card | Shown on your QR paper card, optional corner frame stamp | Full interactive card with one-tap handle copy on the pickup page |
+| Expiration | Auto-expires after 60 minutes | 15 / 30 / 60 minutes, or shuts down immediately when finished |
+| Best for | City streets & anywhere with signal | Remote mountains, zero signal, large RAW batches, zero cloud transit |
 
-> 照片只在你的手机和对方手机之间传递。5G 快传使用大陆可直连的公共临时文件线路（到期删除，自动剥离 GPS 定位信息），也可以在设置里换成你自己的 Cloudflare Worker 中转。
+> Photos go directly between your phone and the recipient's phone. 5G Fast Drop uses expiring temporary file relays (GPS metadata is automatically stripped while keeping camera & lens EXIF), or you can plug in your own Cloudflare Worker relay in Settings.
 
-## 支持的相机
+## Supported Cameras
 
-| 品牌 | 代表机型 | 连接方式 | RAW 秒看 | 关机唤醒 | 验证 |
+| Brand | Representative Models | Connection | Instant RAW | Power-Off Wakeup | Verification |
 |---|---|---|---|---|---|
-| Nikon | Z5 / Z8 / Z9 | Wi-Fi + 蓝牙 | `.NEF` | ✅ | 真机（Z5） |
-| Sony | α7R V / α7 IV / α7C II | Wi-Fi，支持 FTP 自动推图 | `.ARW` | ✅ | 模拟器 |
-| Canon | EOS R5 / R6 II | Wi-Fi（CCAPI） | `.CR3` | ✅ | 模拟器 |
-| Fujifilm | X-T5 / GFX | Wi-Fi | `.RAF` | ✅ | 模拟器 |
-| Hasselblad | X2D 100C / 907X | USB-C | `.3FR` / `.FFF` | ✅ X2D II | 模拟器 |
+| Nikon | Z5 / Z8 / Z9 | Wi-Fi + BLE | `.NEF` | ✅ | Real hardware (Z5) |
+| Sony | α7R V / α7 IV / α7C II | Wi-Fi + FTP auto-push | `.ARW` | ✅ | Emulator |
+| Canon | EOS R5 / R6 II | Wi-Fi (CCAPI) | `.CR3` | ✅ | Emulator |
+| Fujifilm | X-T5 / GFX | Wi-Fi | `.RAF` | ✅ | Emulator |
+| Hasselblad | X2D 100C / 907X | USB-C | `.3FR` / `.FFF` | ✅ X2D II | Emulator |
 
-所有品牌都支持 USB-C 有线导入。「模拟器」表示已通过内置相机模拟器的端到端测试，欢迎用真机反馈：[提交 Issue](https://github.com/starlitxiling/shutterdrop/issues)。
+All five brands also support wired USB-C import. "Emulator" means verified end-to-end against the built-in camera protocol simulator — real-hardware reports are very welcome via [GitHub Issues](https://github.com/starlitxiling/shutterdrop/issues).
 
-## 下载
+## Download
 
-1. 打开 [Releases](https://github.com/starlitxiling/shutterdrop/releases/latest)，下载 `ShutterDrop-vX.Y.Z-arm64.apk`（约 10 MB）。
-2. 安装时允许「安装未知来源应用」。
-3. 首次打开选择相机品牌，按提示完成一次蓝牙配对，之后开机即可自动连上。
+1. Open [Releases](https://github.com/starlitxiling/shutterdrop/releases/latest) and download `ShutterDrop-vX.Y.Z-arm64.apk` (~10 MB).
+2. Allow "Install from unknown sources" if prompted by Android.
+3. Choose your camera brand on first launch and complete a one-time Bluetooth pairing — after that, ShutterDrop reconnects automatically.
 
-需要 Android 8.0 及以上。iOS 版本暂未发布。
+Requires Android 8.0 or later. iOS build is not yet published.
 
 ---
 
-## 开发者
+## Developers
 
 <details>
-<summary><b>架构与目录</b></summary>
+<summary><b>Architecture & Layout</b></summary>
 
-Flutter 应用 + 纯 Dart 相机协议核心 + Kotlin / Swift 原生桥。
+Flutter app + pure-Dart camera protocol & color science core + Kotlin / Swift native bridges.
 
 ```text
 shutterdrop/
-├── app/                        # Flutter 应用（dev.shutterdrop.app）：界面、状态、送图
+├── app/                        # Flutter app (dev.shutterdrop.app): Wildlight UI, state, Guest Drop
 ├── packages/
-│   ├── camera_core/            # 品牌无关的协议层：PTP/IP、MTP、EXIF、RAW 预览、蓝牙唤醒目录
-│   ├── camera_drivers/         # 五个品牌的驱动 + FTP 推图服务 + 相机模拟器
-│   └── shutterdrop_native/     # Android / iOS 原生桥：USB、Wi-Fi、相册、分享、蓝牙、图片压缩
-├── cloud/guest_drop_worker/    # 可选：自建 5G 送图中转（Cloudflare Worker）
+│   ├── camera_core/            # Brand-agnostic core: PTP/IP, MTP, EXIF, RAW preview, OKLab 33³ LUT engine, BLE wakeup catalog
+│   ├── camera_drivers/         # Five brand drivers + FTP push server + virtual camera simulator
+│   └── shutterdrop_native/     # Android / iOS native bridge: USB, Wi-Fi/Hotspot, MediaStore, BLE, JPEG & EXIF compressor
+├── cloud/guest_drop_worker/    # Optional self-hosted 5G relay (Cloudflare Worker)
 ├── docker/ · docker-compose.yml
 └── Makefile
 ```
@@ -99,17 +97,17 @@ shutterdrop/
 </details>
 
 <details>
-<summary><b>用 Docker 一键构建与测试</b>（本机无需安装 Flutter / JDK / Android SDK）</summary>
+<summary><b>One-Command Docker Build & Test</b> (no local Flutter / JDK / Android SDK required)</summary>
 
 ```bash
-make docker-build      # 构建开发容器
-make verify-fast       # 核心 + 驱动 + 原生桥 + 应用测试
-make verify-release    # 上面全部 + Android 单测 + Release APK + 体积审计
-make build-apk-prod    # 生产 APK（不含演示模拟器）
-make smoke-mumu        # MuMu 模拟器端到端冒烟测试
+make docker-build      # Build the containerized dev environment
+make verify-fast       # Core + drivers + native bridge + app tests
+make verify-release    # All tests + Android Kotlin unit tests + Release APK + size/ELF audit
+make build-apk-prod    # Production APK (simulator tools stripped)
+make smoke-mumu        # End-to-end MuMu emulator smoke test
 ```
 
-完整测试流程与发版清单见 [TESTING.md](TESTING.md)，模块设计见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+See [TESTING.md](TESTING.md) for the full test & release checklist, and [ARCHITECTURE.md](ARCHITECTURE.md) for protocol internals.
 
 </details>
 
