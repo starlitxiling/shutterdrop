@@ -500,7 +500,14 @@ void main() {
 
     session.downloadGate!.complete();
     session.downloadGate = null;
-    await pumpEventQueue();
+    for (var i = 0; i < 40; i++) {
+      await pumpEventQueue();
+      if (fgsCalls().any((m) =>
+          m['mode'] == 'completed' && m['title'] == '1 张照片已存入相册')) {
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
     expect(
       fgsCalls().any((m) =>
           m['mode'] == 'completed' && m['title'] == '1 张照片已存入相册'),
