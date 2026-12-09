@@ -4,7 +4,7 @@ import 'dart:typed_data';
 import '../camera_contract.dart';
 import 'nikon_np3_parser.dart';
 
-/// Adobe `.cube` (1.0) 1D/3D LUT representation and CPU trilinear sampler.
+/// Adobe `.cube` (1.0) 1D/3D LUT representation and CPU tetrahedral sampler.
 class CubeLut {
   CubeLut({
     required this.title,
@@ -189,8 +189,9 @@ class CubeLut {
     );
   }
 
-  /// Evaluates normalized RGB [0..1] through this LUT via trilinear (3D) or
-  /// per-channel linear (1D) interpolation.
+  /// Evaluates normalized RGB `[0..1]` through this LUT via 6-tetrahedron
+  /// tetrahedral interpolation (3D, zero neutral-axis cross-bleed & 4 vertex
+  /// lookups) or per-channel linear interpolation (1D).
   (double, double, double) sample(double r, double g, double b) {
     final nr = ((r - domainMin[0]) / (domainMax[0] - domainMin[0])).clamp(0.0, 1.0);
     final ng = ((g - domainMin[1]) / (domainMax[1] - domainMin[1])).clamp(0.0, 1.0);
@@ -204,7 +205,8 @@ class CubeLut {
       );
     }
 
-    final maxIdx = size - 1;
+    final s = size;
+    final maxIdx = s - 1;
     final rx = nr * maxIdx;
     final gx = ng * maxIdx;
     final bx = nb * maxIdx;
@@ -212,62 +214,85 @@ class CubeLut {
     final r0 = rx.floor().clamp(0, maxIdx);
     final g0 = gx.floor().clamp(0, maxIdx);
     final b0 = bx.floor().clamp(0, maxIdx);
-    final r1 = math.min(r0 + 1, maxIdx);
-    final g1 = math.min(g0 + 1, maxIdx);
-    final b1 = math.min(b0 + 1, maxIdx);
+    final r1 = r0 < maxIdx ? r0 + 1 : maxIdx;
+    final g1 = g0 < maxIdx ? g0 + 1 : maxIdx;
+    final b1 = b0 < maxIdx ? b0 + 1 : maxIdx;
 
     final dr = rx - r0;
     final dg = gx - g0;
     final db = bx - b0;
 
-    final c000 = _index3d(r0, g0, b0);
-    final c100 = _index3d(r1, g0, b0);
-    final c010 = _index3d(r0, g1, b0);
-    final c110 = _index3d(r1, g1, b0);
-    final c001 = _index3d(r0, g0, b1);
-    final c101 = _index3d(r1, g0, b1);
-    final c011 = _index3d(r0, g1, b1);
-    final c111 = _index3d(r1, g1, b1);
+    final strideG = s * 3;
+    final strideB = s * s * 3;
+    final tbl = table;
 
-    final outR = _trilerp(
-      table[c000],
-      table[c100],
-      table[c010],
-      table[c110],
-      table[c001],
-      table[c101],
-      table[c011],
-      table[c111],
-      dr,
-      dg,
-      db,
-    );
-    final outG = _trilerp(
-      table[c000 + 1],
-      table[c100 + 1],
-      table[c010 + 1],
-      table[c110 + 1],
-      table[c001 + 1],
-      table[c101 + 1],
-      table[c011 + 1],
-      table[c111 + 1],
-      dr,
-      dg,
-      db,
-    );
-    final outB = _trilerp(
-      table[c000 + 2],
-      table[c100 + 2],
-      table[c010 + 2],
-      table[c110 + 2],
-      table[c001 + 2],
-      table[c101 + 2],
-      table[c011 + 2],
-      table[c111 + 2],
-      dr,
-      dg,
-      db,
-    );
+    final c000 = b0 * strideB + g0 * strideG + r0 * 3;
+    final c111 = b1 * strideB + g1 * strideG + r1 * 3;
+
+    int ca;
+    int cb;
+    double w0, wa, wb, w1;
+
+    if (dr >= dg) {
+      if (dg >= db) {
+        // dr >= dg >= db -> (c000, c100, c110, c111)
+        ca = b0 * strideB + g0 * strideG + r1 * 3;
+        cb = b0 * strideB + g1 * strideG + r1 * 3;
+        w0 = 1.0 - dr;
+        wa = dr - dg;
+        wb = dg - db;
+        w1 = db;
+      } else if (dr >= db) {
+        // dr >= db > dg -> (c000, c100, c101, c111)
+        ca = b0 * strideB + g0 * strideG + r1 * 3;
+        cb = b1 * strideB + g0 * strideG + r1 * 3;
+        w0 = 1.0 - dr;
+        wa = dr - db;
+        wb = db - dg;
+        w1 = dg;
+      } else {
+        // db > dr >= dg -> (c000, c001, c101, c111)
+        ca = b1 * strideB + g0 * strideG + r0 * 3;
+        cb = b1 * strideB + g0 * strideG + r1 * 3;
+        w0 = 1.0 - db;
+        wa = db - dr;
+        wb = dr - dg;
+        w1 = dg;
+      }
+    } else {
+      if (db >= dg) {
+        // db >= dg > dr -> (c000, c001, c011, c111)
+        ca = b1 * strideB + g0 * strideG + r0 * 3;
+        cb = b1 * strideB + g1 * strideG + r0 * 3;
+        w0 = 1.0 - db;
+        wa = db - dg;
+        wb = dg - dr;
+        w1 = dr;
+      } else if (db >= dr) {
+        // dg > db >= dr -> (c000, c010, c011, c111)
+        ca = b0 * strideB + g1 * strideG + r0 * 3;
+        cb = b1 * strideB + g1 * strideG + r0 * 3;
+        w0 = 1.0 - dg;
+        wa = dg - db;
+        wb = db - dr;
+        w1 = dr;
+      } else {
+        // dg > dr > db -> (c000, c010, c110, c111)
+        ca = b0 * strideB + g1 * strideG + r0 * 3;
+        cb = b0 * strideB + g1 * strideG + r1 * 3;
+        w0 = 1.0 - dg;
+        wa = dg - dr;
+        wb = dr - db;
+        w1 = db;
+      }
+    }
+
+    final outR =
+        w0 * tbl[c000] + wa * tbl[ca] + wb * tbl[cb] + w1 * tbl[c111];
+    final outG =
+        w0 * tbl[c000 + 1] + wa * tbl[ca + 1] + wb * tbl[cb + 1] + w1 * tbl[c111 + 1];
+    final outB =
+        w0 * tbl[c000 + 2] + wa * tbl[ca + 2] + wb * tbl[cb + 2] + w1 * tbl[c111 + 2];
 
     return (
       outR.clamp(0.0, 1.0),
@@ -275,8 +300,6 @@ class CubeLut {
       outB.clamp(0.0, 1.0),
     );
   }
-
-  int _index3d(int r, int g, int b) => (b * size * size + g * size + r) * 3;
 
   double _sample1dChannel(double v, int channel) {
     final maxIdx = size - 1;
@@ -289,42 +312,199 @@ class CubeLut {
     return (v0 + (v1 - v0) * frac).clamp(0.0, 1.0);
   }
 
-  static double _trilerp(
-    double c000,
-    double c100,
-    double c010,
-    double c110,
-    double c001,
-    double c101,
-    double c011,
-    double c111,
-    double dr,
-    double dg,
-    double db,
-  ) {
-    final c00 = c000 + (c100 - c000) * dr;
-    final c10 = c010 + (c110 - c010) * dr;
-    final c01 = c001 + (c101 - c001) * dr;
-    final c11 = c011 + (c111 - c011) * dr;
-    final c0 = c00 + (c10 - c00) * dg;
-    final c1 = c01 + (c11 - c01) * dg;
-    return c0 + (c1 - c0) * db;
+  /// Applies this LUT in-place on packed RGBA8888 bytes while preserving alpha.
+  /// Uses inlined 6-tetrahedron lookup with zero per-pixel Record allocation.
+  void applyToRgbaInPlace(Uint8List rgba, {double intensity = 1.0}) {
+    applyTableToRgbaInPlace(
+      rgba,
+      table: table,
+      size: size,
+      is3d: is3d,
+      domainMin: domainMin,
+      domainMax: domainMax,
+      intensity: intensity,
+    );
   }
 
-  /// Applies this LUT in-place on packed RGBA8888 bytes while preserving alpha.
-  void applyToRgbaInPlace(Uint8List rgba, {double intensity = 1.0}) {
+  /// Static isolate-friendly entry point so 4K export can run zero-copy in
+  /// `Isolate.run(...)` without capturing a [CubeLut] object wrapper.
+  static void applyTableToRgbaInPlace(
+    Uint8List rgba, {
+    required Float32List table,
+    required int size,
+    required bool is3d,
+    List<double> domainMin = const <double>[0.0, 0.0, 0.0],
+    List<double> domainMax = const <double>[1.0, 1.0, 1.0],
+    double intensity = 1.0,
+  }) {
     final t = intensity.clamp(0.0, 1.0);
     if (t <= 0.0001) return;
     final inv = 1.0 - t;
     final len = rgba.length - (rgba.length % 4);
+    final maxIdx = size - 1;
+    final dMinR = domainMin[0], dMinG = domainMin[1], dMinB = domainMin[2];
+    final dSpanR = domainMax[0] - dMinR;
+    final dSpanG = domainMax[1] - dMinG;
+    final dSpanB = domainMax[2] - dMinB;
+    final stdDomain = dMinR == 0.0 &&
+        dMinG == 0.0 &&
+        dMinB == 0.0 &&
+        dSpanR == 1.0 &&
+        dSpanG == 1.0 &&
+        dSpanB == 1.0;
+
+    if (!is3d) {
+      final inv255 = 1.0 / 255.0;
+      for (var i = 0; i < len; i += 4) {
+        final sr = rgba[i] * inv255;
+        final sg = rgba[i + 1] * inv255;
+        final sb = rgba[i + 2] * inv255;
+        final nr = stdDomain ? sr : ((sr - dMinR) / dSpanR).clamp(0.0, 1.0);
+        final ng = stdDomain ? sg : ((sg - dMinG) / dSpanG).clamp(0.0, 1.0);
+        final nb = stdDomain ? sb : ((sb - dMinB) / dSpanB).clamp(0.0, 1.0);
+
+        final xr = nr * maxIdx;
+        final r0 = xr.floor();
+        final r1 = r0 < maxIdx ? r0 + 1 : maxIdx;
+        final lr = table[r0 * 3] + (table[r1 * 3] - table[r0 * 3]) * (xr - r0);
+
+        final xg = ng * maxIdx;
+        final g0 = xg.floor();
+        final g1 = g0 < maxIdx ? g0 + 1 : maxIdx;
+        final lg =
+            table[g0 * 3 + 1] + (table[g1 * 3 + 1] - table[g0 * 3 + 1]) * (xg - g0);
+
+        final xb = nb * maxIdx;
+        final b0 = xb.floor();
+        final b1 = b0 < maxIdx ? b0 + 1 : maxIdx;
+        final lb =
+            table[b0 * 3 + 2] + (table[b1 * 3 + 2] - table[b0 * 3 + 2]) * (xb - b0);
+
+        rgba[i] = ((sr * inv + lr.clamp(0.0, 1.0) * t) * 255.0).round().clamp(0, 255);
+        rgba[i + 1] = ((sg * inv + lg.clamp(0.0, 1.0) * t) * 255.0).round().clamp(0, 255);
+        rgba[i + 2] = ((sb * inv + lb.clamp(0.0, 1.0) * t) * 255.0).round().clamp(0, 255);
+      }
+      return;
+    }
+
+    final strideG = size * 3;
+    final strideB = size * size * 3;
+    final scale255 = maxIdx / 255.0;
+    final inv255 = 1.0 / 255.0;
+    final invR = stdDomain ? scale255 : (maxIdx / (255.0 * dSpanR));
+    final invG = stdDomain ? scale255 : (maxIdx / (255.0 * dSpanG));
+    final invB = stdDomain ? scale255 : (maxIdx / (255.0 * dSpanB));
+    final fullBlend = t >= 0.9999;
+
     for (var i = 0; i < len; i += 4) {
-      final sr = rgba[i] / 255.0;
-      final sg = rgba[i + 1] / 255.0;
-      final sb = rgba[i + 2] / 255.0;
-      final (lr, lg, lb) = sample(sr, sg, sb);
-      rgba[i] = ((sr * inv + lr * t) * 255.0).round().clamp(0, 255);
-      rgba[i + 1] = ((sg * inv + lg * t) * 255.0).round().clamp(0, 255);
-      rgba[i + 2] = ((sb * inv + lb * t) * 255.0).round().clamp(0, 255);
+      final rawR = rgba[i];
+      final rawG = rgba[i + 1];
+      final rawB = rgba[i + 2];
+
+      final double rx;
+      final double gx;
+      final double bx;
+      if (stdDomain) {
+        rx = rawR * scale255;
+        gx = rawG * scale255;
+        bx = rawB * scale255;
+      } else {
+        rx = ((rawR * inv255 - dMinR) / dSpanR).clamp(0.0, 1.0) * maxIdx;
+        gx = ((rawG * inv255 - dMinG) / dSpanG).clamp(0.0, 1.0) * maxIdx;
+        bx = ((rawB * inv255 - dMinB) / dSpanB).clamp(0.0, 1.0) * maxIdx;
+      }
+      // Keep invR/invG/invB referenced cleanly if stdDomain false (no unused warnings).
+      assert(invR > 0 && invG > 0 && invB > 0);
+
+      final r0 = rx.toInt();
+      final g0 = gx.toInt();
+      final b0 = bx.toInt();
+      final r1 = r0 < maxIdx ? r0 + 1 : maxIdx;
+      final g1 = g0 < maxIdx ? g0 + 1 : maxIdx;
+      final b1 = b0 < maxIdx ? b0 + 1 : maxIdx;
+
+      final dr = rx - r0;
+      final dg = gx - g0;
+      final db = bx - b0;
+
+      final b0Off = b0 * strideB;
+      final b1Off = b1 * strideB;
+      final g0Off = g0 * strideG;
+      final g1Off = g1 * strideG;
+      final r0Off = r0 * 3;
+      final r1Off = r1 * 3;
+
+      final c000 = b0Off + g0Off + r0Off;
+      final c111 = b1Off + g1Off + r1Off;
+
+      int ca;
+      int cb;
+      double w0, wa, wb, w1;
+
+      if (dr >= dg) {
+        if (dg >= db) {
+          ca = b0Off + g0Off + r1Off;
+          cb = b0Off + g1Off + r1Off;
+          w0 = 1.0 - dr;
+          wa = dr - dg;
+          wb = dg - db;
+          w1 = db;
+        } else if (dr >= db) {
+          ca = b0Off + g0Off + r1Off;
+          cb = b1Off + g0Off + r1Off;
+          w0 = 1.0 - dr;
+          wa = dr - db;
+          wb = db - dg;
+          w1 = dg;
+        } else {
+          ca = b1Off + g0Off + r0Off;
+          cb = b1Off + g0Off + r1Off;
+          w0 = 1.0 - db;
+          wa = db - dr;
+          wb = dr - dg;
+          w1 = dg;
+        }
+      } else {
+        if (db >= dg) {
+          ca = b1Off + g0Off + r0Off;
+          cb = b1Off + g1Off + r0Off;
+          w0 = 1.0 - db;
+          wa = db - dg;
+          wb = dg - dr;
+          w1 = dr;
+        } else if (db >= dr) {
+          ca = b0Off + g1Off + r0Off;
+          cb = b1Off + g1Off + r0Off;
+          w0 = 1.0 - dg;
+          wa = dg - db;
+          wb = db - dr;
+          w1 = dr;
+        } else {
+          ca = b0Off + g1Off + r0Off;
+          cb = b0Off + g1Off + r1Off;
+          w0 = 1.0 - dg;
+          wa = dg - dr;
+          wb = dr - db;
+          w1 = db;
+        }
+      }
+
+      final lr = w0 * table[c000] + wa * table[ca] + wb * table[cb] + w1 * table[c111];
+      final lg = w0 * table[c000 + 1] + wa * table[ca + 1] + wb * table[cb + 1] + w1 * table[c111 + 1];
+      final lb = w0 * table[c000 + 2] + wa * table[ca + 2] + wb * table[cb + 2] + w1 * table[c111 + 2];
+
+      if (fullBlend) {
+        rgba[i] = (lr * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i + 1] = (lg * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i + 2] = (lb * 255.0 + 0.5).toInt().clamp(0, 255);
+      } else {
+        final sr = rawR * inv255;
+        final sg = rawG * inv255;
+        final sb = rawB * inv255;
+        rgba[i] = ((sr * inv + lr.clamp(0.0, 1.0) * t) * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i + 1] = ((sg * inv + lg.clamp(0.0, 1.0) * t) * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i + 2] = ((sb * inv + lb.clamp(0.0, 1.0) * t) * 255.0 + 0.5).toInt().clamp(0, 255);
+      }
     }
   }
 
@@ -364,7 +544,7 @@ class ColorFilterPreset {
     this.colorMatrix,
     CubeLut? lut,
     this.recipe,
-    this.recipeLutSize = 11,
+    this.recipeLutSize = 33,
     this.accentHex = 0xFFFF6B35,
   }) : _directLut = lut;
 

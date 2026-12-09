@@ -4,8 +4,10 @@ import 'dart:typed_data';
 import 'nikon_np3_parser.dart';
 
 /// Pure-Dart parser for Adobe Lightroom / Camera Raw `.xmp` preset files.
-/// Extracts core tone sliders, 8-channel HSL, and Split Toning / Color Grading
-/// into a unified [NikonNp3Recipe] so it compiles straight into a 3D `CubeLut`.
+/// Extracts tone sliders (exposure, contrast, highlights, shadows, whites, blacks),
+/// white balance (temperature / tint), monochrome grayscale mode + channel mixers,
+/// 8-channel HSL, RGB & master point curves, and 3-way Color Grading into a
+/// unified [NikonNp3Recipe] compiled lazily into a 33³ tetrahedral 3D `CubeLut`.
 abstract final class XmpPresetParser {
   static bool looksLikeXmp(Uint8List bytes, {String? filename}) {
     if (filename != null && filename.toLowerCase().endsWith('.xmp')) {
@@ -35,9 +37,41 @@ abstract final class XmpPresetParser {
     final contrast = numAttr('Contrast2012');
     final highlights = numAttr('Highlights2012');
     final shadows = numAttr('Shadows2012');
+    final whites = numAttr('Whites2012');
+    final blacks = numAttr('Blacks2012');
     final vibrance = numAttr('Vibrance', scale: 0.45);
     final saturation = (numAttr('Saturation') + vibrance).clamp(-100.0, 100.0);
     final clarity = numAttr('Clarity2012');
+
+    // Relative White Balance: prefer IncrementalTemperature/Tint (-100..100),
+    // fallback to absolute Kelvin Temperature (baseline 5500K) & Tint.
+    final incTemp = _extractNumericAttr(xmlText, 'crs:IncrementalTemperature');
+    final absTemp = _extractNumericAttr(xmlText, 'crs:Temperature');
+    final temperature = (incTemp ??
+            (absTemp != null ? ((absTemp - 5500.0) / 45.0) : 0.0))
+        .clamp(-100.0, 100.0);
+
+    final incTint = _extractNumericAttr(xmlText, 'crs:IncrementalTint');
+    final absTint = _extractNumericAttr(xmlText, 'crs:Tint');
+    final tint = (incTint ?? absTint ?? 0.0).clamp(-100.0, 100.0);
+
+    // Grayscale mode (`crs:ConvertToGrayscale="True"`) + GrayMixer channel weights.
+    final convertGray = _extractBoolAttr(xmlText, 'crs:ConvertToGrayscale');
+    (double, double, double)? monoWeights;
+    if (convertGray) {
+      final gmR = numAttr('GrayMixerRed', scale: 0.0025);
+      final gmO = numAttr('GrayMixerOrange', scale: 0.0018);
+      final gmY = numAttr('GrayMixerYellow', scale: 0.0018);
+      final gmG = numAttr('GrayMixerGreen', scale: 0.0028);
+      final gmA = numAttr('GrayMixerAqua', scale: 0.0015);
+      final gmB = numAttr('GrayMixerBlue', scale: 0.0022);
+      final wR = (0.2126 + gmR + gmO * 0.7 + gmY * 0.3).clamp(0.05, 0.80);
+      final wG = (0.7152 + gmG + gmY * 0.5 + gmO * 0.3 + gmA * 0.4)
+          .clamp(0.10, 0.85);
+      final wB = (0.0722 + gmB + gmA * 0.5).clamp(0.02, 0.55);
+      final sum = wR + wG + wB;
+      monoWeights = (wR / sum, wG / sum, wB / sum);
+    }
 
     const channelMap = <String, String>{
       'red': 'Red',
@@ -78,11 +112,17 @@ abstract final class XmpPresetParser {
             0.0)
         .round()
         .clamp(0, 100);
+    final shLum = (_extractNumericAttr(xmlText, 'crs:ColorGradeShadowLum') ?? 0.0)
+        .round()
+        .clamp(-100, 100);
 
     final midHue = _extractNumericAttr(xmlText, 'crs:ColorGradeMidtoneHue') ?? 0.0;
     final midSat = (_extractNumericAttr(xmlText, 'crs:ColorGradeMidtoneSat') ?? 0.0)
         .round()
         .clamp(0, 100);
+    final midLum = (_extractNumericAttr(xmlText, 'crs:ColorGradeMidtoneLum') ?? 0.0)
+        .round()
+        .clamp(-100, 100);
 
     final hiHue = _extractNumericAttr(xmlText, 'crs:ColorGradeHighlightHue') ??
         _extractNumericAttr(xmlText, 'crs:SplitToningHighlightHue') ??
@@ -92,6 +132,10 @@ abstract final class XmpPresetParser {
             0.0)
         .round()
         .clamp(0, 100);
+    final hiLum =
+        (_extractNumericAttr(xmlText, 'crs:ColorGradeHighlightLum') ?? 0.0)
+            .round()
+            .clamp(-100, 100);
 
     final blending = (_extractNumericAttr(xmlText, 'crs:ColorGradeBlending') ?? 50.0)
         .clamp(0.0, 100.0);
@@ -100,22 +144,84 @@ abstract final class XmpPresetParser {
             0.0)
         .clamp(-100.0, 100.0);
 
+    final masterCurve = _extractCurvePoints(xmlText, 'crs:ToneCurvePV2012');
+    final redCurve = _extractCurvePoints(xmlText, 'crs:ToneCurvePV2012Red');
+    final greenCurve = _extractCurvePoints(xmlText, 'crs:ToneCurvePV2012Green');
+    final blueCurve = _extractCurvePoints(xmlText, 'crs:ToneCurvePV2012Blue');
+
     return NikonNp3Recipe(
       name: extractedName,
       description: 'Lightroom / ACR .XMP Preset',
       contrast: contrast,
       brightness: exposure,
-      saturation: saturation,
+      saturation: convertGray ? -100.0 : saturation,
       clarity: clarity,
       highlights: highlights,
       shadows: shadows,
+      whites: whites,
+      blacks: blacks,
+      temperature: temperature,
+      tint: tint,
+      isMonochrome: convertGray,
+      monochromeWeights: monoWeights,
       colorBlender: blender,
-      shadowsWheel: Np3ColorWheel(hueDegrees: shHue % 360, chroma: shSat),
-      midtonesWheel: Np3ColorWheel(hueDegrees: midHue % 360, chroma: midSat),
-      highlightsWheel: Np3ColorWheel(hueDegrees: hiHue % 360, chroma: hiSat),
+      shadowsWheel: Np3ColorWheel(
+        hueDegrees: shHue % 360,
+        chroma: shSat,
+        brightness: shLum,
+      ),
+      midtonesWheel: Np3ColorWheel(
+        hueDegrees: midHue % 360,
+        chroma: midSat,
+        brightness: midLum,
+      ),
+      highlightsWheel: Np3ColorWheel(
+        hueDegrees: hiHue % 360,
+        chroma: hiSat,
+        brightness: hiLum,
+      ),
       gradingBlending: blending,
       gradingBalance: balance,
+      toneCurvePoints: masterCurve,
+      redCurvePoints: redCurve,
+      greenCurvePoints: greenCurve,
+      blueCurvePoints: blueCurve,
     );
+  }
+
+  static List<(double, double)> _extractCurvePoints(String xml, String tag) {
+    final escaped = RegExp.escape(tag);
+    final block = RegExp(
+      '<$escaped[^>]*>(.*?)</$escaped>',
+      dotAll: true,
+    ).firstMatch(xml);
+    if (block == null) return const <(double, double)>[];
+    final body = block.group(1) ?? '';
+    final pts = <(double, double)>[];
+    for (final m in RegExp(r'<rdf:li[^>]*>\s*([0-9.]+)\s*,\s*([0-9.]+)\s*</rdf:li>')
+        .allMatches(body)) {
+      final x = double.tryParse(m.group(1)!);
+      final y = double.tryParse(m.group(2)!);
+      if (x != null && y != null) {
+        pts.add(((x / 255.0).clamp(0.0, 1.0), (y / 255.0).clamp(0.0, 1.0)));
+      }
+    }
+    return pts.length >= 2 ? pts : const <(double, double)>[];
+  }
+
+  static bool _extractBoolAttr(String xml, String attr) {
+    final escaped = RegExp.escape(attr);
+    final match = RegExp('$escaped="([^"]+)"', caseSensitive: false)
+        .firstMatch(xml);
+    if (match != null) {
+      return match.group(1)?.trim().toLowerCase() == 'true';
+    }
+    final tagMatch = RegExp('<$escaped>([^<]+)</$escaped>', caseSensitive: false)
+        .firstMatch(xml);
+    if (tagMatch != null) {
+      return tagMatch.group(1)?.trim().toLowerCase() == 'true';
+    }
+    return false;
   }
 
   static String? _extractPresetTitle(String xml) {
@@ -153,30 +259,33 @@ abstract final class XmpPresetParser {
     return dot > 0 ? name.substring(0, dot) : name;
   }
 
-  /// Built-in sample Adobe Lightroom `.xmp` preset (`Canon 粉嫩日系人像`).
+  /// Built-in sample Adobe Lightroom `.xmp` preset (`Canon 日系粉嫩人像`).
+  /// Uses negative Orange hue (`-4`) + negative Yellow chroma (`-12`) for true
+  /// rosy-peach Asian skin tones without yellowing.
   static String sampleCanonPortraitXmpText() => '''
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about=""
     xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-    crs:Exposure2012="+0.25"
-    crs:Contrast2012="-8"
-    crs:Highlights2012="-18"
-    crs:Shadows2012="+22"
-    crs:Vibrance="+14"
-    crs:Saturation="+4"
-    crs:HueAdjustmentRed="+4"
-    crs:HueAdjustmentOrange="+6"
-    crs:SaturationAdjustmentOrange="+10"
+    crs:Exposure2012="+0.20"
+    crs:Contrast2012="-6"
+    crs:Highlights2012="-16"
+    crs:Shadows2012="+18"
+    crs:Vibrance="+10"
+    crs:Saturation="+2"
+    crs:HueAdjustmentRed="+2"
+    crs:HueAdjustmentOrange="-4"
+    crs:SaturationAdjustmentOrange="-2"
     crs:LuminanceAdjustmentOrange="+18"
-    crs:LuminanceAdjustmentRed="+10"
+    crs:HueAdjustmentYellow="-6"
+    crs:SaturationAdjustmentYellow="-12"
+    crs:LuminanceAdjustmentYellow="+8"
+    crs:LuminanceAdjustmentRed="+8"
     crs:HueAdjustmentBlue="-8"
-    crs:SaturationAdjustmentAqua="+12"
-    crs:ColorGradeShadowHue="195"
-    crs:ColorGradeShadowSat="10"
-    crs:ColorGradeHighlightHue="34"
-    crs:ColorGradeHighlightSat="12"
-    crs:ColorGradeBlending="52">
+    crs:SaturationAdjustmentAqua="+10"
+    crs:ColorGradeHighlightHue="12"
+    crs:ColorGradeHighlightSat="6"
+    crs:ColorGradeBlending="48">
    <crs:Name>
     <rdf:Alt>
      <rdf:li xml:lang="x-default">Canon 日系粉嫩人像</rdf:li>
