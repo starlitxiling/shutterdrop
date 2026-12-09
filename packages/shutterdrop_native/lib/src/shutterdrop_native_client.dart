@@ -602,11 +602,14 @@ class ShutterDropNative {
   /// Re-encodes [bytes] (PNG or oversized JPEG) to a crisp JPEG scaled to
   /// [maxEdge] on a native background thread. Returns `null` on unsupported
   /// platforms (Web / unit tests), allowing safe fallback to original bytes.
+  /// By default strips GPS coordinates while preserving safe camera/lens EXIF.
   Future<Uint8List?> encodeJpeg({
     required Uint8List bytes,
     int maxEdge = 2048,
     int quality = 88,
     int skipReencodeMaxBytes = 550 * 1024,
+    bool stripGps = true,
+    bool preserveSafeExif = true,
   }) async {
     if (bytes.isEmpty) return null;
     return _invokeSafe<Uint8List>('encodeJpeg', {
@@ -614,6 +617,215 @@ class ShutterDropNative {
       'maxEdge': maxEdge,
       'quality': quality,
       'skipReencodeMaxBytes': skipReencodeMaxBytes,
+      'stripGps': stripGps,
+      'preserveSafeExif': preserveSafeExif,
     });
   }
+
+  /// File-to-file native JPEG encoder/downscaler (avoids crossing JNI with
+  /// large uncompressed byte buffers). Returns `true` when [outputPath] was written.
+  Future<bool> encodeJpegFile({
+    required String inputPath,
+    required String outputPath,
+    int maxEdge = 2048,
+    int quality = 88,
+    int skipReencodeMaxBytes = 550 * 1024,
+    bool stripGps = true,
+    bool preserveSafeExif = true,
+  }) async {
+    if (inputPath.trim().isEmpty || outputPath.trim().isEmpty) return false;
+    final ok = await _invokeSafe<bool>('encodeJpegFile', {
+      'inputPath': inputPath,
+      'outputPath': outputPath,
+      'maxEdge': maxEdge,
+      'quality': quality,
+      'skipReencodeMaxBytes': skipReencodeMaxBytes,
+      'stripGps': stripGps,
+      'preserveSafeExif': preserveSafeExif,
+    });
+    return ok == true;
+  }
+
+  // --- Multi-File Native Share (Nearby Share / Quick Share / OS Sheet) ---
+
+  Future<bool> shareFiles({
+    required List<String> filePaths,
+    String mimeType = 'image/*',
+    String? text,
+  }) async {
+    if (filePaths.isEmpty) return false;
+    final ok = await _invokeSafe<bool>('shareFiles', {
+      'filePaths': filePaths,
+      'mimeType': mimeType,
+      if (text != null) 'text': text,
+    });
+    return ok == true;
+  }
+
+  // --- Camera Wi-Fi State, Keep-Screen-On & LocalOnlyHotspot ---
+
+  Future<bool> isCameraWifiBound() async {
+    final bound = await _invokeSafe<bool>('isCameraWifiBound');
+    return bound == true;
+  }
+
+  Future<void> unbindCameraWifiAndWait({
+    Duration timeout = const Duration(milliseconds: 800),
+  }) async {
+    final handled = await _invokeSafe<bool>('unbindCameraWifiAndWait', {
+      'timeoutMs': timeout.inMilliseconds,
+    });
+    if (handled != true) {
+      await unbindCameraWifi();
+    }
+  }
+
+  Future<void> setKeepScreenOn(bool enabled) async {
+    await _invokeSafe<bool>('setKeepScreenOn', {'enabled': enabled});
+  }
+
+  Future<HotspotPermissionStatus> hasHotspotPermission() async {
+    final map = await _invokeSafe<Map<Object?, Object?>>('hasHotspotPermission');
+    if (map == null) {
+      return const HotspotPermissionStatus(
+        granted: false,
+        locationEnabled: true,
+        sdkInt: 0,
+      );
+    }
+    return HotspotPermissionStatus(
+      granted: map['granted'] == true,
+      locationEnabled: map['locationEnabled'] != false,
+      sdkInt: (map['sdkInt'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Future<bool> requestHotspotPermission() async {
+    final ok = await _invokeSafe<bool>('requestHotspotPermission');
+    return ok == true;
+  }
+
+  Future<LocalOnlyHotspotStartResult> startLocalOnlyHotspot() async {
+    final map = await _invokeSafe<Map<Object?, Object?>>('startLocalOnlyHotspot');
+    if (map == null) {
+      return const LocalOnlyHotspotStartResult(
+        ok: false,
+        reason: 'platform_unavailable',
+      );
+    }
+    return LocalOnlyHotspotStartResult(
+      ok: map['ok'] == true,
+      ssid: (map['ssid'] as String?)?.trim() ?? '',
+      passphrase: (map['passphrase'] as String?)?.trim() ?? '',
+      ip: (map['ip'] as String?)?.trim(),
+      interfaceName: (map['interfaceName'] as String?)?.trim(),
+      reusedExisting: map['reusedExisting'] == true,
+      reason: (map['reason'] as String?)?.trim(),
+      needsLocationService: map['needsLocationService'] == true,
+      sdkInt: (map['sdkInt'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Future<void> stopLocalOnlyHotspot() async {
+    await _invokeSafe<void>('stopLocalOnlyHotspot');
+  }
+
+  Future<String?> detectHotspotGatewayIp() async {
+    final map = await _invokeSafe<Map<Object?, Object?>>('detectHotspotGatewayIp');
+    final ip = (map?['ip'] as String?)?.trim();
+    return (ip != null && ip.isNotEmpty) ? ip : null;
+  }
+
+  // --- Per-Network Native Streaming Multipart Upload (Cellular Isolation) ---
+
+  Future<NativeMultipartUploadResult?> nativeMultipartUpload({
+    required String uploadId,
+    required String url,
+    required String filePath,
+    String fieldName = 'file',
+    required String filename,
+    required String mimeType,
+    Map<String, String> extraFields = const <String, String>{},
+    bool preferCellular = false,
+    Duration connectTimeout = const Duration(seconds: 6),
+    Duration readTimeout = const Duration(seconds: 60),
+  }) async {
+    final map = await _invokeSafe<Map<Object?, Object?>>('nativeMultipartUpload', {
+      'uploadId': uploadId,
+      'url': url,
+      'filePath': filePath,
+      'fieldName': fieldName,
+      'filename': filename,
+      'mimeType': mimeType,
+      'extraFields': extraFields,
+      'preferCellular': preferCellular,
+      'connectTimeoutMs': connectTimeout.inMilliseconds,
+      'readTimeoutMs': readTimeout.inMilliseconds,
+    });
+    if (map == null) return null;
+    return NativeMultipartUploadResult(
+      ok: map['ok'] == true,
+      statusCode: (map['statusCode'] as num?)?.toInt() ?? 0,
+      body: (map['body'] as String?) ?? '',
+      errorKind: (map['errorKind'] as String?)?.trim(),
+      errorMessage: (map['errorMessage'] as String?)?.trim(),
+    );
+  }
+
+  Future<void> cancelNativeUpload(String uploadId) async {
+    if (uploadId.isEmpty) return;
+    await _invokeSafe<void>('cancelNativeUpload', {'uploadId': uploadId});
+  }
+}
+
+class HotspotPermissionStatus {
+  const HotspotPermissionStatus({
+    required this.granted,
+    required this.locationEnabled,
+    required this.sdkInt,
+  });
+
+  final bool granted;
+  final bool locationEnabled;
+  final int sdkInt;
+}
+
+class LocalOnlyHotspotStartResult {
+  const LocalOnlyHotspotStartResult({
+    required this.ok,
+    this.ssid = '',
+    this.passphrase = '',
+    this.ip,
+    this.interfaceName,
+    this.reusedExisting = false,
+    this.reason,
+    this.needsLocationService = false,
+    this.sdkInt = 0,
+  });
+
+  final bool ok;
+  final String ssid;
+  final String passphrase;
+  final String? ip;
+  final String? interfaceName;
+  final bool reusedExisting;
+  final String? reason;
+  final bool needsLocationService;
+  final int sdkInt;
+}
+
+class NativeMultipartUploadResult {
+  const NativeMultipartUploadResult({
+    required this.ok,
+    required this.statusCode,
+    required this.body,
+    this.errorKind,
+    this.errorMessage,
+  });
+
+  final bool ok;
+  final int statusCode;
+  final String body;
+  final String? errorKind;
+  final String? errorMessage;
 }

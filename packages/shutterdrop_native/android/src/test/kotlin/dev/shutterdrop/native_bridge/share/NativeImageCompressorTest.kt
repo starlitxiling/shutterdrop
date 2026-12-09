@@ -83,4 +83,24 @@ class NativeImageCompressorTest {
         assertFalse(NativeImageCompressor.needsHorizontalFlipForExifOrientation(ExifInterface.ORIENTATION_ROTATE_90))
         assertTrue(NativeImageCompressor.needsVerticalFlipForExifOrientation(ExifInterface.ORIENTATION_FLIP_VERTICAL))
     }
+
+    @Test
+    fun safeExifFilterPreservesCameraMetadataAndExcludesGpsTags() {
+        val raw = mapOf(
+            ExifInterface.TAG_MAKE to "NIKON CORPORATION",
+            ExifInterface.TAG_MODEL to "NIKON Z 5",
+            NativeImageCompressor.TAG_LENS_MODEL_STR to "NIKKOR Z 50mm f/1.8 S",
+            ExifInterface.TAG_F_NUMBER to "1.8",
+            ExifInterface.TAG_GPS_LATITUDE to "39/1,54/1,15/1",
+            ExifInterface.TAG_GPS_LONGITUDE to "116/1,24/1,27/1",
+            ExifInterface.TAG_DATETIME_ORIGINAL to "2026:12:09 10:15:00",
+        )
+        assertTrue(NativeImageCompressor.hasAnyGpsTag(raw))
+        val safe = NativeImageCompressor.filterSafeExifMap(raw)
+        assertEquals("NIKON Z 5", safe[ExifInterface.TAG_MODEL])
+        assertEquals("NIKKOR Z 50mm f/1.8 S", safe[NativeImageCompressor.TAG_LENS_MODEL_STR])
+        assertFalse(safe.containsKey(ExifInterface.TAG_GPS_LATITUDE))
+        assertFalse(safe.containsKey(ExifInterface.TAG_GPS_LONGITUDE))
+        assertFalse(NativeImageCompressor.hasAnyGpsTag(safe))
+    }
 }

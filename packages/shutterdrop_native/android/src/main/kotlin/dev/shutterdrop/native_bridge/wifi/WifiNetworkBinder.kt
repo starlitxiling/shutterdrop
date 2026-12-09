@@ -30,7 +30,7 @@ class WifiNetworkBinder(private val context: Context) {
     companion object {
         private const val REQUEST_TIMEOUT_MS = 25_000L
         private const val BSSID_REQUEST_TIMEOUT_MS = 18_000L
-        private const val CELLULAR_REQUEST_TIMEOUT_MS = 4_000L
+        private const val CELLULAR_REQUEST_TIMEOUT_MS = 6_000L
         private const val LINK_PROPERTIES_WAIT_MS = 600L
         private const val EXACT_LINK_PROPERTIES_WAIT_MS = 1_200L
         private val BSSID_REGEX = Regex("^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
@@ -128,6 +128,169 @@ class WifiNetworkBinder(private val context: Context) {
     private var cellularNetwork: Network? = null
     private var pendingCellularAbortToken: Any? = null
     private var pendingCellularAbort: (() -> Unit)? = null
+
+    private var scopedCellularCallback: ConnectivityManager.NetworkCallback? = null
+    private var scopedCellularNetwork: Network? = null
+    private var scopedCellularRefCount: Int = 0
+    private val pendingScopedCellularWaiters = mutableListOf<(Network?) -> Unit>()
+
+    fun isCameraWifiBound(): Boolean {
+        val net = synchronized(stateLock) { cameraWifiNetwork } ?: return false
+        return try {
+            connectivityManager.getNetworkCapabilities(net) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Unbinds camera Wi-Fi and waits up to [timeoutMs] for Android's netd/HAL to finish
+     * tearing down the camera Wi-Fi Specifier before starting LocalOnlyHotspot.
+     */
+    fun unbindAndWaitForRelease(timeoutMs: Long = 800L, onComplete: () -> Unit) {
+        val previousNet = synchronized(stateLock) { cameraWifiNetwork }
+        unbind()
+        if (previousNet == null) {
+            onComplete()
+            return
+        }
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(200L, 2_000L)
+        fun poll() {
+            val stillAlive = try {
+                connectivityManager.getNetworkCapabilities(previousNet) != null
+            } catch (_: Exception) {
+                false
+            }
+            if (!stillAlive || System.currentTimeMillis() >= deadline) {
+                // Extra 200ms HAL radio settle margin to avoid ERROR_INCOMPATIBLE_MODE
+                mainHandler.postDelayed({ onComplete() }, 200L)
+            } else {
+                mainHandler.postDelayed({ poll() }, 100L)
+            }
+        }
+        poll()
+    }
+
+    /**
+     * Acquires a cellular [Network] reference WITHOUT calling `bindProcessToNetwork`,
+     * leaving camera Wi-Fi process routing untouched for PTP/IP & HTTP camera traffic.
+     * Reference-counted so concurrent uploads safely share one cellular request.
+     */
+    fun acquireCellularNetwork(onResult: (Network?) -> Unit) {
+        synchronized(stateLock) {
+            scopedCellularRefCount++
+            val existing = scopedCellularNetwork
+            if (existing != null) {
+                val stillValid = try {
+                    connectivityManager.getNetworkCapabilities(existing) != null
+                } catch (_: Exception) {
+                    false
+                }
+                if (stillValid) {
+                    onResult(existing)
+                    return
+                }
+                scopedCellularNetwork = null
+            }
+            pendingScopedCellularWaiters.add(onResult)
+            if (scopedCellularCallback != null) {
+                return
+            }
+        }
+
+        val request = try {
+            NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+        } catch (_: Exception) {
+            val waiters = synchronized(stateLock) {
+                val copy = pendingScopedCellularWaiters.toList()
+                pendingScopedCellularWaiters.clear()
+                copy
+            }
+            waiters.forEach { it(null) }
+            return
+        }
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val waiters = synchronized(stateLock) {
+                    if (scopedCellularCallback === this) {
+                        scopedCellularNetwork = network
+                    }
+                    val copy = pendingScopedCellularWaiters.toList()
+                    pendingScopedCellularWaiters.clear()
+                    copy
+                }
+                waiters.forEach { it(network) }
+            }
+
+            override fun onUnavailable() {
+                val waiters = synchronized(stateLock) {
+                    if (scopedCellularCallback === this) {
+                        scopedCellularCallback = null
+                        scopedCellularNetwork = null
+                    }
+                    val copy = pendingScopedCellularWaiters.toList()
+                    pendingScopedCellularWaiters.clear()
+                    copy
+                }
+                waiters.forEach { it(null) }
+            }
+
+            override fun onLost(network: Network) {
+                synchronized(stateLock) {
+                    if (scopedCellularNetwork == network) {
+                        scopedCellularNetwork = null
+                    }
+                }
+            }
+        }
+
+        synchronized(stateLock) {
+            scopedCellularCallback = callback
+        }
+        try {
+            connectivityManager.requestNetwork(
+                request,
+                callback,
+                CELLULAR_REQUEST_TIMEOUT_MS.toInt(),
+            )
+        } catch (_: Exception) {
+            val waiters = synchronized(stateLock) {
+                if (scopedCellularCallback === callback) {
+                    scopedCellularCallback = null
+                    scopedCellularNetwork = null
+                }
+                val copy = pendingScopedCellularWaiters.toList()
+                pendingScopedCellularWaiters.clear()
+                copy
+            }
+            waiters.forEach { it(null) }
+        }
+    }
+
+    fun releaseCellularNetwork() {
+        val cbToRelease: ConnectivityManager.NetworkCallback?
+        synchronized(stateLock) {
+            if (scopedCellularRefCount > 0) {
+                scopedCellularRefCount--
+            }
+            if (scopedCellularRefCount > 0) {
+                return
+            }
+            cbToRelease = scopedCellularCallback
+            scopedCellularCallback = null
+            scopedCellularNetwork = null
+        }
+        cbToRelease?.let {
+            try {
+                connectivityManager.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun bindToCameraWifi(
         ssid: String,

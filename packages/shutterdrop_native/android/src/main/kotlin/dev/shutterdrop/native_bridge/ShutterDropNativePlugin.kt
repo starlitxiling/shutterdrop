@@ -17,6 +17,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -24,10 +25,12 @@ import dev.shutterdrop.native_bridge.ble.BleGattManager
 import dev.shutterdrop.native_bridge.service.ShutterDropForegroundService
 import dev.shutterdrop.native_bridge.service.TaskRemovedContext
 import dev.shutterdrop.native_bridge.share.NativeImageCompressor
+import dev.shutterdrop.native_bridge.share.NativeMultipartUploader
 import dev.shutterdrop.native_bridge.share.NativeShareHelper
 import dev.shutterdrop.native_bridge.storage.MediaStoreSaver
 import dev.shutterdrop.native_bridge.usb.AndroidUsbBulkChannel
 import dev.shutterdrop.native_bridge.usb.UsbPtpProtocol
+import dev.shutterdrop.native_bridge.wifi.LocalOnlyHotspotManager
 import dev.shutterdrop.native_bridge.wifi.WifiNetworkBinder
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -61,6 +64,7 @@ class ShutterDropNativePlugin :
         private const val LOCAL_MEDIA_PICK_REQ_CODE = 42094
         private const val MEDIA_LOCATION_PERMISSION_REQ_CODE = 42095
         private const val NOTIFICATION_PERMISSION_REQ_CODE = 42096
+        private const val HOTSPOT_PERMISSION_REQ_CODE = 42097
         private const val MAX_TEXT_FILE_BYTES = 8 * 1024 * 1024
         internal const val MAX_LOCAL_MEDIA_FILE_BYTES = 512L * 1024L * 1024L
         internal const val FILE_COPY_BUFFER_BYTES = 256 * 1024
@@ -198,6 +202,8 @@ class ShutterDropNativePlugin :
     private var usbProtocol: UsbPtpProtocol? = null
 
     private lateinit var wifiBinder: WifiNetworkBinder
+    private lateinit var hotspotManager: LocalOnlyHotspotManager
+    private lateinit var nativeUploader: NativeMultipartUploader
     private lateinit var mediaSaver: MediaStoreSaver
     private lateinit var shareHelper: NativeShareHelper
     private lateinit var bleManager: BleGattManager
@@ -226,6 +232,10 @@ class ShutterDropNativePlugin :
         eventChannel.setStreamHandler(this)
 
         wifiBinder = WifiNetworkBinder(context)
+        hotspotManager = LocalOnlyHotspotManager(context) {
+            emitEvent(mapOf("type" to "hotspot_stopped"))
+        }
+        nativeUploader = NativeMultipartUploader(wifiBinder) { event -> emitEvent(event) }
         mediaSaver = MediaStoreSaver(context)
         shareHelper = NativeShareHelper(context)
         bleManager = BleGattManager(context) { event -> emitEvent(event) }
@@ -253,6 +263,8 @@ class ShutterDropNativePlugin :
         }
         pendingPermissionResults.clear()
         closeUsb()
+        hotspotManager.stopHotspot()
+        nativeUploader.cancelAll()
         wifiBinder.unbind()
         wifiBinder.unbindCellularInternet()
         bleManager.disconnect()
@@ -307,6 +319,7 @@ class ShutterDropNativePlugin :
             emitEvent(mapOf("type" to "service_action", "action" to "task_removed_sleep"))
             dispatchedSleep = dispatchNativeBestEffortSleep()
         }
+        hotspotManager.stopHotspot()
         wifiBinder.unbind()
         wifiBinder.unbindCellularInternet()
         return dispatchedSleep
@@ -685,8 +698,149 @@ class ShutterDropNativePlugin :
                 result.success(null)
             }
 
+            "isCameraWifiBound" -> {
+                result.success(wifiBinder.isCameraWifiBound())
+            }
+
             "unbindCameraWifi" -> {
                 wifiBinder.unbind()
+                result.success(null)
+            }
+
+            "unbindCameraWifiAndWait" -> {
+                val timeoutMs = call.argument<Number>("timeoutMs")?.toLong() ?: 800L
+                wifiBinder.unbindAndWaitForRelease(timeoutMs) {
+                    replyMain(result, true)
+                }
+            }
+
+            "hasHotspotPermission" -> {
+                result.success(
+                    mapOf(
+                        "granted" to hotspotManager.hasRequiredPermission(),
+                        "locationEnabled" to hotspotManager.isLocationEnabled(),
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                    ),
+                )
+            }
+
+            "requestHotspotPermission" -> {
+                if (hotspotManager.hasRequiredPermission()) {
+                    result.success(true)
+                    return
+                }
+                val currentActivity = activity
+                if (currentActivity == null) {
+                    result.success(false)
+                    return
+                }
+                val waiters = pendingPermissionResults.getOrPut(HOTSPOT_PERMISSION_REQ_CODE) {
+                    mutableListOf()
+                }
+                waiters.add(result)
+                if (waiters.size == 1) {
+                    try {
+                        ActivityCompat.requestPermissions(
+                            currentActivity,
+                            hotspotManager.requiredPermissions(),
+                            HOTSPOT_PERMISSION_REQ_CODE,
+                        )
+                    } catch (_: Exception) {
+                        val failed = pendingPermissionResults.remove(HOTSPOT_PERMISSION_REQ_CODE)
+                        failed?.forEach { it.success(false) }
+                    }
+                }
+            }
+
+            "startLocalOnlyHotspot" -> {
+                hotspotManager.startHotspot { payload ->
+                    replyMain(result, payload)
+                }
+            }
+
+            "stopLocalOnlyHotspot" -> {
+                hotspotManager.stopHotspot()
+                result.success(null)
+            }
+
+            "detectHotspotGatewayIp" -> {
+                val ap = hotspotManager.detectActiveHotspotGatewayIp()
+                result.success(
+                    if (ap != null) {
+                        mapOf("ip" to ap.ip, "interfaceName" to ap.interfaceName)
+                    } else {
+                        null
+                    },
+                )
+            }
+
+            "shareFiles" -> {
+                val paths = call.argument<List<*>>("filePaths")
+                    ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    ?: emptyList()
+                val mimeType = call.argument<String>("mimeType") ?: "image/*"
+                val text = call.argument<String>("text")
+                result.success(shareHelper.shareFiles(paths, mimeType, text))
+            }
+
+            "setKeepScreenOn" -> {
+                val keepOn = call.argument<Boolean>("enabled") ?: false
+                val currentActivity = activity
+                if (currentActivity != null) {
+                    mainHandler.post {
+                        try {
+                            if (keepOn) {
+                                currentActivity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                currentActivity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                result.success(true)
+            }
+
+            "nativeMultipartUpload" -> {
+                val uploadId = call.argument<String>("uploadId") ?: UUID.randomUUID().toString()
+                val url = call.argument<String>("url") ?: ""
+                val filePath = call.argument<String>("filePath") ?: ""
+                val fieldName = call.argument<String>("fieldName") ?: "file"
+                val filename = call.argument<String>("filename") ?: "photo.jpg"
+                val mimeType = call.argument<String>("mimeType") ?: "image/jpeg"
+                val rawFields = call.argument<Map<*, *>>("extraFields")
+                val extraFields = linkedMapOf<String, String>()
+                if (rawFields != null) {
+                    for ((k, v) in rawFields) {
+                        if (k != null && v != null) {
+                            extraFields[k.toString()] = v.toString()
+                        }
+                    }
+                }
+                val preferCellular = call.argument<Boolean>("preferCellular") ?: false
+                val connectTimeoutMs = call.argument<Number>("connectTimeoutMs")?.toInt() ?: 6_000
+                val readTimeoutMs = call.argument<Number>("readTimeoutMs")?.toInt() ?: 60_000
+                nativeUploader.uploadAsync(
+                    uploadId = uploadId,
+                    urlString = url,
+                    filePath = filePath,
+                    fieldName = fieldName,
+                    filename = filename,
+                    mimeType = mimeType,
+                    extraFields = extraFields,
+                    preferCellular = preferCellular,
+                    connectTimeoutMs = connectTimeoutMs,
+                    readTimeoutMs = readTimeoutMs,
+                ) { payload ->
+                    replyMain(result, payload)
+                }
+            }
+
+            "cancelNativeUpload" -> {
+                val uploadId = call.argument<String>("uploadId") ?: ""
+                if (uploadId.isNotEmpty()) {
+                    nativeUploader.cancelUpload(uploadId)
+                }
                 result.success(null)
             }
 
@@ -894,7 +1048,7 @@ class ShutterDropNativePlugin :
 
             "encodeJpeg" -> {
                 val bytes = extractByteArray(call.argument<Any>("bytes"))
-                if (bytes == null || bytes.isEmpty()) {
+                if (bytes.isEmpty()) {
                     result.success(null)
                     return
                 }
@@ -902,6 +1056,9 @@ class ShutterDropNativePlugin :
                 val quality = call.argument<Number>("quality")?.toInt() ?: 88
                 val skipReencodeMaxBytes =
                     call.argument<Number>("skipReencodeMaxBytes")?.toInt() ?: (550 * 1024)
+                val stripGps = call.argument<Boolean>("stripGps") ?: true
+                val preserveSafeExif = call.argument<Boolean>("preserveSafeExif") ?: true
+                val scratchDir = File(context.cacheDir, "exif_scratch")
                 imageExecutor.execute {
                     val encoded = try {
                         NativeImageCompressor.encodeJpeg(
@@ -909,11 +1066,45 @@ class ShutterDropNativePlugin :
                             maxEdge = maxEdge,
                             quality = quality,
                             skipReencodeMaxBytes = skipReencodeMaxBytes,
+                            stripGps = stripGps,
+                            preserveSafeExif = preserveSafeExif,
+                            scratchDir = scratchDir,
                         )
                     } catch (_: Exception) {
                         null
                     }
                     replyMain(result, encoded)
+                }
+            }
+
+            "encodeJpegFile" -> {
+                val inputPath = call.argument<String>("inputPath") ?: ""
+                val outputPath = call.argument<String>("outputPath") ?: ""
+                if (inputPath.isEmpty() || outputPath.isEmpty()) {
+                    result.success(false)
+                    return
+                }
+                val maxEdge = call.argument<Number>("maxEdge")?.toInt() ?: 2048
+                val quality = call.argument<Number>("quality")?.toInt() ?: 88
+                val skipReencodeMaxBytes =
+                    call.argument<Number>("skipReencodeMaxBytes")?.toInt() ?: (550 * 1024)
+                val stripGps = call.argument<Boolean>("stripGps") ?: true
+                val preserveSafeExif = call.argument<Boolean>("preserveSafeExif") ?: true
+                imageExecutor.execute {
+                    val ok = try {
+                        NativeImageCompressor.encodeJpegFile(
+                            inputPath = inputPath,
+                            outputPath = outputPath,
+                            maxEdge = maxEdge,
+                            quality = quality,
+                            skipReencodeMaxBytes = skipReencodeMaxBytes,
+                            stripGps = stripGps,
+                            preserveSafeExif = preserveSafeExif,
+                        )
+                    } catch (_: Exception) {
+                        false
+                    }
+                    replyMain(result, ok)
                 }
             }
 
@@ -975,13 +1166,14 @@ class ShutterDropNativePlugin :
         }
         if (requestCode != BLE_PERMISSION_REQ_CODE &&
             requestCode != LOCATION_PERMISSION_REQ_CODE &&
-            requestCode != NOTIFICATION_PERMISSION_REQ_CODE
+            requestCode != NOTIFICATION_PERMISSION_REQ_CODE &&
+            requestCode != HOTSPOT_PERMISSION_REQ_CODE
         ) {
             return false
         }
         val waiters = pendingPermissionResults.remove(requestCode) ?: return true
         val granted = when (requestCode) {
-            BLE_PERMISSION_REQ_CODE, NOTIFICATION_PERMISSION_REQ_CODE ->
+            BLE_PERMISSION_REQ_CODE, NOTIFICATION_PERMISSION_REQ_CODE, HOTSPOT_PERMISSION_REQ_CODE ->
                 grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             LOCATION_PERMISSION_REQ_CODE ->
                 grantResults.any { it == PackageManager.PERMISSION_GRANTED }
@@ -1287,6 +1479,20 @@ class ShutterDropNativePlugin :
     }
 
     private fun findLocalNetworkInfo(): Map<String, Any?> {
+        // Prefer an active SoftAP/hotspot interface (non-client RFC1918 IPv4) on DBS phones
+        // where `wlan0` is connected to venue Wi-Fi while hotspot runs on `wlan1`/`ap0`/`swlan0`.
+        val hotspotAp = try {
+            hotspotManager.detectActiveHotspotGatewayIp()
+        } catch (_: Exception) {
+            null
+        }
+        if (hotspotAp != null) {
+            return mapOf(
+                "ip" to hotspotAp.ip,
+                "interfaceName" to hotspotAp.interfaceName,
+                "kind" to "hotspot",
+            )
+        }
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
                 ?: return mapOf("ip" to null, "interfaceName" to null, "kind" to "other")

@@ -6,16 +6,77 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
  * Fast native JPEG encoder & downscaler for Guest Drop 5G delivery.
- * Turns 6–15 MB rendered PNGs or oversized full-res JPEGs into crisp ~300–500 KB
- * JPEGs in ~20–40ms on a background thread without OOMing on 45MP sensors.
+ * Turns 6–15 MB rendered PNGs or oversized full-res JPEGs into crisp ~300–500 KB (2K)
+ * or 1.5–3.5 MB (4K) JPEGs on a background thread without OOMing on 61–100MP sensors,
+ * while preserving safe photographic EXIF (camera/lens/exposure) and stripping GPS coordinates.
  */
 object NativeImageCompressor {
     internal data class TargetDimensions(val width: Int, val height: Int)
+
+    internal const val TAG_LENS_MODEL_STR = "LensModel"
+    internal const val TAG_PHOTOGRAPHIC_SENSITIVITY_STR = "PhotographicSensitivity"
+
+    @Suppress("DEPRECATION")
+    internal val SAFE_PHOTO_EXIF_TAGS: List<String> = listOf(
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        TAG_LENS_MODEL_STR,
+        ExifInterface.TAG_FOCAL_LENGTH,
+        ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_APERTURE_VALUE,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_ISO_SPEED_RATINGS,
+        TAG_PHOTOGRAPHIC_SENSITIVITY_STR,
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+    )
+
+    internal val GPS_EXIF_TAGS: List<String> = listOf(
+        ExifInterface.TAG_GPS_LATITUDE,
+        ExifInterface.TAG_GPS_LATITUDE_REF,
+        ExifInterface.TAG_GPS_LONGITUDE,
+        ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE,
+        ExifInterface.TAG_GPS_ALTITUDE_REF,
+        ExifInterface.TAG_GPS_TIMESTAMP,
+        ExifInterface.TAG_GPS_DATESTAMP,
+        ExifInterface.TAG_GPS_PROCESSING_METHOD,
+        ExifInterface.TAG_GPS_AREA_INFORMATION,
+        ExifInterface.TAG_GPS_SPEED,
+        ExifInterface.TAG_GPS_SPEED_REF,
+        ExifInterface.TAG_GPS_IMG_DIRECTION,
+        ExifInterface.TAG_GPS_IMG_DIRECTION_REF,
+        ExifInterface.TAG_GPS_DEST_LATITUDE,
+        ExifInterface.TAG_GPS_DEST_LATITUDE_REF,
+        ExifInterface.TAG_GPS_DEST_LONGITUDE,
+        ExifInterface.TAG_GPS_DEST_LONGITUDE_REF,
+    )
+
+    internal fun filterSafeExifMap(sourceTags: Map<String, String?>): Map<String, String> {
+        val allowed = SAFE_PHOTO_EXIF_TAGS.toSet()
+        val result = linkedMapOf<String, String>()
+        for ((k, v) in sourceTags) {
+            if (k in allowed && !v.isNullOrBlank()) {
+                result[k] = v
+            }
+        }
+        return result
+    }
+
+    internal fun hasAnyGpsTag(sourceTags: Map<String, String?>): Boolean {
+        val gpsSet = GPS_EXIF_TAGS.toSet()
+        return sourceTags.any { (k, v) -> k in gpsSet && !v.isNullOrBlank() }
+    }
 
     internal fun shouldKeepOriginalJpeg(
         mimeType: String?,
@@ -91,6 +152,9 @@ object NativeImageCompressor {
         maxEdge: Int = 2048,
         quality: Int = 88,
         skipReencodeMaxBytes: Int = 550 * 1024,
+        stripGps: Boolean = true,
+        preserveSafeExif: Boolean = true,
+        scratchDir: File? = null,
     ): ByteArray? {
         if (sourceBytes.isEmpty()) return null
         val clampedMaxEdge = maxEdge.coerceIn(320, 8192)
@@ -102,6 +166,35 @@ object NativeImageCompressor {
         val rawH = bounds.outHeight
         if (rawW <= 0 || rawH <= 0) return null
 
+        val isSourceJpeg = bounds.outMimeType.equals("image/jpeg", ignoreCase = true)
+        var orientation = ExifInterface.ORIENTATION_NORMAL
+        var sourceSafeExif: Map<String, String> = emptyMap()
+        var sourceHasGps = false
+
+        if (isSourceJpeg) {
+            try {
+                val srcExif = ExifInterface(ByteArrayInputStream(sourceBytes))
+                orientation = srcExif.getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+                if (preserveSafeExif) {
+                    val extracted = linkedMapOf<String, String?>()
+                    for (tag in SAFE_PHOTO_EXIF_TAGS) {
+                        extracted[tag] = srcExif.getAttribute(tag)
+                    }
+                    sourceSafeExif = filterSafeExifMap(extracted)
+                }
+                if (stripGps) {
+                    sourceHasGps = GPS_EXIF_TAGS.any { tag ->
+                        !srcExif.getAttribute(tag).isNullOrBlank()
+                    }
+                }
+            } catch (_: Exception) {
+                orientation = ExifInterface.ORIENTATION_NORMAL
+            }
+        }
+
         if (shouldKeepOriginalJpeg(
                 mimeType = bounds.outMimeType,
                 width = rawW,
@@ -111,20 +204,11 @@ object NativeImageCompressor {
                 skipReencodeMaxBytes = skipReencodeMaxBytes,
             )
         ) {
-            return sourceBytes
-        }
-
-        val orientation = if (bounds.outMimeType.equals("image/jpeg", ignoreCase = true)) {
-            try {
-                ExifInterface(ByteArrayInputStream(sourceBytes)).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL,
-                )
-            } catch (_: Exception) {
-                ExifInterface.ORIENTATION_NORMAL
+            if (stripGps && sourceHasGps && scratchDir != null) {
+                val stripped = stripGpsFromJpegBytesLossless(sourceBytes, scratchDir)
+                if (stripped != null) return stripped
             }
-        } else {
-            ExifInterface.ORIENTATION_NORMAL
+            return sourceBytes
         }
 
         val decodeOpts = BitmapFactory.Options().apply {
@@ -173,7 +257,12 @@ object NativeImageCompressor {
             val out = ByteArrayOutputStream(minOf(sourceBytes.size, 512 * 1024).coerceAtLeast(32 * 1024))
             val ok = finalBitmap.compress(Bitmap.CompressFormat.JPEG, clampedQuality, out)
             if (!ok) return null
-            return out.toByteArray()
+            val jpegBytes = out.toByteArray()
+            if (preserveSafeExif && sourceSafeExif.isNotEmpty() && scratchDir != null) {
+                val withExif = writeSafeExifToJpegBytes(jpegBytes, sourceSafeExif, scratchDir)
+                if (withExif != null) return withExif
+            }
+            return jpegBytes
         } catch (_: OutOfMemoryError) {
             return null
         } finally {
@@ -186,6 +275,208 @@ object NativeImageCompressor {
                 scaledRef.recycle()
             }
             decoded.recycle()
+        }
+    }
+
+    fun encodeJpegFile(
+        inputPath: String,
+        outputPath: String,
+        maxEdge: Int = 2048,
+        quality: Int = 88,
+        skipReencodeMaxBytes: Int = 550 * 1024,
+        stripGps: Boolean = true,
+        preserveSafeExif: Boolean = true,
+    ): Boolean {
+        val inFile = File(inputPath)
+        if (!inFile.exists() || !inFile.isFile) return false
+        val outFile = File(outputPath)
+        outFile.parentFile?.mkdirs()
+
+        val clampedMaxEdge = maxEdge.coerceIn(320, 8192)
+        val clampedQuality = quality.coerceIn(50, 96)
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(inputPath, bounds)
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        if (rawW <= 0 || rawH <= 0) return false
+
+        val isSourceJpeg = bounds.outMimeType.equals("image/jpeg", ignoreCase = true)
+        var orientation = ExifInterface.ORIENTATION_NORMAL
+        var sourceSafeExif: Map<String, String> = emptyMap()
+        var sourceHasGps = false
+
+        if (isSourceJpeg) {
+            try {
+                val srcExif = ExifInterface(inputPath)
+                orientation = srcExif.getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+                if (preserveSafeExif) {
+                    val extracted = linkedMapOf<String, String?>()
+                    for (tag in SAFE_PHOTO_EXIF_TAGS) {
+                        extracted[tag] = srcExif.getAttribute(tag)
+                    }
+                    sourceSafeExif = filterSafeExifMap(extracted)
+                }
+                if (stripGps) {
+                    sourceHasGps = GPS_EXIF_TAGS.any { tag ->
+                        !srcExif.getAttribute(tag).isNullOrBlank()
+                    }
+                }
+            } catch (_: Exception) {
+                orientation = ExifInterface.ORIENTATION_NORMAL
+            }
+        }
+
+        if (shouldKeepOriginalJpeg(
+                mimeType = bounds.outMimeType,
+                width = rawW,
+                height = rawH,
+                byteCount = inFile.length().coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                maxEdge = clampedMaxEdge,
+                skipReencodeMaxBytes = skipReencodeMaxBytes,
+            )
+        ) {
+            try {
+                if (inFile.canonicalPath != outFile.canonicalPath) {
+                    inFile.copyTo(outFile, overwrite = true)
+                }
+                if (stripGps && sourceHasGps) {
+                    stripGpsAttributesInPlace(outFile)
+                }
+                return true
+            } catch (_: Exception) {
+                return false
+            }
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(rawW, rawH, clampedMaxEdge)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeFile(inputPath, decodeOpts) ?: return false
+        var scaled: Bitmap? = null
+        var oriented: Bitmap? = null
+        try {
+            val target = computeTargetSize(decoded.width, decoded.height, clampedMaxEdge)
+            val working = if (target.width != decoded.width || target.height != decoded.height) {
+                Bitmap.createScaledBitmap(decoded, target.width, target.height, true).also {
+                    scaled = it
+                }
+            } else {
+                decoded
+            }
+
+            val degrees = rotationDegreesForExifOrientation(orientation)
+            val flipH = needsHorizontalFlipForExifOrientation(orientation)
+            val flipV = needsVerticalFlipForExifOrientation(orientation)
+            val finalBitmap = if (degrees != 0f || flipH || flipV) {
+                val matrix = Matrix()
+                if (flipH || flipV) {
+                    matrix.postScale(if (flipH) -1f else 1f, if (flipV) -1f else 1f)
+                }
+                if (degrees != 0f) {
+                    matrix.postRotate(degrees)
+                }
+                Bitmap.createBitmap(
+                    working,
+                    0,
+                    0,
+                    working.width,
+                    working.height,
+                    matrix,
+                    true,
+                ).also { oriented = it }
+            } else {
+                working
+            }
+
+            FileOutputStream(outFile).use { fos ->
+                if (!finalBitmap.compress(Bitmap.CompressFormat.JPEG, clampedQuality, fos)) {
+                    return false
+                }
+                fos.flush()
+            }
+            if (preserveSafeExif && sourceSafeExif.isNotEmpty()) {
+                writeSafeExifInPlace(outFile, sourceSafeExif)
+            }
+            return true
+        } catch (_: OutOfMemoryError) {
+            return false
+        } catch (_: Exception) {
+            return false
+        } finally {
+            val orientedRef = oriented
+            val scaledRef = scaled
+            if (orientedRef != null && orientedRef !== scaledRef && orientedRef !== decoded) {
+                orientedRef.recycle()
+            }
+            if (scaledRef != null && scaledRef !== decoded) {
+                scaledRef.recycle()
+            }
+            decoded.recycle()
+        }
+    }
+
+    private fun stripGpsAttributesInPlace(file: File) {
+        try {
+            val exif = ExifInterface(file.absolutePath)
+            for (tag in GPS_EXIF_TAGS) {
+                exif.setAttribute(tag, null)
+            }
+            exif.saveAttributes()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun writeSafeExifInPlace(file: File, safeTags: Map<String, String>) {
+        try {
+            val exif = ExifInterface(file.absolutePath)
+            for ((k, v) in safeTags) {
+                exif.setAttribute(k, v)
+            }
+            exif.setAttribute(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL.toString(),
+            )
+            exif.saveAttributes()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stripGpsFromJpegBytesLossless(sourceBytes: ByteArray, scratchDir: File): ByteArray? {
+        var tmp: File? = null
+        return try {
+            scratchDir.mkdirs()
+            tmp = File.createTempFile("sd_strip_gps_", ".jpg", scratchDir)
+            tmp.writeBytes(sourceBytes)
+            stripGpsAttributesInPlace(tmp)
+            tmp.readBytes()
+        } catch (_: Exception) {
+            null
+        } finally {
+            tmp?.delete()
+        }
+    }
+
+    private fun writeSafeExifToJpegBytes(
+        jpegBytes: ByteArray,
+        safeTags: Map<String, String>,
+        scratchDir: File,
+    ): ByteArray? {
+        var tmp: File? = null
+        return try {
+            scratchDir.mkdirs()
+            tmp = File.createTempFile("sd_exif_", ".jpg", scratchDir)
+            tmp.writeBytes(jpegBytes)
+            writeSafeExifInPlace(tmp, safeTags)
+            tmp.readBytes()
+        } catch (_: Exception) {
+            null
+        } finally {
+            tmp?.delete()
         }
     }
 }
