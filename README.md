@@ -1,88 +1,118 @@
-# ShutterDrop (`快门直传`)
+<div align="center">
 
-Cross-platform, multi-brand high-speed camera transfer & instant sharing app for **Hasselblad, Sony, Nikon, Canon, and Fujifilm**, built with **Flutter (Android + iOS + Web)**, pure-Dart camera protocol/EXIF/RAW cores, and native **USB-C / Wi-Fi / Photos / Share / CoreBluetooth** bridges.
+<img src="docs/assets/icon.png" width="112" alt="ShutterDrop icon">
 
----
+# ShutterDrop · 快门直传
 
-## Key Capabilities
+**拍完即到手机，扫码就能送图。给用无反和单反的摄影师的相机伴侣。**
 
-- **5-Brand Hardware Abstraction (`camera_core` + `camera_drivers`)**:
-  - **Hasselblad** (X2D 100C / 907X): 64-bit USB-C MTP + dual storage (`Built-in 1TB SSD` & `CFexpress Type B`), instant `.3FR`/`.FFF` embedded JPEG preview extraction, Wi-Fi driver extension hook.
-  - **Sony** (α7R V / α7 IV / α7C II): USB-C MTP, Camera Remote HTTP JSON-RPC, and **built-in high-speed RFC 959 FTP Push Receiver** for 5GHz wireless camera-to-phone auto-push.
-  - **Nikon** (Z5 / Z8 / Z9): Wi-Fi PTP/IP (`15740`), bulk `GetObjectPropList (0x9805)` + `GetLargeThumb (0x90C4)`, `GetPartialObject (0x101B)` resume, USB-C MTP, and BLE `0xDE00` GPS (`0x2007`) & clock (`0x2006`) sync.
-  - **Canon** (EOS R5 / R6 II): CCAPI HTTP REST + USB-C MTP + `.CR3` `PRVW` embedded preview extraction.
-  - **Fujifilm** (X-T5 / GFX): Port `55740` PTP/IP variant + USB-C MTP + `.RAF` embedded JPEG extraction.
-- **Zero-Wait Instant Sharing & Film Filter Workflow**:
-  - **RAW Embedded JPEG Preview**: Pulls crisp embedded previews + EXIF metadata (`make`, `model`, `lens`, `focal length`, `f-number`, `shutter`, `ISO`) from `.3FR`, `.FFF`, `.ARW`, `.NEF`, `.CR3`, and `.RAF` without downloading 200 MB RAW originals first.
-  - **5-Brand Recipes, Master Photographers & `.NP3` / `.xmp` / `.cube` Studio**: Built-in color recipes for **all 5 camera brands** (Nikon Imaging Cloud `Nature by Links`, Fujifilm `Classic Neg` / `CC` / `ACROS`, Sony `FL` / `IN` / `VV2`, Hasselblad `HNCS` / `XPan`, Canon `粉嫩人像` / `日系青蓝`) plus **9 Master Photographer presets** organized for landscape (`大师·拍景`: `王家卫` / `韦斯安德森` / `亚当斯` / `索尔莱特`) and portrait (`大师·拍人`: `滨田英明` / `川内伦子` / `林德伯格` / `陈漫` / `岩井俊二`), stored as tiny lazy-compiled parametric structs (`~3 KB`). Supports `.NP3`, `.xmp`, `.cube` imports, Cross-Brand Color Match, and stripped + R8-shrunk Release APKs.
-  - **EXIF Watermark Studio**: Live 4-mode preview (`Classic White Gallery`, `Dark Film`, `Minimal Badge`, `Original`) composited with optional filters via `dart:ui` to high-resolution PNGs (keeping borders clean and untinted).
-  - **No-WeChat Face-to-Face Guest Drop (`扫码送图`)**:
-    - **Offline LAN / Hotspot Direct Drop**: Embedded HTTP pickup server with random token, TTL expiry, pure-Dart ISO 18004 **Pickup QR** + **Hotspot Wi-Fi Auto-Join QR**, mobile-first zero-CDN H5 pickup gallery, and optional Photographer Social Card (Xiaohongshu / Instagram / Weibo / Douyin — never WeChat).
-    - **5G Ephemeral Cloud Relay**: Optional Cloudflare Worker + KV template (`cloud/guest_drop_worker/`) for cellular TTL drop without joining Wi-Fi hotspots.
-  - **Star/Pick Curation & 1-Tap Native Share**: Persist picks (`精选 ★`), save to `ShutterDrop` album (`MediaStore` / `PHPhotoLibrary`), and launch native Android `FileProvider` / iOS `UIActivityViewController` share sheets.
-  - **5-Brand Power-Off High-Speed Transfer (`关机高速取图`)**: Unified BLE Wake-to-Wi-Fi workflow (`PowerOffWakeupCatalog`) covering Nikon (`关机时发送`), Sony (`Cnct. during Power OFF`), Canon (`Stay conn. if off`), Fujifilm (`Connect While Power Off`), and Hasselblad X2D II (`Remote Activation`), upgrading from BLE idle directly to full-speed Wi-Fi TCP and offering 1-tap `远程休眠` teardown.
-  - **Built-in Multi-Brand Offline Simulators**: Test every brand, storage slot, `.3FR`/`.ARW`/`.NEF`/`.CR3`/`.RAF` preview, FTP live push, EXIF watermark rendering, power-off wake-up, and BLE telemetry without physical hardware.
+<sub>Wireless camera companion for Nikon · Sony · Canon · Fujifilm · Hasselblad — wake from bag, preview RAW instantly, hand photos to strangers by QR.</sub>
+
+<br>
+
+[![Release](https://img.shields.io/github/v/release/starlitxiling/shutterdrop?color=F59E2D&label=Release)](https://github.com/starlitxiling/shutterdrop/releases/latest)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-142B20?logo=android&logoColor=white)](#下载)
+[![CI](https://img.shields.io/github/actions/workflows/ci.yml/badge.svg)](https://github.com/starlitxiling/shutterdrop/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2E5B43.svg)](LICENSE)
+
+<a href="https://github.com/starlitxiling/shutterdrop/releases/latest">
+  <img src="https://img.shields.io/badge/下载最新%20APK-Android%208.0+-FF6A2C?style=for-the-badge&logo=android&logoColor=white" alt="下载最新 APK">
+</a>
+
+</div>
 
 ---
 
-## Repository Layout
+<p align="center">
+  <img src="docs/assets/01_camera_wake_day.webp"   width="19%" alt="相机：关机唤醒">
+  <img src="docs/assets/02_photos_grid_day.webp"   width="19%" alt="照片：网格选片">
+  <img src="docs/assets/03_preview_grade_night.webp" width="19%" alt="暗房：原片与成片">
+  <img src="docs/assets/04_guest_drop_night.webp"  width="19%" alt="送给路人：扫码取图">
+  <img src="docs/assets/05_settings_card_day.webp" width="19%" alt="设置：摄影师名片">
+</p>
+<p align="center"><sub>晨雾（日间）与火山暗房（夜间）两种界面氛围，可跟随系统切换</sub></p>
+
+## 它解决什么
+
+| 你遇到的情况 | ShutterDrop 怎么做 |
+|---|---|
+| 相机已经关机放进包里，想先把几张发给朋友 | **关机唤醒**：蓝牙把相机叫醒，自动切到相机 Wi-Fi 读取照片，导完一键让相机休眠 |
+| RAW 太大，手机上看不了也不想全导 | **RAW 秒看**：直接读取 RAW 内嵌的预览图和 EXIF，挑中了再导入原片 |
+| 直出不够有味道，又不想打开电脑 | **45 款胶片配方 + 画框水印**：Classic Neg、Portra、Tri-X 等配方，强度可调，可加带机身参数的画框 |
+| 街头给陌生人拍了照，不想互加微信 | **扫码送图**：生成二维码，对方用手机一扫就能保存，链接到期自动失效 |
+| 想让路人知道去哪里找你 | **摄影师名片**：在设置里提前填好署名和主页（小红书 / Instagram / 微博 / 抖音），之后送图自动附带 |
+
+## 扫码送图：两种方式
+
+|  | **5G 快传** | **离线热点** |
+|---|---|---|
+| 对方需要 | 手机能上网，扫码即可 | 先扫码连你的临时热点，再扫码取图 |
+| 出码速度 | 极速 2K 档通常 2–5 秒；高清 4K 档通常 5–15 秒 | 无需上传，就绪即出码 |
+| 画质 | 极速 2K / 高清 4K / 原片（单次 ≤ 60 MB） | 高清原图 / 原片（不限大小） |
+| 摄影师名片 | 显示在你的屏幕上，可选择落款到画框 | 对方的取图页上显示完整名片 |
+| 有效期 | 60 分钟后自动失效 | 15 / 30 / 60 分钟，结束送图即关闭 |
+| 适合 | 城市街头、有信号的地方 | 山里没信号、大文件、不想走公网 |
+
+> 照片只在你的手机和对方手机之间传递。5G 快传使用大陆可直连的公共临时文件线路（到期删除，自动剥离 GPS 定位信息），也可以在设置里换成你自己的 Cloudflare Worker 中转。
+
+## 支持的相机
+
+| 品牌 | 代表机型 | 连接方式 | RAW 秒看 | 关机唤醒 | 验证 |
+|---|---|---|---|---|---|
+| Nikon | Z5 / Z8 / Z9 | Wi-Fi + 蓝牙 | `.NEF` | ✅ | 真机（Z5） |
+| Sony | α7R V / α7 IV / α7C II | Wi-Fi，支持 FTP 自动推图 | `.ARW` | ✅ | 模拟器 |
+| Canon | EOS R5 / R6 II | Wi-Fi（CCAPI） | `.CR3` | ✅ | 模拟器 |
+| Fujifilm | X-T5 / GFX | Wi-Fi | `.RAF` | ✅ | 模拟器 |
+| Hasselblad | X2D 100C / 907X | USB-C | `.3FR` / `.FFF` | ✅ X2D II | 模拟器 |
+
+所有品牌都支持 USB-C 有线导入。「模拟器」表示已通过内置相机模拟器的端到端测试，欢迎用真机反馈：[提交 Issue](https://github.com/starlitxiling/shutterdrop/issues)。
+
+## 下载
+
+1. 打开 [Releases](https://github.com/starlitxiling/shutterdrop/releases/latest)，下载 `ShutterDrop-vX.Y.Z-arm64.apk`（约 10 MB）。
+2. 安装时允许「安装未知来源应用」。
+3. 首次打开选择相机品牌，按提示完成一次蓝牙配对，之后开机即可自动连上。
+
+需要 Android 8.0 及以上。iOS 版本暂未发布。
+
+---
+
+## 开发者
+
+<details>
+<summary><b>架构与目录</b></summary>
+
+Flutter 应用 + 纯 Dart 相机协议核心 + Kotlin / Swift 原生桥。
 
 ```text
-nikon-apk/
-├── app/                          # Flutter mobile & web app (`dev.shutterdrop.app`)
-├── cloud/guest_drop_worker/      # Optional 5G ephemeral Cloudflare Worker + KV pickup relay
+shutterdrop/
+├── app/                        # Flutter 应用（dev.shutterdrop.app）：界面、状态、送图
 ├── packages/
-│   ├── camera_core/              # Brand-agnostic contracts, web-safe PTP/MTP engine, EXIF & RAW preview extractor
-│   ├── camera_drivers/           # Hasselblad, Sony, Nikon, Canon, Fujifilm drivers + FTP Push server + 5 simulators
-│   └── shutterdrop_native/       # Android (Kotlin) & iOS (Swift) USB-C, Wi-Fi, MediaStore/Photos, Share & BLE bridge
-├── docker/                       # Containerized Flutter + Android SDK build environment
-├── docker-compose.yml            # `dev` toolchain container & standalone `camera-sim` CLI server
-├── Makefile                      # One-command test, lint, build, and simulator targets
-└── .github/workflows/ci.yml      # CI pipeline for Dart, Flutter, Android, and macOS Swift
+│   ├── camera_core/            # 品牌无关的协议层：PTP/IP、MTP、EXIF、RAW 预览、蓝牙唤醒目录
+│   ├── camera_drivers/         # 五个品牌的驱动 + FTP 推图服务 + 相机模拟器
+│   └── shutterdrop_native/     # Android / iOS 原生桥：USB、Wi-Fi、相册、分享、蓝牙、图片压缩
+├── cloud/guest_drop_worker/    # 可选：自建 5G 送图中转（Cloudflare Worker）
+├── docker/ · docker-compose.yml
+└── Makefile
 ```
 
----
+</details>
 
-## Quick Start (Dockerized Environment)
-
-No local Flutter, JDK, or Android SDK installation is required on your workstation.
+<details>
+<summary><b>用 Docker 一键构建与测试</b>（本机无需安装 Flutter / JDK / Android SDK）</summary>
 
 ```bash
-# 1. Build the Docker dev container
-make docker-build
-
-# 2. Run core & 5-brand driver E2E tests (TCP/HTTP/CCAPI/FTP/BLE)
-make test-core
-make test-drivers
-
-# 3. Run native bridge unit tests & Flutter app widget tests
-make test-native
-make test-app
-
-# 4. Run Android Kotlin USB PTP unit tests
-make test-android
-
-# 5. Build Android arm64 APKs & Flutter Web release
-make build-apk
-make build-apk-release   # QA/demo release APK (ENABLE_DEMO_SIM=true)
-make build-apk-prod      # Clean production APK (ENABLE_DEMO_SIM=false)
-make audit-apk           # Verify <15 MiB size, Defl:N & stripped .dynsym ELF symbols
-make smoke-mumu          # Run automated E2E smoke test on MuMu Android 12 emulator
-make build-web
-
-# 6. Streamlined test suites (see TESTING.md for full pipeline & RC checklist)
-make verify-fast
-make verify-release
-
-# 7. Run SwiftCore tests + iOS Swift syntax check (macOS host with Xcode)
-make test-swift
+make docker-build      # 构建开发容器
+make verify-fast       # 核心 + 驱动 + 原生桥 + 应用测试
+make verify-release    # 上面全部 + Android 单测 + Release APK + 体积审计
+make build-apk-prod    # 生产 APK（不含演示模拟器）
+make smoke-mumu        # MuMu 模拟器端到端冒烟测试
 ```
 
-> **Android Release Signing Note**: `make build-apk-release` produces an `arm64-v8a` release APK at `app/build/app/outputs/flutter-apk/app-release.apk` signed with debug keys for local sideloading; add `app/android/key.properties` and update `app/android/app/build.gradle.kts` for store distribution.
-> **iOS Wi-Fi Joining Note**: Programmatic hotspot joining via `NEHotspotConfigurationManager` requires adding the `com.apple.developer.networking.HotspotConfiguration` entitlement with a paid Apple Developer profile.
+完整测试流程与发版清单见 [TESTING.md](TESTING.md)，模块设计见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
----
+</details>
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)
