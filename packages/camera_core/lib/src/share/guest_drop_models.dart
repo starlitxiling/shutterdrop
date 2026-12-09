@@ -11,6 +11,32 @@ enum GuestDropMode {
   final String subtitle;
 }
 
+/// Guest Drop delivery quality tier (Opus v0.5.2 §1):
+/// - In 5G Cloud Relay mode: 3 tiers (`fast2k` / `hd4k` / `original`)
+/// - In Offline Hotspot mode: 2 tiers (`hd4k` shown as `高清原图` / `original` as `原片`)
+enum GuestDropQuality {
+  fast2k('fast2k', '极速 2K', 2048, 88),
+  hd4k('hd4k', '高清 4K', 4096, 92),
+  original('original', '原片', 0, 100);
+
+  const GuestDropQuality(this.id, this.cloudLabel, this.maxEdgePx, this.jpegQuality);
+
+  final String id;
+  final String cloudLabel;
+  final int maxEdgePx;
+  final int jpegQuality;
+
+  bool get isOriginal => this == GuestDropQuality.original;
+
+  static GuestDropQuality fromId(String? raw) {
+    return switch (raw?.trim()) {
+      'hd4k' => GuestDropQuality.hd4k,
+      'original' || 'raw' => GuestDropQuality.original,
+      _ => GuestDropQuality.fast2k,
+    };
+  }
+}
+
 /// Optional social portfolio badge shown on the guest pickup page (never WeChat).
 class PhotographerCard {
   const PhotographerCard({
@@ -107,27 +133,36 @@ class GuestDropPhoto {
     required this.id,
     required this.filename,
     required this.mimeType,
-    required this.bytes,
+    Uint8List? bytes,
+    this.filePath,
+    this.byteLength,
     this.cameraModel,
     this.exposureSummary,
     this.filterName,
     this.downloadCount = 0,
-  });
+  }) : bytes = bytes ?? Uint8List(0);
 
   final String id;
   final String filename;
   final String mimeType;
   final Uint8List bytes;
+  final String? filePath;
+  final int? byteLength;
   final String? cameraModel;
   final String? exposureSummary;
   final String? filterName;
   int downloadCount;
 
+  bool get hasDiskFile => filePath != null && filePath!.isNotEmpty;
+
+  int get effectiveByteLength => byteLength ?? bytes.length;
+
   String get formattedSize {
-    if (bytes.length < 1024 * 1024) {
-      return '${(bytes.length / 1024).toStringAsFixed(0)} KB';
+    final len = effectiveByteLength;
+    if (len < 1024 * 1024) {
+      return '${(len / 1024).toStringAsFixed(0)} KB';
     }
-    return '${(bytes.length / (1024 * 1024)).toStringAsFixed(2)} MB';
+    return '${(len / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 }
 
@@ -167,17 +202,31 @@ abstract final class GuestDropHtmlBuilder {
             ${p.exposureSummary != null && p.exposureSummary!.isNotEmpty ? '<span class="badge">${_esc(p.exposureSummary!)}</span>' : ''}
             ${p.filterName != null && p.filterName!.isNotEmpty ? '<span class="badge accent">${_esc(p.filterName!)}</span>' : ''}
           </div>
+          <div class="ios-save-hint" hidden>iPhone 请直接长按上方大图 → 选择「存储到“照片”」直存相册</div>
           <a class="dl-btn" href="$dlHref" download="${_esc(p.filename)}">保存原图到手机</a>
         </div>
       </article>''');
     }
 
+    final displayHandle = photographerCard.formattedHandle;
+    final headerCreditParts = <String>[
+      if (photographerCard.displayName.trim().isNotEmpty)
+        photographerCard.displayName.trim(),
+      if (displayHandle.isNotEmpty)
+        '${photographerCard.platform} $displayHandle'
+      else if (photographerCard.platform.trim().isNotEmpty)
+        photographerCard.platform.trim(),
+    ];
+    final headerCreatorHtml =
+        photographerCard.hasVisibleContent && headerCreditParts.isNotEmpty
+            ? '<div class="header-credit">Photo by <strong>${_esc(headerCreditParts.join(' · '))}</strong></div>'
+            : '';
     final creatorHtml = photographerCard.hasVisibleContent
         ? '''
     <section class="creator">
       <div class="creator-title">摄影师名片 · ${_esc(photographerCard.platform)}</div>
       <div class="creator-name">${_esc(photographerCard.displayName.isEmpty ? 'ShutterDrop 摄影师' : photographerCard.displayName)}</div>
-      ${photographerCard.handle.trim().isNotEmpty ? '<div class="creator-handle"><code id="creator-handle">${_esc(photographerCard.handle.trim())}</code><button id="copy-handle-btn" type="button" onclick="copyHandle()">复制主页号</button></div>' : ''}
+      ${displayHandle.isNotEmpty ? '<div class="creator-handle"><code id="creator-handle">${_esc(displayHandle)}</code><button id="copy-handle-btn" type="button" onclick="copyHandle()">复制主页号</button></div>' : ''}
       ${photographerCard.bio.trim().isNotEmpty ? '<p class="creator-bio">${_esc(photographerCard.bio.trim())}</p>' : ''}
     </section>'''
         : '';
@@ -249,6 +298,19 @@ abstract final class GuestDropHtmlBuilder {
       color: #6B6862;
       font-variant-numeric: tabular-nums;
     }
+    .header-credit {
+      margin-top: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: #F4EFE6;
+      border: 1px solid rgba(24, 24, 27, 0.08);
+      color: #4B463F;
+      font-size: 12px;
+    }
+    .header-credit strong { color: #1E1D1B; font-weight: 700; }
     .card {
       background: #FFFFFF;
       border: 1px solid rgba(24, 24, 27, 0.08);
@@ -309,6 +371,24 @@ abstract final class GuestDropHtmlBuilder {
       background: #F6EBE5;
       border-color: rgba(200, 90, 50, 0.22);
       font-weight: 600;
+    }
+    .ios-save-hint {
+      margin-bottom: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #FFF4E5;
+      border: 1px solid rgba(200, 90, 50, 0.28);
+      color: #8A3918;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.5;
+    }
+    body.is-ios .dl-btn {
+      background: transparent;
+      color: #6B6862;
+      border: 1px solid rgba(24, 24, 27, 0.16);
+      font-size: 12.5px;
+      padding: 9px 14px;
     }
     .dl-btn {
       display: block;
@@ -409,12 +489,28 @@ abstract final class GuestDropHtmlBuilder {
       <p class="sub">
         点击下方按钮保存无压缩原图；iPhone Safari 也可长按图片选择「存储到“照片”」。链接将于 ${_esc(expiryText)} 自动失效。
       </p>
+      $headerCreatorHtml
     </header>
     $cardsBuffer
     $creatorHtml
     <footer>Powered by ShutterDrop · Direct Photo Drop</footer>
   </div>
   <script>
+    (function() {
+      var ua = navigator.userAgent || '';
+      var isIos = /iP(hone|ad|od)/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      if (isIos) {
+        document.body.classList.add('is-ios');
+        var hints = document.querySelectorAll('.ios-save-hint');
+        for (var i = 0; i < hints.length; i++) {
+          hints[i].hidden = false;
+        }
+        var btns = document.querySelectorAll('.dl-btn');
+        for (var j = 0; j < btns.length; j++) {
+          btns[j].textContent = '或下载原文件到「文件」App';
+        }
+      }
+    })();
     function copyHandle() {
       var el = document.getElementById('creator-handle');
       var btn = document.getElementById('copy-handle-btn');

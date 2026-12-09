@@ -96,7 +96,18 @@ void main() {
     resetPreferredCloudProviderCache();
   });
 
-  test('parseBuiltInProviderResponseUrl supports tmpfileLink, tmpfiles, tempSh, litterbox', () {
+  test('defaultBuiltInCloudProviders prioritizes mainland-direct tmpfile_link + temp_sh ahead of overseas fallbacks', () {
+    expect(
+      defaultBuiltInCloudProviders.map((p) => p.name).toList(),
+      ['tmpfile_link', 'temp_sh', 'tmpfiles', 'litterbox'],
+    );
+    expect(defaultBuiltInCloudProviders[0].isOverseasFallback, isFalse);
+    expect(defaultBuiltInCloudProviders[1].isOverseasFallback, isFalse);
+    expect(defaultBuiltInCloudProviders[2].isOverseasFallback, isTrue);
+    expect(defaultBuiltInCloudProviders[3].isOverseasFallback, isTrue);
+  });
+
+  test('parseBuiltInProviderResponseUrl supports tmpfileLink, tmpfiles (/dl/ direct), tempSh, litterbox', () {
     expect(
       parseBuiltInProviderResponseUrl(
         BuiltInCloudProviderKind.tmpfileLink,
@@ -115,7 +126,7 @@ void main() {
           'data': {'url': 'https://tmpfiles.org/abc/a.jpg'},
         }),
       ),
-      'https://tmpfiles.org/abc/a.jpg',
+      'https://tmpfiles.org/dl/abc/a.jpg',
     );
     expect(
       parseBuiltInProviderResponseUrl(
@@ -131,6 +142,93 @@ void main() {
       ),
       'https://litter.catbox.moe/abc.jpg',
     );
+  });
+
+  test('stall-based hedge skips backup when primary is fast, and fires backup immediately when primary stalls', () async {
+    final prevOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    try {
+      var primaryHits = 0;
+      var hedgeHits = 0;
+      var stallPrimary = false;
+
+      final primaryServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(primaryServer.close);
+      primaryServer.listen((req) async {
+        final hit = ++primaryHits;
+        await req.drain<void>();
+        if (stallPrimary) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        }
+        try {
+          req.response.statusCode = 200;
+          req.response.write(jsonEncode({
+            'downloadLink': 'http://127.0.0.1:${primaryServer.port}/dl/$hit.jpg',
+          }));
+          await req.response.close();
+        } catch (_) {}
+      });
+
+      final hedgeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(hedgeServer.close);
+      hedgeServer.listen((req) async {
+        final hit = ++hedgeHits;
+        await req.drain<void>();
+        req.response.statusCode = 200;
+        req.response.write('http://127.0.0.1:${hedgeServer.port}/h/$hit.jpg\n');
+        await req.response.close();
+      });
+
+      final providers = [
+        BuiltInCloudProvider(
+          name: 'tmpfile_link',
+          uploadUrl: 'http://127.0.0.1:${primaryServer.port}/upload',
+          kind: BuiltInCloudProviderKind.tmpfileLink,
+        ),
+        BuiltInCloudProvider(
+          name: 'temp_sh',
+          uploadUrl: 'http://127.0.0.1:${hedgeServer.port}/upload',
+          kind: BuiltInCloudProviderKind.tempSh,
+        ),
+      ];
+      final photo = GuestDropPhoto(
+        id: 'p1',
+        filename: 'IMG_01.JPG',
+        mimeType: 'image/jpeg',
+        bytes: Uint8List.fromList(List<int>.filled(2048, 7)),
+      );
+
+      // Case 1: Primary is fast -> hedge is NEVER hit!
+      final fastRes = await uploadViaBuiltInProviders(
+        [photo],
+        providers: providers,
+        proxyLoader: () async => null,
+        raceTopProviders: true,
+        connectHedgeDelay: const Duration(milliseconds: 250),
+        responseHedgeDelay: const Duration(milliseconds: 250),
+        smallPhotoHedgeDelay: const Duration(milliseconds: 300),
+      );
+      expect(fastRes.providerName, 'tmpfile_link');
+      expect(primaryHits, 1);
+      expect(hedgeHits, 0);
+
+      // Case 2: Reset sticky cache & stall primary -> hedge triggers and wins!
+      resetPreferredCloudProviderCache();
+      stallPrimary = true;
+      final hedgedRes = await uploadViaBuiltInProviders(
+        [photo],
+        providers: providers,
+        proxyLoader: () async => null,
+        raceTopProviders: true,
+        connectHedgeDelay: const Duration(milliseconds: 60),
+        responseHedgeDelay: const Duration(milliseconds: 60),
+        smallPhotoHedgeDelay: const Duration(milliseconds: 80),
+      );
+      expect(hedgedRes.providerName, 'temp_sh');
+      expect(hedgeHits, 1);
+    } finally {
+      HttpOverrides.global = prevOverrides;
+    }
   });
 
   test('raceTopProviders picks fastest healthy relay, uploads batch concurrently, and caches winner', () async {
@@ -196,6 +294,9 @@ void main() {
         providers: providers,
         proxyLoader: () async => null,
         raceTopProviders: true,
+        connectHedgeDelay: const Duration(milliseconds: 40),
+        responseHedgeDelay: const Duration(milliseconds: 40),
+        smallPhotoHedgeDelay: const Duration(milliseconds: 50),
         onProgress: progressEvents.add,
       );
 
@@ -329,5 +430,66 @@ void main() {
     expect(uploadedPhotos, isNotNull);
     expect(uploadedPhotos!.first.mimeType, 'image/jpeg');
     expect(uploadedPhotos!.first.bytes, fakeCompressedJpeg);
+  });
+
+  test('Switching from active 5G session to Offline Hotspot clears stale 5G QR and surfaces LOHS permission stage', () async {
+    const channel = MethodChannel('dev.shutterdrop.app/camera');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'hasHotspotPermission') {
+        return <String, Object?>{
+          'granted': false,
+          'sdkInt': 33,
+          'locationEnabled': true,
+        };
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final cam = CameraSessionController(
+      simulatorStarter: (_) async => _TinySession(kind: CameraConnectionKind.simulator),
+    );
+    addTearDown(cam.dispose);
+    await cam.connectBrandSimulator(CameraBrand.nikon);
+
+    final gd = GuestDropController(
+      cloudUploader: ({
+        required relayBaseUrl,
+        required photos,
+        required photographerCard,
+        required ttlMinutes,
+      }) async {
+        return CloudDropUploadResult(
+          token: 'cloud99',
+          shareUrl: 'https://d.tmpfile.link/public/cloud99/DSC_0001.jpg',
+          expiresAt: DateTime.now().add(const Duration(minutes: 60)),
+        );
+      },
+    );
+    addTearDown(gd.dispose);
+
+    final ok5g = await gd.startDropFromMedia(
+      items: cam.filteredMedia,
+      cam: cam,
+      filters: FilterLibraryController(),
+    );
+    expect(ok5g, isTrue);
+    expect(gd.hasActiveSession, isTrue);
+    expect(gd.activeSessionMode, GuestDropMode.cloudRelay);
+
+    gd.setMode(GuestDropMode.lanHotspot);
+    final okLan = await gd.startDropFromMedia(
+      items: cam.filteredMedia,
+      cam: cam,
+      filters: FilterLibraryController(),
+    );
+    expect(okLan, isFalse);
+    expect(gd.hasActiveSession, isFalse);
+    expect(gd.stage, GuestDropStage.needsHotspotPermission);
+    expect(gd.hasPendingFallbackPhotos, isTrue);
   });
 }

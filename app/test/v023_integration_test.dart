@@ -2746,8 +2746,9 @@ void main() {
       expect(gd.hasActiveSession, isTrue);
       expect(gd.activeSessionMode, GuestDropMode.lanHotspot);
 
-      // Reset active LAN session and switch back to cloudRelay to trigger tlsOrProxyBlocked with active VPN
+      // Reset active LAN session, reconnect camera, and switch back to cloudRelay to trigger tlsOrProxyBlocked with active VPN
       await gd.destroySession();
+      await cam.connectBrandSimulator(CameraBrand.nikon);
       gd.setMode(GuestDropMode.cloudRelay);
       modeError = CloudDropFailureReason.tlsOrProxyBlocked;
       await tester.pumpAndSettle();

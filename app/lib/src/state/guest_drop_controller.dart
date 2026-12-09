@@ -8,6 +8,7 @@ import 'package:shutterdrop_native/shutterdrop_native.dart';
 
 import '../share/cloud_drop_uploader.dart';
 import '../share/exif_watermark_renderer.dart';
+import '../share/guest_drop_disk_cache.dart';
 import '../share/guest_drop_server.dart';
 import 'camera_session_controller.dart';
 import 'filter_library_controller.dart';
@@ -55,6 +56,7 @@ class GuestDropController extends ChangeNotifier {
     ProgressiveCloudDropUploader? progressiveCloudUploader,
   })  : _native = native ?? ShutterDropNative.instance,
         _lanServerStarter = lanServerStarter ?? startPlatformGuestDropServer,
+        _hasCustomLanStarter = lanServerStarter != null,
         _customCloudUploader = cloudUploader,
         _progressiveCloudUploader = progressiveCloudUploader;
 
@@ -62,26 +64,32 @@ class GuestDropController extends ChangeNotifier {
   static const int maxCellularCloudDropBytes = 60 * 1024 * 1024;
   static const int cloudDeliveryMaxEdgePx = 2048;
   static const int cloudDeliveryJpegQuality = 88;
+  static const int cloudHd4kMaxEdgePx = 4096;
+  static const int cloudHd4kJpegQuality = 92;
   static const int cloudSkipReencodeMaxBytes = 550 * 1024;
 
   final ShutterDropNative _native;
   final GuestDropLanStarter _lanServerStarter;
+  final bool _hasCustomLanStarter;
   final CloudDropUploader? _customCloudUploader;
   final ProgressiveCloudDropUploader? _progressiveCloudUploader;
 
   GuestDropMode _mode = GuestDropMode.cloudRelay;
   int _ttlMinutes = 30;
   WatermarkStyle _watermarkStyle = WatermarkStyle.none;
-  bool _sendOriginalRaw = false;
+  GuestDropQuality _defaultQuality = GuestDropQuality.fast2k;
   PhotographerCard _photographerCard = const PhotographerCard();
-  String _hotspotSsid = 'ShutterDrop_AP';
+  String _hotspotSsid = '';
   String _hotspotPassword = '';
   String _cloudRelayUrl = '';
   bool _hasShownCardSetupPrompt = false;
+  int? _lohsUnsupportedSdk;
+  int _currentAndroidSdk = 0;
 
-  // Per-session overrides (Opus §4.3 & §5.1 — affect ONLY this drop, never overwrite defaults)
+  // Per-session overrides (Opus §1 & §4.3 — affect ONLY this drop, never overwrite defaults)
   bool? _sessionIncludeCardOverride;
-  bool? _sessionSendOriginalRawOverride;
+  GuestDropQuality? _sessionQualityOverride;
+  GuestDropQuality? _savedCloudQualityBeforeLan;
 
   bool _isBusy = false;
   GuestDropStage _stage = GuestDropStage.idle;
@@ -93,7 +101,18 @@ class GuestDropController extends ChangeNotifier {
   int _totalUploadBytes = 0;
   DateTime? _uploadStartedAt;
   bool _lastRequireCellularRoute = false;
+  bool _isOver5gOriginalLimitError = false;
+  bool _viaProxyFallbackWarning = false;
+  bool _wasCameraConnectedBeforeHotspot = false;
+  bool _isUsingLocalOnlyHotspot = false;
+  bool _hotspotStoppedUnexpectedly = false;
+  bool _lohsNeedsLocationService = false;
+  String? _hotspotFallbackReason;
+  String _activeHotspotSsid = '';
+  String _activeHotspotPassphrase = '';
+  String? _activeDiskSessionId;
   CloudDropCancelToken? _activeCancelToken;
+  StreamSubscription<NativeEvent>? _nativeEventSub;
   List<GuestDropPhotoSlot> _photoSlots = const <GuestDropPhotoSlot>[];
   bool _loaded = false;
   bool _disposed = false;
@@ -127,9 +146,67 @@ class GuestDropController extends ChangeNotifier {
   GuestDropMode get mode => _mode;
   int get ttlMinutes => _ttlMinutes;
   WatermarkStyle get watermarkStyle => _watermarkStyle;
-  bool get sendOriginalRaw => _sendOriginalRaw;
+  GuestDropQuality get defaultQuality => _defaultQuality;
+  GuestDropQuality get effectiveQuality {
+    final raw = _sessionQualityOverride ?? _defaultQuality;
+    if (_mode == GuestDropMode.lanHotspot && raw == GuestDropQuality.fast2k) {
+      return GuestDropQuality.hd4k;
+    }
+    return raw;
+  }
+
+  /// Legacy compatibility getters forwarding to [GuestDropQuality.original].
+  bool get sendOriginalRaw => _defaultQuality == GuestDropQuality.original;
   bool get effectiveSendOriginalRaw =>
-      _sessionSendOriginalRawOverride ?? _sendOriginalRaw;
+      effectiveQuality == GuestDropQuality.original;
+
+  bool get isOver5gOriginalLimitError => _isOver5gOriginalLimitError;
+  bool get viaProxyFallbackWarning => _viaProxyFallbackWarning;
+  bool get wasCameraConnectedBeforeHotspot => _wasCameraConnectedBeforeHotspot;
+  bool get isUsingLocalOnlyHotspot => _isUsingLocalOnlyHotspot;
+  bool get hotspotStoppedUnexpectedly => _hotspotStoppedUnexpectedly;
+  bool get lohsNeedsLocationService => _lohsNeedsLocationService;
+  String? get hotspotFallbackReason => _hotspotFallbackReason;
+  bool get isLohsMarkedUnsupported =>
+      _lohsUnsupportedSdk != null &&
+      (_currentAndroidSdk <= 0 || _lohsUnsupportedSdk == _currentAndroidSdk);
+  bool get hasPendingFallbackPhotos => _pendingFallbackPhotos.isNotEmpty;
+
+  String get displayHotspotSsid =>
+      _activeHotspotSsid.isNotEmpty ? _activeHotspotSsid : _hotspotSsid.trim();
+  String get displayHotspotPassword => _activeHotspotSsid.isNotEmpty
+      ? _activeHotspotPassphrase
+      : _hotspotPassword;
+
+  /// Accurate photo-paper right-top badge per Opus v0.5.2 §1.
+  String formatQualityBadge(
+    int photoCount, {
+    String? singleFileExt,
+  }) {
+    final isLan = (_activeSessionMode ?? _mode) == GuestDropMode.lanHotspot;
+    final q = effectiveQuality;
+    if (q == GuestDropQuality.original) {
+      if (photoCount == 1 && singleFileExt != null && singleFileExt.isNotEmpty) {
+        return '原片 · ${singleFileExt.toUpperCase()}';
+      }
+      return '$photoCount 张 · 原片';
+    }
+    if (isLan) {
+      return '$photoCount 张 · 高清原图';
+    }
+    return '$photoCount 张 · ${q.cloudLabel}';
+  }
+
+  static int estimateOriginalBatchBytes(List<CameraMediaItem> items) =>
+      items.fold<int>(0, (sum, m) => sum + m.sizeBytes);
+
+  static bool exceeds5gOriginalLimit(List<CameraMediaItem> items) =>
+      estimateOriginalBatchBytes(items) > maxCellularCloudDropBytes;
+
+  static String format5gOverLimitMessage(List<CameraMediaItem> items) {
+    final mb = (estimateOriginalBatchBytes(items) / (1024 * 1024)).round();
+    return '所选 ${items.length} 张原片约 $mb MB，超过 5G 单次 60 MB 上限';
+  }
   PhotographerCard get photographerCard => _photographerCard;
   bool get effectiveIncludeCard =>
       _sessionIncludeCardOverride ?? _photographerCard.enabled;
@@ -140,7 +217,8 @@ class GuestDropController extends ChangeNotifier {
   String get hotspotPassword => _hotspotPassword;
   String get cloudRelayUrl => _cloudRelayUrl;
   bool get isBuiltInCloudRelay =>
-      _mode == GuestDropMode.cloudRelay && _cloudRelayUrl.trim().isEmpty;
+      (_activeSessionMode ?? _mode) == GuestDropMode.cloudRelay &&
+      _cloudRelayUrl.trim().isEmpty;
 
   bool get isBusy => _isBusy;
   GuestDropStage get stage => _stage;
@@ -188,6 +266,10 @@ class GuestDropController extends ChangeNotifier {
         return (0.05 + prepRatio * 0.30).clamp(0.05, 0.35);
       case GuestDropStage.switchingNetwork:
         return 0.38;
+      case GuestDropStage.openingHotspot:
+        return 0.68;
+      case GuestDropStage.needsHotspotPermission:
+        return 0.50;
       case GuestDropStage.uploading:
         final upRatio = _totalUploadBytes > 0
             ? (_uploadedBytes / _totalUploadBytes).clamp(0.0, 1.0)
@@ -209,6 +291,10 @@ class GuestDropController extends ChangeNotifier {
         return '正在准备照片…';
       case GuestDropStage.switchingNetwork:
         return '正在借用 5G 网络上传…';
+      case GuestDropStage.openingHotspot:
+        return '正在开启临时热点…';
+      case GuestDropStage.needsHotspotPermission:
+        return '需要授权开启临时热点';
       case GuestDropStage.uploading:
         final pct = (_totalUploadBytes > 0
                 ? (_uploadedBytes * 100 / _totalUploadBytes).round()
@@ -231,7 +317,8 @@ class GuestDropController extends ChangeNotifier {
   }
 
   String get activeDeliveryTotalSizeLabel {
-    final total = _activePhotos.fold<int>(0, (sum, p) => sum + p.bytes.length);
+    final total =
+        _activePhotos.fold<int>(0, (sum, p) => sum + p.effectiveByteLength);
     return _formatCompactBytes(total);
   }
 
@@ -282,11 +369,15 @@ class GuestDropController extends ChangeNotifier {
   int get totalDownloadCount =>
       _activePhotos.fold<int>(0, (sum, p) => sum + p.downloadCount);
 
-  String get wifiJoinPayload => QrCodeMatrix.buildWifiPayload(
-        ssid: _hotspotSsid.trim().isEmpty ? 'ShutterDrop_AP' : _hotspotSsid.trim(),
-        password: _hotspotPassword,
-        authType: _hotspotPassword.isEmpty ? 'nopass' : 'WPA',
-      );
+  String get wifiJoinPayload {
+    final ssid = displayHotspotSsid;
+    final pass = displayHotspotPassword;
+    return QrCodeMatrix.buildWifiPayload(
+      ssid: ssid.isEmpty ? 'ShutterDrop_AP' : ssid,
+      password: pass,
+      authType: pass.isEmpty ? 'nopass' : 'WPA',
+    );
+  }
 
   String? get activeQrPayload {
     if (!hasActiveSession) return null;
@@ -393,6 +484,17 @@ class GuestDropController extends ChangeNotifier {
   Future<void> init() async {
     if (_loaded) return;
     _loaded = true;
+    if (!kIsWeb) {
+      unawaited(pruneStaleGuestDropSessionDirs());
+      _nativeEventSub ??= _native.nativeEvents.listen((event) {
+        if (event.type == 'hotspot_stopped' && _isUsingLocalOnlyHotspot) {
+          _isUsingLocalOnlyHotspot = false;
+          _hotspotStoppedUnexpectedly = true;
+          _statusNote = '系统已关闭临时热点，请重新开启或改用 5G 快传';
+          _safeNotify();
+        }
+      });
+    }
     try {
       final rawList = await _native.getStringList(_settingsKey);
       if (rawList.isNotEmpty) {
@@ -400,7 +502,9 @@ class GuestDropController extends ChangeNotifier {
         if (decoded is Map<String, Object?> || decoded is Map) {
           final map = Map<String, Object?>.from(decoded as Map);
           if (map['hotspotSsid'] != null) {
-            _hotspotSsid = map['hotspotSsid'].toString();
+            final loadedSsid = map['hotspotSsid'].toString();
+            _hotspotSsid =
+                loadedSsid == 'ShutterDrop_AP' ? '' : loadedSsid;
           }
           if (map['hotspotPassword'] != null) {
             _hotspotPassword = map['hotspotPassword'].toString();
@@ -411,11 +515,17 @@ class GuestDropController extends ChangeNotifier {
           if (map['ttlMinutes'] is num) {
             _ttlMinutes = (map['ttlMinutes'] as num).toInt().clamp(1, 180);
           }
-          if (map['sendOriginalRaw'] is bool) {
-            _sendOriginalRaw = map['sendOriginalRaw'] as bool;
+          if (map['defaultQuality'] != null) {
+            _defaultQuality =
+                GuestDropQuality.fromId(map['defaultQuality'].toString());
+          } else if (map['sendOriginalRaw'] == true) {
+            _defaultQuality = GuestDropQuality.original;
           }
           if (map['hasShownCardSetupPrompt'] is bool) {
             _hasShownCardSetupPrompt = map['hasShownCardSetupPrompt'] as bool;
+          }
+          if (map['lohsUnsupportedSdk'] is num) {
+            _lohsUnsupportedSdk = (map['lohsUnsupportedSdk'] as num).toInt();
           }
           if (map['photographerCard'] is Map) {
             _photographerCard = PhotographerCard.fromJson(
@@ -430,43 +540,62 @@ class GuestDropController extends ChangeNotifier {
   }
 
   void setMode(GuestDropMode mode) {
-    _mode = mode;
-    if (mode == GuestDropMode.cloudRelay) {
+    if (_mode == mode) return;
+    if (mode == GuestDropMode.lanHotspot) {
+      final currentCloudQ = _sessionQualityOverride ?? _defaultQuality;
+      if (currentCloudQ != GuestDropQuality.original) {
+        _savedCloudQualityBeforeLan = currentCloudQ;
+      }
+    } else if (mode == GuestDropMode.cloudRelay) {
+      if (_savedCloudQualityBeforeLan != null &&
+          effectiveQuality != GuestDropQuality.original) {
+        _sessionQualityOverride = _savedCloudQualityBeforeLan;
+      }
       _showWifiQr = false;
       _pendingFallbackPhotos = const <GuestDropPhoto>[];
     }
+    _mode = mode;
     _lastError = null;
     _lastFailureReason = null;
+    _isOver5gOriginalLimitError = false;
+    _hotspotFallbackReason = null;
     _vpnActiveOnFailure = false;
     notifyListeners();
   }
 
-  Future<bool> disconnectCameraWifiAndSwitchToHotspot() async {
+  Future<bool> disconnectCameraWifiAndSwitchToHotspot({
+    CameraSessionController? cam,
+  }) async {
     final preserved = List<GuestDropPhoto>.from(_pendingFallbackPhotos);
+    if (cam != null &&
+        cam.isConnected &&
+        (cam.connectionKind == CameraConnectionKind.wifiPtpIp ||
+            cam.connectionKind == CameraConnectionKind.wifiHttp)) {
+      _wasCameraConnectedBeforeHotspot = true;
+      try {
+        await cam.disconnect().timeout(const Duration(milliseconds: 800));
+      } on Object catch (e) {
+        debugPrint('ShutterDrop graceful camera disconnect before hotspot failed: $e');
+      }
+    }
     try {
-      await _native.unbindCameraWifi();
+      await _native.unbindCameraWifiAndWait();
     } on Object catch (e) {
-      debugPrint('ShutterDrop unbindCameraWifi on hotspot fallback failed: $e');
+      debugPrint('ShutterDrop unbindCameraWifiAndWait failed: $e');
     }
     _mode = GuestDropMode.lanHotspot;
     _lastError = null;
     _lastFailureReason = null;
+    _isOver5gOriginalLimitError = false;
+    _hotspotFallbackReason = null;
     _vpnActiveOnFailure = false;
-    await refreshNetworkHealth(isOnCameraWifi: false);
 
     if (preserved.isNotEmpty) {
-      String? freshIp;
-      if (!kIsWeb) {
-        try {
-          freshIp = await _native.getLocalIpAddress();
-        } on Object {
-          freshIp = null;
-        }
-      }
-      return startDropFromPhotos(preserved, advertisedIp: freshIp);
+      return _startHotspotWithPreparedPhotos(preserved);
     }
 
-    _statusNote = '已断开相机 Wi-Fi，已切换为「离线热点直传」：请打开手机个人热点后点击「生成取图码」';
+    await refreshNetworkHealth(isOnCameraWifi: false);
+    _statusNote = '已切换为离线热点模式';
     _safeNotify();
     return false;
   }
@@ -493,27 +622,48 @@ class GuestDropController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setSendOriginalRaw(bool value, {bool persist = true}) {
-    if (_sendOriginalRaw == value) return;
-    _sendOriginalRaw = value;
+  void setDefaultQuality(GuestDropQuality quality, {bool persist = true}) {
+    if (_defaultQuality == quality) return;
+    _defaultQuality = quality;
     notifyListeners();
     if (persist) {
       unawaited(_persistSettings());
     }
   }
 
+  void setSendOriginalRaw(bool value, {bool persist = true}) {
+    setDefaultQuality(
+      value ? GuestDropQuality.original : GuestDropQuality.fast2k,
+      persist: persist,
+    );
+  }
+
   void setSessionOverrides({
     bool? includeCard,
     bool? sendOriginalRaw,
+    GuestDropQuality? quality,
   }) {
-    _sessionIncludeCardOverride = includeCard;
-    _sessionSendOriginalRawOverride = sendOriginalRaw;
+    if (includeCard != null) {
+      _sessionIncludeCardOverride = includeCard;
+    }
+    if (quality != null) {
+      _sessionQualityOverride = quality;
+      if (_mode == GuestDropMode.cloudRelay &&
+          quality != GuestDropQuality.original) {
+        _savedCloudQualityBeforeLan = quality;
+      }
+    } else if (sendOriginalRaw != null) {
+      _sessionQualityOverride = sendOriginalRaw
+          ? GuestDropQuality.original
+          : GuestDropQuality.fast2k;
+    }
     notifyListeners();
   }
 
   void clearSessionOverrides() {
     _sessionIncludeCardOverride = null;
-    _sessionSendOriginalRawOverride = null;
+    _sessionQualityOverride = null;
+    _savedCloudQualityBeforeLan = null;
   }
 
   Future<void> markCardSetupPromptShown() async {
@@ -531,21 +681,24 @@ class GuestDropController extends ChangeNotifier {
     required String ssid,
     required String password,
   }) async {
+    if (_disposed) return;
     _hotspotSsid = ssid;
     _hotspotPassword = password;
-    notifyListeners();
+    _safeNotify();
     await _persistSettings();
   }
 
   Future<void> updateCloudRelayUrl(String url) async {
+    if (_disposed) return;
     _cloudRelayUrl = url.trim();
-    notifyListeners();
+    _safeNotify();
     await _persistSettings();
   }
 
   Future<void> updatePhotographerCard(PhotographerCard card) async {
+    if (_disposed) return;
     _photographerCard = card;
-    notifyListeners();
+    _safeNotify();
     await _persistSettings();
   }
 
@@ -565,11 +718,28 @@ class GuestDropController extends ChangeNotifier {
         ? appliedFilter.name
         : null;
 
+    final sessionId = 's_${DateTime.now().millisecondsSinceEpoch}';
     final prepared = <GuestDropPhoto>[];
     _stage = GuestDropStage.preparing;
     _preparingTotal = items.length;
     _preparingIndex = 0;
     _safeNotify();
+
+    final quality = effectiveQuality;
+    final useOriginal = quality == GuestDropQuality.original;
+    final targetMaxEdge = (_mode == GuestDropMode.cloudRelay &&
+            quality == GuestDropQuality.fast2k)
+        ? cloudDeliveryMaxEdgePx
+        : cloudHd4kMaxEdgePx;
+    final targetJpegQuality = (_mode == GuestDropMode.cloudRelay &&
+            quality == GuestDropQuality.fast2k)
+        ? cloudDeliveryJpegQuality
+        : cloudHd4kJpegQuality;
+    final skipMaxBytes = _mode == GuestDropMode.cloudRelay
+        ? (quality == GuestDropQuality.fast2k
+            ? cloudSkipReencodeMaxBytes
+            : 2500 * 1024)
+        : 0;
 
     for (var i = 0; i < items.length; i++) {
       if (cancelToken?.isCancelled == true) {
@@ -581,18 +751,26 @@ class GuestDropController extends ChangeNotifier {
       _preparingIndex = i + 1;
       _safeNotify();
       final item = items[i];
-      final useRaw = effectiveSendOriginalRaw;
-      if (useRaw && item.isRaw) {
+      if (useOriginal) {
         final rawBytes = await cam.readOriginalMediaBytes(item);
         if (rawBytes == null || rawBytes.isEmpty) {
-          throw StateError('无法读取原始 RAW 原片：${item.filename}');
+          throw StateError('无法读取原片文件：${item.filename}');
         }
+        final diskPath = !kIsWeb
+            ? await writeGuestDropSessionFile(
+                sessionId: sessionId,
+                filename: '${i + 1}_${item.filename}',
+                bytes: rawBytes,
+              )
+            : null;
         prepared.add(
           GuestDropPhoto(
             id: 'p${i + 1}',
             filename: item.filename,
             mimeType: item.mimeType,
-            bytes: rawBytes,
+            bytes: diskPath == null ? rawBytes : Uint8List(0),
+            filePath: diskPath,
+            byteLength: rawBytes.length,
             cameraModel: item.exif?.model ?? cam.cameraModel,
             exposureSummary: item.exif?.exposureSummary,
             filterName: null,
@@ -604,6 +782,24 @@ class GuestDropController extends ChangeNotifier {
       final preview = await cam.fetchInstantPreview(item);
       if (preview == null) continue;
 
+      // Anti-fake-4K check (Carbon §2.1): in 4K / Hotspot HD mode, if source
+      // is a real camera JPEG whose PTP preview is small (<700 KB), pull full
+      // JPEG bytes so 4096px output is genuine 4K rather than upscaled preview.
+      var sourceBytes = preview.jpegBytes;
+      if (quality == GuestDropQuality.hd4k &&
+          !item.isRaw &&
+          cam.connectionKind != CameraConnectionKind.simulator &&
+          sourceBytes.length < 700 * 1024 &&
+          item.sizeBytes > sourceBytes.length &&
+          item.sizeBytes <= 35 * 1024 * 1024) {
+        try {
+          final fullJpeg = await cam.readOriginalMediaBytes(item);
+          if (fullJpeg != null && fullJpeg.length > sourceBytes.length) {
+            sourceBytes = fullJpeg;
+          }
+        } catch (_) {}
+      }
+
       if (cancelToken?.isCancelled == true) {
         throw const CloudDropUploadException(
           '已取消生成取图码',
@@ -611,8 +807,10 @@ class GuestDropController extends ChangeNotifier {
         );
       }
 
+      // Pre-resize BEFORE LUT/watermark (Carbon §2.1): caps 61–100MP decode to
+      // targetMaxEdge so RGBA peak drops from ~1 GB to ~11 MB (2K) / ~45 MB (4K).
       final renderedBytes = await ExifWatermarkRenderer.renderCompositePng(
-        sourceImageBytes: preview.jpegBytes,
+        sourceImageBytes: sourceBytes,
         style: appliedStyle,
         brand: cam.activeBrand,
         filename: item.filename,
@@ -621,6 +819,7 @@ class GuestDropController extends ChangeNotifier {
         filterIntensity: appliedIntensity,
         crossBrandMatch: filters.crossBrandMatch,
         photographerCard: effectivePhotographerCard,
+        maxEdge: targetMaxEdge,
       );
 
       final hasCompositePng =
@@ -628,10 +827,8 @@ class GuestDropController extends ChangeNotifier {
       var deliveryBytes = renderedBytes;
       var isPngOutput = hasCompositePng;
 
-      // Fast native JPEG compression turns 6–15 MB rendered PNGs or oversized
-      // 24MP JPEGs into crisp ~300–450 KB JPEGs (~25ms on Android), slashing
-      // 5G QR generation time by 10x–20x.
-      if (!kIsWeb && !useRaw) {
+      // Fast native JPEG compression + GPS strip + safe EXIF preservation.
+      if (!kIsWeb) {
         final shouldOptimizeForCloud = _mode == GuestDropMode.cloudRelay;
         final shouldConvertLanPng =
             _mode == GuestDropMode.lanHotspot && hasCompositePng;
@@ -639,10 +836,11 @@ class GuestDropController extends ChangeNotifier {
           try {
             final compressed = await _native.encodeJpeg(
               bytes: renderedBytes,
-              maxEdge: shouldOptimizeForCloud ? cloudDeliveryMaxEdgePx : 4096,
-              quality: shouldOptimizeForCloud ? cloudDeliveryJpegQuality : 92,
-              skipReencodeMaxBytes:
-                  shouldOptimizeForCloud ? cloudSkipReencodeMaxBytes : 0,
+              maxEdge: targetMaxEdge,
+              quality: targetJpegQuality,
+              skipReencodeMaxBytes: skipMaxBytes,
+              stripGps: true,
+              preserveSafeExif: true,
             );
             if (compressed != null && compressed.isNotEmpty) {
               deliveryBytes = compressed;
@@ -660,13 +858,24 @@ class GuestDropController extends ChangeNotifier {
       final outName = isPngOutput
           ? '${baseName}_drop.png'
           : (hasCompositePng ? '${baseName}_drop.jpg' : '$baseName.jpg');
+      final diskPath = !kIsWeb
+          ? await writeGuestDropSessionFile(
+              sessionId: sessionId,
+              filename: '${i + 1}_$outName',
+              bytes: deliveryBytes,
+            )
+          : null;
 
       prepared.add(
         GuestDropPhoto(
           id: 'p${i + 1}',
           filename: outName,
           mimeType: isPngOutput ? 'image/png' : 'image/jpeg',
-          bytes: deliveryBytes,
+          bytes: deliveryBytes.length <= 2 * 1024 * 1024 || diskPath == null
+              ? deliveryBytes
+              : Uint8List(0),
+          filePath: diskPath,
+          byteLength: deliveryBytes.length,
           cameraModel: preview.exif?.model ?? cam.cameraModel,
           exposureSummary: preview.exif?.exposureSummary,
           filterName: filterLabel,
@@ -677,6 +886,7 @@ class GuestDropController extends ChangeNotifier {
     if (prepared.isEmpty) {
       throw StateError('无法提取所选照片的预览或成片数据');
     }
+    _activeDiskSessionId = sessionId;
     return prepared;
   }
 
@@ -695,6 +905,7 @@ class GuestDropController extends ChangeNotifier {
     }
 
     _activeCancelToken?.cancel();
+    await destroySession();
     final cancelToken = CloudDropCancelToken();
     _activeCancelToken = cancelToken;
 
@@ -706,25 +917,26 @@ class GuestDropController extends ChangeNotifier {
     _totalUploadBytes = 0;
     _lastError = null;
     _lastFailureReason = null;
+    _isOver5gOriginalLimitError = false;
+    _viaProxyFallbackWarning = false;
+    _hotspotFallbackReason = null;
+    _hotspotStoppedUnexpectedly = false;
     _vpnActiveOnFailure = false;
     _statusNote = null;
     notifyListeners();
 
     try {
-      // Guard huge RAW batches over 5G cloud relay before pulling full RAW bytes.
-      if (_mode == GuestDropMode.cloudRelay && effectiveSendOriginalRaw) {
-        final rawItems = items.where((m) => m.isRaw).toList(growable: false);
-        final estimatedRawBytes =
-            rawItems.fold<int>(0, (sum, m) => sum + m.sizeBytes);
-        if (estimatedRawBytes > maxCellularCloudDropBytes) {
-          _lastFailureReason = CloudDropFailureReason.unknown;
-          _lastError =
-              '所选原始 RAW 总计 ${(estimatedRawBytes / (1024 * 1024)).toStringAsFixed(1)} MB，超过 5G 云快传 60 MB 建议上限。大体积原片请改用「离线热点直传」或「附近互传 / 系统分享」。';
-          return false;
-        }
+      // Guard huge original batches over 5G cloud relay before pulling full bytes (Opus v0.5.2 §1).
+      if (_mode == GuestDropMode.cloudRelay &&
+          effectiveQuality == GuestDropQuality.original &&
+          exceeds5gOriginalLimit(items)) {
+        _lastFailureReason = CloudDropFailureReason.unknown;
+        _isOver5gOriginalLimitError = true;
+        _lastError = format5gOverLimitMessage(items);
+        return false;
       }
 
-      // 1. Fetch & optimize ALL selected photos while camera Wi-Fi stays bound.
+      // 1. Fetch & optimize ALL selected photos to disk while camera Wi-Fi stays active.
       final prepared = await _preparePhotosFromMedia(
         items: items,
         cam: cam,
@@ -737,14 +949,35 @@ class GuestDropController extends ChangeNotifier {
         return false;
       }
 
-      final freshIp = _mode == GuestDropMode.lanHotspot
-          ? await cam.refreshLocalIpAddress()
-          : null;
+      // Fix Carbon §3.1: Sony/Canon Wi-Fi cameras use `wifiHttp`, Nikon/Fuji use `wifiPtpIp`.
+      final isOnCameraWifi =
+          cam.connectionKind == CameraConnectionKind.wifiPtpIp ||
+              cam.connectionKind == CameraConnectionKind.wifiHttp ||
+              (!kIsWeb && await _native.isCameraWifiBound());
+
+      if (_mode == GuestDropMode.lanHotspot) {
+        _pendingFallbackPhotos = prepared;
+        // 6-step LocalOnlyHotspot state machine (Carbon §4.3 + Opus §2):
+        // Step 2: Gracefully send PTP CloseSession before dropping camera Wi-Fi.
+        if (isOnCameraWifi && cam.isConnected) {
+          _wasCameraConnectedBeforeHotspot = true;
+          try {
+            await cam.disconnect().timeout(const Duration(milliseconds: 800));
+          } catch (_) {}
+        }
+        // Step 3-4: Unbind camera Wi-Fi & wait for radio release barrier.
+        if (isOnCameraWifi && !kIsWeb) {
+          await _native.unbindCameraWifiAndWait();
+        }
+        return await _startHotspotWithPreparedPhotos(
+          prepared,
+          cancelToken: cancelToken,
+        );
+      }
+
       return await startDropFromPhotos(
         prepared,
-        advertisedIp: freshIp,
-        requireCellularRoute:
-            cam.connectionKind == CameraConnectionKind.wifiPtpIp,
+        requireCellularRoute: isOnCameraWifi,
         cancelToken: cancelToken,
       );
     } on CloudDropUploadException catch (e) {
@@ -772,7 +1005,9 @@ class GuestDropController extends ChangeNotifier {
         _activeCancelToken = null;
       }
       _isBusy = false;
-      _stage = hasActiveSession ? GuestDropStage.ready : GuestDropStage.idle;
+      if (_stage != GuestDropStage.needsHotspotPermission) {
+        _stage = hasActiveSession ? GuestDropStage.ready : GuestDropStage.idle;
+      }
       _preparingIndex = 0;
       _preparingTotal = 0;
       _safeNotify();
@@ -806,36 +1041,43 @@ class GuestDropController extends ChangeNotifier {
         watermarkStyleOverride: watermarkStyleOverride,
       );
 
-      final first = prepared.first;
-      var extraSaved = 0;
-      for (var i = 1; i < prepared.length; i++) {
-        final photo = prepared[i];
-        try {
-          final target = await openDiskStreamTarget(photo.filename);
+      // Multi-file Android Nearby Share / Quick Share via Intent.ACTION_SEND_MULTIPLE (Carbon §5.2).
+      final diskPaths = <String>[];
+      for (final p in prepared) {
+        if (p.hasDiskFile) {
+          diskPaths.add(p.filePath!);
+        } else {
+          final target = await openDiskStreamTarget(p.filename);
           if (target != null) {
-            target.addChunk(photo.bytes);
+            target.addChunk(p.bytes);
             await target.finish();
-            await publishFileToGallery(
-              filePath: target.path,
-              filename: photo.filename,
-              mimeType: photo.mimeType,
-            );
-            extraSaved++;
+            diskPaths.add(target.path);
           }
-        } on Object catch (e) {
-          debugPrint('ShutterDrop save extra nearby photo failed: $e');
         }
       }
 
+      if (!kIsWeb && diskPaths.length > 1) {
+        final shared = await _native.shareFiles(
+          filePaths: diskPaths,
+          mimeType: prepared.every((p) => p.mimeType.startsWith('image/'))
+              ? 'image/*'
+              : '*/*',
+          text: 'ShutterDrop 现场原图分享（${diskPaths.length} 张）',
+        );
+        if (shared) {
+          _statusNote = '已调起系统分享 / 附近互传（共 ${diskPaths.length} 张）';
+          return true;
+        }
+      }
+
+      final first = prepared.first;
       final feedback = await saveAndShareMediaBytes(
         bytes: first.bytes,
         filename: first.filename,
         mimeType: first.mimeType,
         shareText: 'ShutterDrop 现场原图分享',
       );
-      _statusNote = extraSaved > 0
-          ? '$feedback（其余 $extraSaved 张已同步存入相册）'
-          : feedback;
+      _statusNote = feedback;
       return true;
     } catch (e) {
       _lastError = '调起附近互传 / 系统分享失败: $e';
@@ -873,16 +1115,156 @@ class GuestDropController extends ChangeNotifier {
     }
   }
 
+  /// Requests Android `NEARBY_WIFI_DEVICES` / Location permission and immediately
+  /// resumes starting LocalOnlyHotspot using cached prepared photos (Opus §2.1).
+  Future<bool> requestHotspotPermissionAndResume() async {
+    final granted = await _native.requestHotspotPermission();
+    if (!granted) {
+      _stage = GuestDropStage.idle;
+      _hotspotFallbackReason = 'permission_denied';
+      _lastError = '系统未允许自动开热点';
+      _safeNotify();
+      return false;
+    }
+    if (_pendingFallbackPhotos.isEmpty) {
+      _stage = GuestDropStage.idle;
+      _safeNotify();
+      return false;
+    }
+    return _startHotspotWithPreparedPhotos(
+      List<GuestDropPhoto>.from(_pendingFallbackPhotos),
+    );
+  }
+
+  /// Called when returning from Android system Hotspot Settings so cached photos
+  /// immediately bind to the detected manual hotspot gateway IP (Opus §2.2).
+  Future<bool> resumeManualHotspotFromCachedPhotos() async {
+    if (_pendingFallbackPhotos.isEmpty) return false;
+    String? detectedIp;
+    if (!kIsWeb) {
+      detectedIp = await _native.detectHotspotGatewayIp() ??
+          await _native.getLocalIpAddress();
+    }
+    _lastError = null;
+    _hotspotFallbackReason = null;
+    return startDropFromPhotos(
+      List<GuestDropPhoto>.from(_pendingFallbackPhotos),
+      advertisedIp: detectedIp,
+    );
+  }
+
+  /// Steps 5–6 of the LocalOnlyHotspot state machine (Carbon §4.3 + Opus §2):
+  /// tries Android native one-tap LOHS first; falls back cleanly to manual hotspot.
+  Future<bool> _startHotspotWithPreparedPhotos(
+    List<GuestDropPhoto> prepared, {
+    CloudDropCancelToken? cancelToken,
+  }) async {
+    // Unit tests with custom lanServerStarter or Web bypass Android LOHS.
+    if (kIsWeb || _hasCustomLanStarter) {
+      String? freshIp;
+      if (!kIsWeb) {
+        try {
+          freshIp = await _native.detectHotspotGatewayIp() ??
+              await _native.getLocalIpAddress();
+        } catch (_) {}
+      }
+      return startDropFromPhotos(
+        prepared,
+        advertisedIp: freshIp,
+        cancelToken: cancelToken,
+      );
+    }
+
+    // If LOHS was previously marked unsupported on this Android SDK, jump straight
+    // to checking whether a manual hotspot is already active, avoiding 8s wait!
+    final permStatus = await _native.hasHotspotPermission();
+    _currentAndroidSdk = permStatus.sdkInt;
+    _lohsNeedsLocationService = !permStatus.locationEnabled;
+
+    if (isLohsMarkedUnsupported) {
+      final manualIp = await _native.detectHotspotGatewayIp();
+      if (manualIp != null && manualIp.isNotEmpty) {
+        return startDropFromPhotos(
+          prepared,
+          advertisedIp: manualIp,
+          cancelToken: cancelToken,
+        );
+      }
+      _pendingFallbackPhotos = prepared;
+      _hotspotFallbackReason = 'remembered_unsupported';
+      _lastError = '系统未允许自动开热点';
+      _stage = GuestDropStage.idle;
+      _safeNotify();
+      return false;
+    }
+
+    if (!permStatus.granted && permStatus.sdkInt >= 26) {
+      _pendingFallbackPhotos = prepared;
+      _stage = GuestDropStage.needsHotspotPermission;
+      _lastError = null;
+      _safeNotify();
+      return false;
+    }
+
+    _stage = GuestDropStage.openingHotspot;
+    _isBusy = true;
+    _safeNotify();
+
+    final lohs = await _native.startLocalOnlyHotspot();
+    if (cancelToken?.isCancelled == true) {
+      unawaited(_native.stopLocalOnlyHotspot());
+      return false;
+    }
+    if (lohs.sdkInt > 0) {
+      _currentAndroidSdk = lohs.sdkInt;
+    }
+
+    if (lohs.ok && lohs.ip != null && lohs.ip!.isNotEmpty) {
+      _isUsingLocalOnlyHotspot = !lohs.reusedExisting;
+      _activeHotspotSsid = lohs.ssid;
+      _activeHotspotPassphrase = lohs.passphrase;
+      _hotspotFallbackReason = null;
+      _lohsNeedsLocationService = false;
+      unawaited(_native.setKeepScreenOn(true));
+      return startDropFromPhotos(
+        prepared,
+        advertisedIp: lohs.ip,
+        cancelToken: cancelToken,
+        preserveLohsReservation: true,
+      );
+    }
+
+    // LOHS failed/timed out/disallowed -> remember per SDK version & degrade cleanly.
+    if (lohs.reason != 'permission_required' &&
+        lohs.reason != 'platform_unavailable' &&
+        lohs.sdkInt > 0) {
+      _lohsUnsupportedSdk = lohs.sdkInt;
+      unawaited(_persistSettings());
+    }
+    _lohsNeedsLocationService = lohs.needsLocationService;
+    _hotspotFallbackReason = lohs.reason ?? 'lohs_failed';
+    _pendingFallbackPhotos = prepared;
+    _lastError = '系统未允许自动开热点';
+    _isBusy = false;
+    _stage = GuestDropStage.idle;
+    _safeNotify();
+    return false;
+  }
+
   /// Starts the LAN HTTP server or uploads to 5G cloud relay for prepared photos.
   Future<bool> startDropFromPhotos(
     List<GuestDropPhoto> photos, {
     String? advertisedIp,
     bool requireCellularRoute = false,
     CloudDropCancelToken? cancelToken,
+    bool preserveLohsReservation = false,
   }) async {
     if (photos.isEmpty) return false;
     final preparedCopy = List<GuestDropPhoto>.from(photos);
-    await destroySession();
+    await destroySession(
+      keepLocalOnlyHotspot: preserveLohsReservation,
+      keepDiskSession: true,
+    );
 
     final ownToken = cancelToken == null;
     final effectiveToken = cancelToken ?? CloudDropCancelToken();
@@ -902,8 +1284,10 @@ class GuestDropController extends ChangeNotifier {
     _uploadCompletedCount = 0;
     _uploadTotalCount = preparedCopy.length;
     _uploadedBytes = 0;
-    _totalUploadBytes =
-        preparedCopy.fold<int>(0, (sum, p) => sum + p.bytes.length);
+    _totalUploadBytes = preparedCopy.fold<int>(
+      0,
+      (sum, p) => sum + p.effectiveByteLength,
+    );
     _photoSlots = List<GuestDropPhotoSlot>.generate(
       preparedCopy.length,
       (i) => GuestDropPhotoSlot(
@@ -946,9 +1330,10 @@ class GuestDropController extends ChangeNotifier {
         _activeToken = handle.token;
         _activeShareUrl = handle.shareUrl;
         _expiresAt = handle.expiresAt;
-        // Start Hotspot flow on Step 1 (Wi-Fi QR) when hotspot SSID is set,
-        // or Step 2 pickup QR directly if already on shared LAN.
-        _showWifiQr = _hotspotSsid.trim().isNotEmpty && !kIsWeb;
+        // Start Hotspot flow on Step 1 (Wi-Fi QR) whenever an ephemeral LOHS
+        // SSID or manual hotspot SSID is available (or in manual mode without SSID
+        // so user sees Step 1 instruction card).
+        _showWifiQr = !kIsWeb;
         _photoSlots = List<GuestDropPhotoSlot>.generate(
           preparedCopy.length,
           (i) => GuestDropPhotoSlot(
@@ -991,20 +1376,38 @@ class GuestDropController extends ChangeNotifier {
       } else {
         final totalBytes = _activePhotos.fold<int>(
           0,
-          (sum, p) => sum + p.bytes.length,
+          (sum, p) => sum + p.effectiveByteLength,
         );
         if (totalBytes > maxCellularCloudDropBytes) {
+          _isOver5gOriginalLimitError = true;
           throw CloudDropUploadException(
-            '所选文件总计 ${(totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB，超过 5G 云快传 60 MB 建议上限。大体积原片请改用「离线热点直传」或「附近互传 / 系统分享」。',
+            '所选 ${_activePhotos.length} 张原片约 ${(totalBytes / (1024 * 1024)).round()} MB，超过 5G 单次 60 MB 上限',
             reason: CloudDropFailureReason.unknown,
           );
         }
 
-        // Only bind to cellular when the process is locked onto a no-internet
-        // camera Wi-Fi AP; otherwise let Android use the active Wi-Fi/5G route
-        // directly (avoids a 4s cellular bind stall on normal networks).
+        // Dynamic concurrency scaled by quality tier (Carbon §2.1):
+        // 2K -> 3 concurrent; 4K -> 2 concurrent; original RAW -> 1 serial.
+        final uploadConcurrency = switch (effectiveQuality) {
+          GuestDropQuality.fast2k => 3,
+          GuestDropQuality.hd4k => 2,
+          GuestDropQuality.original => 1,
+        };
+
+        // When using built-in 5G relay with disk-backed files on Android,
+        // NativeMultipartUploader binds ONLY the upload socket to cellular via
+        // `cellularNetwork.openConnection(url)`, keeping camera Wi-Fi intact!
+        // Only fall back to process-wide `bindToCellularInternet` for custom relays
+        // or in-memory uploads without disk files.
+        final usePerSocketNativeCellular = !kIsWeb &&
+            requireCellularRoute &&
+            isBuiltInCloudRelay &&
+            _customCloudUploader == null &&
+            _progressiveCloudUploader == null &&
+            _activePhotos.every((p) => p.hasDiskFile);
+
         var cellularBound = false;
-        if (!kIsWeb && requireCellularRoute) {
+        if (!kIsWeb && requireCellularRoute && !usePerSocketNativeCellular) {
           _stage = GuestDropStage.switchingNetwork;
           _safeNotify();
           try {
@@ -1023,7 +1426,7 @@ class GuestDropController extends ChangeNotifier {
           }
           if (!cellularBound) {
             throw const CloudDropUploadException(
-              '当前设备连接着无外网的相机 Wi-Fi，且未检测到可用的 5G / 蜂窝移动网络，无法经 5G 云快传。请改用「附近互传 / 系统分享」，或「断开相机 Wi-Fi，改开热点扫码」。',
+              '当前连着无外网的相机 Wi-Fi，且未检测到可用的 5G / 蜂窝移动网络，无法经 5G 快传。请改用离线热点或系统分享。',
               reason: CloudDropFailureReason.noCellularOrInternet,
             );
           }
@@ -1035,6 +1438,7 @@ class GuestDropController extends ChangeNotifier {
         late final CloudDropUploadResult relayRes;
         try {
           final customUploader = _customCloudUploader;
+          final progressiveUploader = _progressiveCloudUploader;
           if (customUploader != null) {
             relayRes = await customUploader(
               relayBaseUrl: _cloudRelayUrl,
@@ -1042,10 +1446,8 @@ class GuestDropController extends ChangeNotifier {
               photographerCard: effectivePhotographerCard,
               ttlMinutes: _ttlMinutes,
             );
-          } else {
-            final uploaderFn =
-                _progressiveCloudUploader ?? uploadGuestDropToRelay;
-            relayRes = await uploaderFn(
+          } else if (progressiveUploader != null) {
+            relayRes = await progressiveUploader(
               relayBaseUrl: _cloudRelayUrl,
               photos: _activePhotos,
               photographerCard: effectivePhotographerCard,
@@ -1061,36 +1463,45 @@ class GuestDropController extends ChangeNotifier {
                 }
               },
               onPhotoReady: (idx, link, providerLabel, ttlMin) {
+                _handleProgressivePhotoReady(idx, link, providerLabel, ttlMin);
+              },
+              onPhotoFailed: (idx, err) {
                 if (idx >= 0 && idx < _photoSlots.length) {
                   _photoSlots[idx] = _photoSlots[idx].copyWith(
-                    status: GuestDropPhotoUploadStatus.ready,
-                    progress: 1.0,
-                    shareUrl: link.url,
-                    clearError: true,
+                    status: GuestDropPhotoUploadStatus.failed,
+                    errorMessage: err.message,
                   );
+                  _safeNotify();
                 }
-                // Progressive QR (Opus §5.2): as soon as photo #1 is ready,
-                // surface the active session & QR immediately while #2..N keep uploading!
-                if (_activeShareUrl == null) {
-                  final firstUri = Uri.tryParse(link.url);
-                  _activeToken = (firstUri != null && firstUri.pathSegments.isNotEmpty)
-                      ? firstUri.pathSegments.first
-                      : 'tmp_${DateTime.now().millisecondsSinceEpoch % 100000}';
-                  _activeShareUrl = link.url;
-                  _activeSessionMode = GuestDropMode.cloudRelay;
-                  _expiresAt = DateTime.now().add(Duration(minutes: ttlMin));
-                  _activePhotoLinkIndex = idx;
-                }
-                _activePhotoLinks = _photoSlots
-                    .where((s) => s.shareUrl != null && s.shareUrl!.isNotEmpty)
-                    .map(
-                      (s) => GuestDropShareLink(
-                        filename: s.filename,
-                        url: s.shareUrl!,
-                      ),
-                    )
-                    .toList(growable: false);
+              },
+              onProgress: (progress) {
+                _uploadCompletedCount = progress.completedPhotos;
+                _uploadTotalCount = progress.totalPhotos;
+                _uploadedBytes = progress.uploadedBytes;
+                _totalUploadBytes = progress.totalBytes;
                 _safeNotify();
+              },
+            );
+          } else {
+            relayRes = await uploadGuestDropToRelay(
+              relayBaseUrl: _cloudRelayUrl,
+              photos: _activePhotos,
+              photographerCard: effectivePhotographerCard,
+              ttlMinutes: _ttlMinutes,
+              cancelToken: effectiveToken,
+              preferCellular: usePerSocketNativeCellular,
+              maxConcurrentUploads: uploadConcurrency,
+              onPhotoProgress: (idx, frac) {
+                if (idx >= 0 && idx < _photoSlots.length) {
+                  _photoSlots[idx] = _photoSlots[idx].copyWith(
+                    status: GuestDropPhotoUploadStatus.uploading,
+                    progress: frac,
+                  );
+                  _safeNotify();
+                }
+              },
+              onPhotoReady: (idx, link, providerLabel, ttlMin) {
+                _handleProgressivePhotoReady(idx, link, providerLabel, ttlMin);
               },
               onPhotoFailed: (idx, err) {
                 if (idx >= 0 && idx < _photoSlots.length) {
@@ -1119,6 +1530,8 @@ class GuestDropController extends ChangeNotifier {
             }
           }
         }
+        _viaProxyFallbackWarning = relayRes.viaProxyFallback &&
+            (!kIsWeb && await _native.isVpnActive());
         _cloudSession = relayRes;
         _activeSessionMode = GuestDropMode.cloudRelay;
         _activeToken = relayRes.token;
@@ -1208,6 +1621,42 @@ class GuestDropController extends ChangeNotifier {
     }
   }
 
+  void _handleProgressivePhotoReady(
+    int idx,
+    GuestDropShareLink link,
+    String providerLabel,
+    int ttlMin,
+  ) {
+    if (idx >= 0 && idx < _photoSlots.length) {
+      _photoSlots[idx] = _photoSlots[idx].copyWith(
+        status: GuestDropPhotoUploadStatus.ready,
+        progress: 1.0,
+        shareUrl: link.url,
+        clearError: true,
+      );
+    }
+    if (_activeShareUrl == null) {
+      final firstUri = Uri.tryParse(link.url);
+      _activeToken = (firstUri != null && firstUri.pathSegments.isNotEmpty)
+          ? firstUri.pathSegments.first
+          : 'tmp_${DateTime.now().millisecondsSinceEpoch % 100000}';
+      _activeShareUrl = link.url;
+      _activeSessionMode = GuestDropMode.cloudRelay;
+      _expiresAt = DateTime.now().add(Duration(minutes: ttlMin));
+      _activePhotoLinkIndex = idx;
+    }
+    _activePhotoLinks = _photoSlots
+        .where((s) => s.shareUrl != null && s.shareUrl!.isNotEmpty)
+        .map(
+          (s) => GuestDropShareLink(
+            filename: s.filename,
+            url: s.shareUrl!,
+          ),
+        )
+        .toList(growable: false);
+    _safeNotify();
+  }
+
   /// Retries uploading a single failed photo in the 35mm film strip without
   /// disturbing already-ready QR codes (Opus v0.5.1 §5.2).
   Future<bool> retryPhotoSlot(int index) async {
@@ -1223,14 +1672,11 @@ class GuestDropController extends ChangeNotifier {
     );
     _safeNotify();
 
-    var cellularBound = false;
     try {
-      if (!kIsWeb && _lastRequireCellularRoute) {
-        cellularBound = await _native.bindToCellularInternet();
-      }
       final link = await uploadSinglePhotoViaBuiltIn(
         photo: photo,
         index: index,
+        preferCellular: !kIsWeb && _lastRequireCellularRoute && photo.hasDiskFile,
       );
       _photoSlots[index] = _photoSlots[index].copyWith(
         status: GuestDropPhotoUploadStatus.ready,
@@ -1257,10 +1703,6 @@ class GuestDropController extends ChangeNotifier {
       );
       _safeNotify();
       return false;
-    } finally {
-      if (!kIsWeb && cellularBound) {
-        unawaited(_native.unbindCellularInternet());
-      }
     }
   }
 
@@ -1288,17 +1730,26 @@ class GuestDropController extends ChangeNotifier {
     );
   }
 
-  Future<void> destroySession() async {
+  Future<void> destroySession({
+    bool keepLocalOnlyHotspot = false,
+    bool keepDiskSession = false,
+  }) async {
     final sub = _serverSub;
     final lan = _lanServer;
     final cloud = _cloudSession;
+    final diskSessionToClean = keepDiskSession ? null : _activeDiskSessionId;
 
     _serverSub = null;
     _lanServer = null;
     _cloudSession = null;
+    if (!keepDiskSession) {
+      _activeDiskSessionId = null;
+    }
 
     _activePhotos = const [];
-    _pendingFallbackPhotos = const [];
+    if (!keepDiskSession) {
+      _pendingFallbackPhotos = const [];
+    }
     _photoSlots = const [];
     _activePhotoLinks = const [];
     _activePhotoLinkIndex = 0;
@@ -1309,6 +1760,18 @@ class GuestDropController extends ChangeNotifier {
     _visitorCount = 0;
     _showWifiQr = false;
     _uploadStartedAt = null;
+    _viaProxyFallbackWarning = false;
+    if (!keepLocalOnlyHotspot) {
+      final hadLohs = _isUsingLocalOnlyHotspot;
+      _isUsingLocalOnlyHotspot = false;
+      _activeHotspotSsid = '';
+      _activeHotspotPassphrase = '';
+      _hotspotStoppedUnexpectedly = false;
+      if (hadLohs && !kIsWeb) {
+        unawaited(_native.stopLocalOnlyHotspot());
+        unawaited(_native.setKeepScreenOn(false));
+      }
+    }
     if (!_isBusy) {
       _stage = GuestDropStage.idle;
     }
@@ -1319,6 +1782,9 @@ class GuestDropController extends ChangeNotifier {
     }
     if (lan != null) {
       await lan.close();
+    }
+    if (diskSessionToClean != null) {
+      unawaited(deleteGuestDropSessionDir(diskSessionToClean));
     }
     if (cloud != null && _cloudRelayUrl.trim().isNotEmpty) {
       await deleteGuestDropFromRelay(
@@ -1335,8 +1801,11 @@ class GuestDropController extends ChangeNotifier {
         'hotspotPassword': _hotspotPassword,
         'cloudRelayUrl': _cloudRelayUrl,
         'ttlMinutes': _ttlMinutes,
-        'sendOriginalRaw': _sendOriginalRaw,
+        'defaultQuality': _defaultQuality.id,
+        'sendOriginalRaw': sendOriginalRaw,
         'hasShownCardSetupPrompt': _hasShownCardSetupPrompt,
+        if (_lohsUnsupportedSdk != null)
+          'lohsUnsupportedSdk': _lohsUnsupportedSdk,
         'photographerCard': _photographerCard.toJson(),
       });
       await _native.setStringList(_settingsKey, <String>[jsonText]);
@@ -1348,6 +1817,8 @@ class GuestDropController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_nativeEventSub?.cancel());
+    _nativeEventSub = null;
     unawaited(destroySession());
     super.dispose();
   }

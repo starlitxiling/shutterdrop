@@ -25,6 +25,8 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
   required int ttlMinutes,
   CloudDropProgressCallback? onProgress,
   CloudDropCancelToken? cancelToken,
+  bool preferCellular = false,
+  int maxConcurrentUploads = 3,
   void Function(int index, GuestDropShareLink link, String providerLabel, int ttlMinutes)? onPhotoReady,
   void Function(int index, double fraction)? onPhotoProgress,
   void Function(int index, CloudDropUploadException error)? onPhotoFailed,
@@ -85,6 +87,7 @@ Future<GuestDropShareLink> uploadSinglePhotoViaBuiltIn({
   required int index,
   String? preferredProviderName,
   CloudDropCancelToken? cancelToken,
+  bool preferCellular = false,
 }) async {
   return GuestDropShareLink(
     filename: photo.filename,

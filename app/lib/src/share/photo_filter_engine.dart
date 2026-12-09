@@ -140,9 +140,35 @@ abstract final class PhotoFilterEngine {
     Uint8List bytes, {
     int? targetWidth,
   }) async {
+    int? resolvedW;
+    int? resolvedH;
+    if (targetWidth != null && targetWidth > 0) {
+      ui.ImmutableBuffer? buffer;
+      ui.ImageDescriptor? descriptor;
+      try {
+        buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+        descriptor = await ui.ImageDescriptor.encoded(buffer);
+        final w = descriptor.width;
+        final h = descriptor.height;
+        final longest = w >= h ? w : h;
+        if (longest > targetWidth) {
+          if (w >= h) {
+            resolvedW = targetWidth;
+          } else {
+            resolvedH = targetWidth;
+          }
+        }
+      } catch (_) {
+        resolvedW = targetWidth;
+      } finally {
+        descriptor?.dispose();
+        buffer?.dispose();
+      }
+    }
     final codec = await ui.instantiateImageCodec(
       bytes,
-      targetWidth: targetWidth,
+      targetWidth: resolvedW,
+      targetHeight: resolvedH,
     );
     final frame = await codec.getNextFrame();
     codec.dispose();

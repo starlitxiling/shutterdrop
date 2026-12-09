@@ -180,9 +180,14 @@ class _IoGuestDropServerHandle implements GuestDropServerHandle {
           await res.close();
           return;
         }
+        final diskFile = photo.hasDiskFile ? File(photo.filePath!) : null;
+        final hasValidDiskFile = diskFile != null && await diskFile.exists();
+        final contentLength = hasValidDiskFile
+            ? await diskFile.length()
+            : photo.bytes.length;
         res.statusCode = HttpStatus.ok;
         res.headers.contentType = ContentType.parse(photo.mimeType);
-        res.headers.set('Content-Length', photo.bytes.length.toString());
+        res.headers.set('Content-Length', contentLength.toString());
         if (req.uri.queryParameters['dl'] == '1') {
           final safeName = Uri.encodeComponent(photo.filename);
           res.headers.set(
@@ -199,7 +204,11 @@ class _IoGuestDropServerHandle implements GuestDropServerHandle {
           }
         }
         if (!isHead) {
-          res.add(photo.bytes);
+          if (hasValidDiskFile) {
+            await res.addStream(diskFile.openRead());
+          } else {
+            res.add(photo.bytes);
+          }
         }
         await res.close();
         return;

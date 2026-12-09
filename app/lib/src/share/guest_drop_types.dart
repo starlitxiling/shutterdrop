@@ -12,6 +12,8 @@ enum GuestDropStage {
   idle,
   preparing,
   switchingNetwork,
+  openingHotspot,
+  needsHotspotPermission,
   uploading,
   ready,
 }
@@ -187,6 +189,8 @@ class CloudDropUploadResult {
     required this.expiresAt,
     this.photoLinks = const <GuestDropShareLink>[],
     this.providerLabel = '5G 云快传',
+    this.providerName,
+    this.viaProxyFallback = false,
   });
 
   final String token;
@@ -194,4 +198,6 @@ class CloudDropUploadResult {
   final DateTime expiresAt;
   final List<GuestDropShareLink> photoLinks;
   final String providerLabel;
+  final String? providerName;
+  final bool viaProxyFallback;
 }

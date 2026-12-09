@@ -35,6 +35,7 @@ abstract final class ExifWatermarkRenderer {
     double filterIntensity = 1.0,
     bool crossBrandMatch = true,
     PhotographerCard? photographerCard,
+    int? maxEdge,
   }) async {
     var workingBytes = sourceImageBytes;
     if (filterPreset != null &&
@@ -44,6 +45,7 @@ abstract final class ExifWatermarkRenderer {
         sourceImageBytes: sourceImageBytes,
         preset: filterPreset,
         intensity: filterIntensity,
+        maxPreviewWidth: maxEdge,
         sourceCameraBrand: brand,
         crossBrandMatch: crossBrandMatch,
       );
@@ -53,7 +55,7 @@ abstract final class ExifWatermarkRenderer {
       return workingBytes;
     }
 
-    final decoded = await _decodeUiImage(workingBytes);
+    final decoded = await _decodeUiImage(workingBytes, maxEdge: maxEdge);
     final imgW = decoded.width.toDouble();
     final imgH = decoded.height.toDouble();
     final brandColor = Color(brand.accentHex);
@@ -365,10 +367,43 @@ abstract final class ExifWatermarkRenderer {
     return byteData.buffer.asUint8List();
   }
 
-  static Future<ui.Image> _decodeUiImage(Uint8List bytes) {
-    final completer = Completer<ui.Image>();
-    ui.decodeImageFromList(bytes, completer.complete);
-    return completer.future;
+  static Future<ui.Image> _decodeUiImage(Uint8List bytes, {int? maxEdge}) async {
+    if (maxEdge == null || maxEdge <= 0) {
+      final completer = Completer<ui.Image>();
+      ui.decodeImageFromList(bytes, completer.complete);
+      return completer.future;
+    }
+    int? targetW;
+    int? targetH;
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final w = descriptor.width;
+      final h = descriptor.height;
+      final longest = math.max(w, h);
+      if (longest > maxEdge) {
+        if (w >= h) {
+          targetW = maxEdge;
+        } else {
+          targetH = maxEdge;
+        }
+      }
+    } catch (_) {
+      targetW = maxEdge;
+    } finally {
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+    final codec = await ui.instantiateImageCodec(
+      bytes,
+      targetWidth: targetW,
+      targetHeight: targetH,
+    );
+    final frame = await codec.getNextFrame();
+    codec.dispose();
+    return frame.image;
   }
 
   static TextPainter _layoutText(

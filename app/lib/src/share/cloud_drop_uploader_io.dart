@@ -13,43 +13,56 @@ const String _builtInTmpfilesUploadUrl = 'https://tmpfiles.org/api/v1/upload';
 const String _builtInTempShUploadUrl = 'https://temp.sh/upload';
 const String _builtInLitterboxUploadUrl =
     'https://litterbox.catbox.moe/resources/internals/api.php';
-const String _shutterDropUserAgent = 'ShutterDrop/0.5.1';
+const String _shutterDropUserAgent = 'ShutterDrop/0.5.2';
 
 const int _builtInMaxConcurrentUploads = 3;
 const Duration _builtInConnectTimeout = Duration(seconds: 6);
-const Duration _stickyProviderTtl = Duration(minutes: 10);
+const Duration _primaryStickyTtl = Duration(minutes: 10);
+const Duration _hedgeStickyTtl = Duration(seconds: 60);
+const Duration _fallbackStickyTtl = Duration(minutes: 2);
+const Duration _defaultConnectHedgeDelay = Duration(milliseconds: 1500);
+const Duration _defaultResponseHedgeDelay = Duration(milliseconds: 2000);
+const Duration _defaultSmallPhotoHedgeDelay = Duration(milliseconds: 2400);
+const int _smallPhotoHedgeMaxBytes = 600 * 1024;
 const int _uploadProgressChunkBytes = 64 * 1024;
 
 const String _noInternetErrorMessage =
-    '当前无可用蜂窝网络或公网连接；若您使用无 SIM 卡平板/手机且正连着相机 Wi-Fi，请改用「附近互传 / 系统分享」或「断开相机 Wi-Fi，改开热点扫码」';
+    '当前无可用蜂窝网络或公网连接；若您使用无 SIM 卡平板/手机且正连着相机 Wi-Fi，请改用「附近互传 / 系统分享」或「改用离线热点」';
 const String _tlsOrProxyBlockedMessage =
     'HTTPS 安全握手被代理或 VPN 证书拦截，请检查或绕过 VPN / 代理后重试';
 const String _timeoutErrorMessage =
-    '5G 上传超时，当前移动网络较慢或照片体积较大，请重试或改用热点直传';
+    '5G 上传超时，当前移动网络较慢或照片体积较大，请重试或改用离线热点';
 
 String? _stickyProviderName;
-DateTime? _stickyProviderAt;
+DateTime? _stickyProviderExpiresAt;
 
 void resetPreferredCloudProviderCache() {
   _stickyProviderName = null;
-  _stickyProviderAt = null;
+  _stickyProviderExpiresAt = null;
 }
 
 String? _activeStickyProviderName() {
   final name = _stickyProviderName;
-  final at = _stickyProviderAt;
-  if (name == null || at == null) return null;
-  if (DateTime.now().difference(at) > _stickyProviderTtl) {
+  final exp = _stickyProviderExpiresAt;
+  if (name == null || exp == null) return null;
+  if (DateTime.now().isAfter(exp)) {
     _stickyProviderName = null;
-    _stickyProviderAt = null;
+    _stickyProviderExpiresAt = null;
     return null;
   }
   return name;
 }
 
-void _rememberStickyProvider(String name) {
-  _stickyProviderName = name;
-  _stickyProviderAt = DateTime.now();
+void _rememberStickyProvider(BuiltInCloudProvider provider) {
+  _stickyProviderName = provider.name;
+  final ttl = switch (provider.kind) {
+    BuiltInCloudProviderKind.tmpfileLink => _primaryStickyTtl,
+    BuiltInCloudProviderKind.tempSh => _hedgeStickyTtl,
+    BuiltInCloudProviderKind.tmpfiles ||
+    BuiltInCloudProviderKind.litterbox =>
+      _fallbackStickyTtl,
+  };
+  _stickyProviderExpiresAt = DateTime.now().add(ttl);
 }
 
 enum BuiltInCloudProviderKind {
@@ -66,6 +79,7 @@ class BuiltInCloudProvider {
     required this.kind,
     this.providerLabel = '极速 5G 云快传',
     this.ttlMinutes = 60,
+    this.isOverseasFallback = false,
   });
 
   final String name;
@@ -73,8 +87,14 @@ class BuiltInCloudProvider {
   final BuiltInCloudProviderKind kind;
   final String providerLabel;
   final int ttlMinutes;
+  final bool isOverseasFallback;
 }
 
+/// Ordered by mainland China direct reachability & WeChat scan UX:
+/// [0] tmpfile.link (Cloudflare R2 direct `image/jpeg`, long-press save in WeChat)
+/// [1] temp.sh (mainland-direct ad-free fallback, hedged only on primary stall)
+/// [2] tmpfiles.org (overseas/proxy fallback, rewritten to `/dl/` binary link)
+/// [3] litterbox.catbox.moe (last-resort overseas fallback)
 const List<BuiltInCloudProvider> defaultBuiltInCloudProviders =
     <BuiltInCloudProvider>[
   BuiltInCloudProvider(
@@ -85,13 +105,6 @@ const List<BuiltInCloudProvider> defaultBuiltInCloudProviders =
     ttlMinutes: 60,
   ),
   BuiltInCloudProvider(
-    name: 'tmpfiles',
-    uploadUrl: _builtInTmpfilesUploadUrl,
-    kind: BuiltInCloudProviderKind.tmpfiles,
-    providerLabel: '极速 5G 云快传 (60分钟自动销毁)',
-    ttlMinutes: 60,
-  ),
-  BuiltInCloudProvider(
     name: 'temp_sh',
     uploadUrl: _builtInTempShUploadUrl,
     kind: BuiltInCloudProviderKind.tempSh,
@@ -99,11 +112,20 @@ const List<BuiltInCloudProvider> defaultBuiltInCloudProviders =
     ttlMinutes: 60,
   ),
   BuiltInCloudProvider(
+    name: 'tmpfiles',
+    uploadUrl: _builtInTmpfilesUploadUrl,
+    kind: BuiltInCloudProviderKind.tmpfiles,
+    providerLabel: '备用 5G 云快传',
+    ttlMinutes: 60,
+    isOverseasFallback: true,
+  ),
+  BuiltInCloudProvider(
     name: 'litterbox',
     uploadUrl: _builtInLitterboxUploadUrl,
     kind: BuiltInCloudProviderKind.litterbox,
-    providerLabel: '备用 5G 云快传 (60分钟自动销毁)',
+    providerLabel: '备用 5G 云快传',
     ttlMinutes: 60,
+    isOverseasFallback: true,
   ),
 ];
 
@@ -260,6 +282,18 @@ Future<T> _runWithProxyHandshakeFallback<T>({
       return await runOnce(useProxy: false);
     }
     rethrow;
+  } on SocketException {
+    _throwIfCancelled(cancelToken);
+    if (hasProxy) {
+      return await runOnce(useProxy: false);
+    }
+    rethrow;
+  } on TimeoutException {
+    _throwIfCancelled(cancelToken);
+    if (hasProxy) {
+      return await runOnce(useProxy: false);
+    }
+    rethrow;
   }
 }
 
@@ -271,7 +305,8 @@ Future<void> _writeStreamedRelayJson(
   CloudDropProgressCallback? onProgress,
   CloudDropCancelToken? cancelToken,
 }) async {
-  final totalBytes = photos.fold<int>(0, (sum, p) => sum + p.bytes.length);
+  final totalBytes =
+      photos.fold<int>(0, (sum, p) => sum + p.effectiveByteLength);
   var uploadedBytes = 0;
 
   final headerMeta = jsonEncode(<String, Object?>{
@@ -302,7 +337,9 @@ Future<void> _writeStreamedRelayJson(
         '${itemHeader.substring(0, itemHeader.length - 1)},"dataBase64":"';
     req.add(utf8.encode(itemPrefix));
 
-    final bytes = p.bytes;
+    final bytes = p.hasDiskFile
+        ? await File(p.filePath!).readAsBytes()
+        : p.bytes;
     for (var offset = 0; offset < bytes.length; offset += rawChunkBytes) {
       _throwIfCancelled(cancelToken);
       final end = (offset + rawChunkBytes) > bytes.length
@@ -320,6 +357,7 @@ Future<void> _writeStreamedRelayJson(
           activeProviderName: 'custom_relay',
         ),
       );
+      await req.flush();
     }
     req.add(const <int>[0x22, 0x7D]); // '"}'
     await req.flush();
@@ -347,6 +385,8 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
   CloudDropProgressCallback? onProgress,
   CloudDropCancelToken? cancelToken,
   bool? raceTopProviders,
+  bool preferCellular = false,
+  int maxConcurrentUploads = _builtInMaxConcurrentUploads,
   void Function(int index, GuestDropShareLink link, String providerLabel, int ttlMinutes)? onPhotoReady,
   void Function(int index, double fraction)? onPhotoProgress,
   void Function(int index, CloudDropUploadException error)? onPhotoFailed,
@@ -366,6 +406,8 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
       onProgress: onProgress,
       cancelToken: cancelToken,
       raceTopProviders: useRace,
+      preferCellular: preferCellular,
+      maxConcurrentUploads: maxConcurrentUploads,
       onPhotoReady: onPhotoReady,
       onPhotoProgress: onPhotoProgress,
       onPhotoFailed: onPhotoFailed,
@@ -377,7 +419,8 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
     throw const FormatException('请先填写有效的 5G 云快传中转服务器地址（http/https）');
   }
 
-  final totalBytes = photos.fold<int>(0, (sum, p) => sum + p.bytes.length);
+  final totalBytes =
+      photos.fold<int>(0, (sum, p) => sum + p.effectiveByteLength);
   final uploadTimeout = computeCloudDropUploadTimeout(totalBytes);
 
   try {
@@ -437,16 +480,197 @@ Future<CloudDropUploadResult> uploadGuestDropToRelay({
   }
 }
 
+Future<GuestDropShareLink?> _tryUploadViaNativeCellular({
+  required BuiltInCloudProvider provider,
+  required GuestDropPhoto photo,
+  required int index,
+  required bool preferCellular,
+  void Function(int sentBytes)? onPhotoBytesProgress,
+  void Function(String phase)? onPhaseChanged,
+  CloudDropCancelToken? cancelToken,
+}) async {
+  if (!preferCellular || !photo.hasDiskFile) return null;
+  final file = File(photo.filePath!);
+  if (!await file.exists()) return null;
+
+  final uploadId = 'up_${DateTime.now().microsecondsSinceEpoch}_$index';
+  final safeFilename = _sanitizeMultipartFilename(photo.filename, index);
+  final mimeType =
+      photo.mimeType.trim().isEmpty ? 'image/jpeg' : photo.mimeType.trim();
+  final fieldName = provider.kind == BuiltInCloudProviderKind.litterbox
+      ? 'fileToUpload'
+      : 'file';
+  final extraFields = provider.kind == BuiltInCloudProviderKind.litterbox
+      ? const <String, String>{'reqtype': 'fileupload', 'time': '1h'}
+      : const <String, String>{};
+  final totalBytes = await file.length();
+  final readTimeout = computeCloudDropUploadTimeout(totalBytes);
+
+  void onCancel() {
+    unawaited(ShutterDropNative.instance.cancelNativeUpload(uploadId));
+  }
+
+  cancelToken?.addListener(onCancel);
+  StreamSubscription<NativeEvent>? eventSub;
+  try {
+    eventSub = ShutterDropNative.instance.nativeEvents.listen((event) {
+      if (event.type == 'upload_progress' &&
+          event.payload['uploadId'] == uploadId) {
+        final phase = event.payload['phase']?.toString();
+        if (phase != null) {
+          onPhaseChanged?.call(phase);
+        }
+        final sent = (event.payload['uploadedBytes'] as num?)?.toInt();
+        if (sent != null) {
+          onPhotoBytesProgress?.call(sent);
+        }
+      }
+    });
+
+    onPhaseChanged?.call('connecting');
+    final nativeRes = await ShutterDropNative.instance.nativeMultipartUpload(
+      uploadId: uploadId,
+      url: provider.uploadUrl,
+      filePath: photo.filePath!,
+      fieldName: fieldName,
+      filename: safeFilename,
+      mimeType: mimeType,
+      extraFields: extraFields,
+      preferCellular: true,
+      connectTimeout: _builtInConnectTimeout,
+      readTimeout: readTimeout,
+    );
+    if (nativeRes == null) {
+      // Non-Android / unit test fallback -> caller continues with Dart HttpClient
+      return null;
+    }
+    _throwIfCancelled(cancelToken);
+    if (!nativeRes.ok) {
+      final kind = nativeRes.errorKind;
+      if (kind == 'cancelled') {
+        throw const CloudDropUploadException(
+          '已取消生成取图码',
+          reason: CloudDropFailureReason.cancelled,
+        );
+      }
+      if (kind == 'no_cellular') {
+        throw const CloudDropUploadException(
+          _noInternetErrorMessage,
+          reason: CloudDropFailureReason.noCellularOrInternet,
+        );
+      }
+      if (kind == 'tls') {
+        throw const CloudDropUploadException(
+          _tlsOrProxyBlockedMessage,
+          reason: CloudDropFailureReason.tlsOrProxyBlocked,
+        );
+      }
+      if (kind == 'timeout') {
+        throw const CloudDropUploadException(
+          _timeoutErrorMessage,
+          reason: CloudDropFailureReason.timeout,
+        );
+      }
+      if (nativeRes.statusCode >= 400) {
+        throw CloudDropUploadException(
+          '5G 临时快传上传失败（HTTP ${nativeRes.statusCode}），请稍后重试',
+          reason: CloudDropFailureReason.serverRejected,
+        );
+      }
+      throw CloudDropUploadException(
+        nativeRes.errorMessage ?? '5G 临时快传上传失败',
+        reason: CloudDropFailureReason.unknown,
+      );
+    }
+
+    final rawUrl = parseBuiltInProviderResponseUrl(provider.kind, nativeRes.body);
+    return _validateAndBuildShareLink(photo.filename, rawUrl);
+  } finally {
+    cancelToken?.removeListener(onCancel);
+    await eventSub?.cancel();
+  }
+}
+
+GuestDropShareLink _validateAndBuildShareLink(String filename, String rawUrl) {
+  if (rawUrl.isEmpty) {
+    throw const CloudDropUploadException(
+      '5G 临时快传未返回有效取图链接',
+      reason: CloudDropFailureReason.serverRejected,
+    );
+  }
+  final normalizedUrl = rawUrl.startsWith('http://')
+      ? 'https://${rawUrl.substring('http://'.length)}'
+      : rawUrl;
+  final parsedUrl = Uri.tryParse(normalizedUrl);
+  if (parsedUrl == null ||
+      (!parsedUrl.isScheme('https') && !parsedUrl.isScheme('http'))) {
+    throw const CloudDropUploadException(
+      '5G 临时快传返回了无效的取图链接',
+      reason: CloudDropFailureReason.serverRejected,
+    );
+  }
+  return GuestDropShareLink(
+    filename: filename,
+    url: normalizedUrl,
+  );
+}
+
+Stream<List<int>> _photoChunkedByteStream(
+  GuestDropPhoto photo, {
+  required CloudDropCancelToken? cancelToken,
+  required void Function(int sentBytes)? onSent,
+}) async* {
+  var sent = 0;
+  if (photo.hasDiskFile) {
+    final file = File(photo.filePath!);
+    if (await file.exists()) {
+      await for (final chunk in file.openRead()) {
+        _throwIfCancelled(cancelToken);
+        yield chunk;
+        sent += chunk.length;
+        onSent?.call(sent);
+      }
+      return;
+    }
+  }
+  final bytes = photo.bytes;
+  for (var offset = 0; offset < bytes.length; offset += _uploadProgressChunkBytes) {
+    _throwIfCancelled(cancelToken);
+    final end = (offset + _uploadProgressChunkBytes) > bytes.length
+        ? bytes.length
+        : (offset + _uploadProgressChunkBytes);
+    yield Uint8List.sublistView(bytes, offset, end);
+    sent = end;
+    onSent?.call(sent);
+  }
+}
+
 Future<GuestDropShareLink> _uploadSinglePhotoToProvider({
   required HttpClient client,
   required BuiltInCloudProvider provider,
   required Uri uploadUri,
   required GuestDropPhoto photo,
   required int index,
+  bool preferCellular = false,
   void Function(int sentBytes)? onPhotoBytesProgress,
+  void Function(String phase)? onPhaseChanged,
   CloudDropCancelToken? cancelToken,
 }) async {
   _throwIfCancelled(cancelToken);
+
+  final nativeLink = await _tryUploadViaNativeCellular(
+    provider: provider,
+    photo: photo,
+    index: index,
+    preferCellular: preferCellular,
+    onPhotoBytesProgress: onPhotoBytesProgress,
+    onPhaseChanged: onPhaseChanged,
+    cancelToken: cancelToken,
+  );
+  if (nativeLink != null) {
+    return nativeLink;
+  }
+
   final safeFilename = _sanitizeMultipartFilename(photo.filename, index);
   final mimeType =
       photo.mimeType.trim().isEmpty ? 'image/jpeg' : photo.mimeType.trim();
@@ -475,39 +699,40 @@ Future<GuestDropShareLink> _uploadSinglePhotoToProvider({
   );
   final footerBytes = utf8.encode('\r\n--$boundary--\r\n');
 
+  final int payloadLength;
+  if (photo.hasDiskFile && await File(photo.filePath!).exists()) {
+    payloadLength = await File(photo.filePath!).length();
+  } else {
+    payloadLength = photo.bytes.length;
+  }
+
+  onPhaseChanged?.call('connecting');
   final req = await client.postUrl(uploadUri);
   req.headers.set(HttpHeaders.userAgentHeader, _shutterDropUserAgent);
   req.headers.set(
     HttpHeaders.contentTypeHeader,
     'multipart/form-data; boundary=$boundary',
   );
-  req.headers.contentLength = fieldBytes.length +
-      headerBytes.length +
-      photo.bytes.length +
-      footerBytes.length;
+  req.headers.contentLength =
+      fieldBytes.length + headerBytes.length + payloadLength + footerBytes.length;
 
+  onPhaseChanged?.call('uploading');
   if (fieldBytes.isNotEmpty) {
     req.add(fieldBytes);
   }
   req.add(headerBytes);
-
-  final bytes = photo.bytes;
-  if (bytes.length <= _uploadProgressChunkBytes) {
-    req.add(bytes);
-    onPhotoBytesProgress?.call(bytes.length);
-  } else {
-    for (var offset = 0; offset < bytes.length; offset += _uploadProgressChunkBytes) {
-      _throwIfCancelled(cancelToken);
-      final end = (offset + _uploadProgressChunkBytes) > bytes.length
-          ? bytes.length
-          : (offset + _uploadProgressChunkBytes);
-      req.add(Uint8List.sublistView(bytes, offset, end));
-      onPhotoBytesProgress?.call(end);
-    }
-  }
+  await req.addStream(
+    _photoChunkedByteStream(
+      photo,
+      cancelToken: cancelToken,
+      onSent: onPhotoBytesProgress,
+    ),
+  );
   req.add(footerBytes);
+  await req.flush();
 
-  final timeout = computeCloudDropUploadTimeout(bytes.length);
+  onPhaseChanged?.call('awaiting_response');
+  final timeout = computeCloudDropUploadTimeout(payloadLength);
   final res = await req.close().timeout(timeout);
   final body = await utf8.decodeStream(res).timeout(const Duration(seconds: 15));
   _throwIfCancelled(cancelToken);
@@ -520,29 +745,7 @@ Future<GuestDropShareLink> _uploadSinglePhotoToProvider({
   }
 
   final rawUrl = parseBuiltInProviderResponseUrl(provider.kind, body);
-  if (rawUrl.isEmpty) {
-    throw const CloudDropUploadException(
-      '5G 临时快传未返回有效取图链接',
-      reason: CloudDropFailureReason.serverRejected,
-    );
-  }
-
-  final normalizedUrl = rawUrl.startsWith('http://')
-      ? 'https://${rawUrl.substring('http://'.length)}'
-      : rawUrl;
-  final parsedUrl = Uri.tryParse(normalizedUrl);
-  if (parsedUrl == null ||
-      (!parsedUrl.isScheme('https') && !parsedUrl.isScheme('http'))) {
-    throw const CloudDropUploadException(
-      '5G 临时快传返回了无效的取图链接',
-      reason: CloudDropFailureReason.serverRejected,
-    );
-  }
-
-  return GuestDropShareLink(
-    filename: photo.filename,
-    url: normalizedUrl,
-  );
+  return _validateAndBuildShareLink(photo.filename, rawUrl);
 }
 
 String parseBuiltInProviderResponseUrl(
@@ -573,7 +776,20 @@ String parseBuiltInProviderResponseUrl(
         );
       }
       final data = decoded['data'];
-      return (data is Map ? data['url'] : null)?.toString().trim() ?? '';
+      final raw = (data is Map ? data['url'] : null)?.toString().trim() ?? '';
+      if (raw.isEmpty) return '';
+      // Convert HTML landing link `https://tmpfiles.org/<id>/<name>` into
+      // direct binary image link `https://tmpfiles.org/dl/<id>/<name>`.
+      final parsed = Uri.tryParse(raw);
+      if (parsed != null &&
+          parsed.host.toLowerCase().endsWith('tmpfiles.org') &&
+          parsed.pathSegments.isNotEmpty &&
+          parsed.pathSegments.first != 'dl') {
+        return parsed
+            .replace(pathSegments: <String>['dl', ...parsed.pathSegments])
+            .toString();
+      }
+      return raw;
   }
 }
 
@@ -584,19 +800,22 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
   Future<String?> Function()? proxyLoader,
   CloudDropProgressCallback? onProgress,
   CloudDropCancelToken? cancelToken,
+  bool preferCellular = false,
+  int maxConcurrentUploads = _builtInMaxConcurrentUploads,
   void Function(int index, GuestDropShareLink link, String providerLabel, int ttlMinutes)? onPhotoReady,
   void Function(int index, double fraction)? onPhotoProgress,
   void Function(int index, CloudDropUploadException error)? onPhotoFailed,
 }) async {
   final uploadUri = Uri.parse(provider.uploadUrl);
-  final totalBytes = photos.fold<int>(0, (sum, p) => sum + p.bytes.length);
+  final totalBytes =
+      photos.fold<int>(0, (sum, p) => sum + p.effectiveByteLength);
   final links = List<GuestDropShareLink?>.filled(photos.length, null);
   final perPhotoBytes = List<int>.filled(photos.length, 0);
   var completedCount = 0;
 
   if (alreadyUploadedFirst != null) {
     links[0] = alreadyUploadedFirst;
-    perPhotoBytes[0] = photos[0].bytes.length;
+    perPhotoBytes[0] = photos[0].effectiveByteLength;
     completedCount = 1;
   }
 
@@ -615,6 +834,7 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
   }
 
   final startIndex = alreadyUploadedFirst != null ? 1 : 0;
+  final cappedConcurrency = maxConcurrentUploads.clamp(1, _builtInMaxConcurrentUploads);
   if (startIndex < photos.length) {
     await _runWithProxyHandshakeFallback<void>(
       connectionTimeout: _builtInConnectTimeout,
@@ -628,8 +848,6 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
         }
         completedCount = alreadyUploadedFirst != null ? 1 : 0;
 
-        // Upload photo #0 first when starting fresh to preserve atomic single-host
-        // fallback guarantee before fanning out remaining photos concurrently.
         var parallelStart = startIndex;
         if (startIndex == 0) {
           final firstLink = await _uploadSinglePhotoToProvider(
@@ -638,10 +856,11 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
             uploadUri: uploadUri,
             photo: photos[0],
             index: 0,
+            preferCellular: preferCellular,
             cancelToken: cancelToken,
             onPhotoBytesProgress: (sent) {
               perPhotoBytes[0] = sent;
-              final denom = photos[0].bytes.length;
+              final denom = photos[0].effectiveByteLength;
               if (denom > 0) {
                 onPhotoProgress?.call(0, (sent / denom).clamp(0.0, 1.0));
               }
@@ -650,7 +869,7 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
           );
           links[0] = firstLink;
           completedCount = 1;
-          perPhotoBytes[0] = photos[0].bytes.length;
+          perPhotoBytes[0] = photos[0].effectiveByteLength;
           onPhotoProgress?.call(0, 1.0);
           onPhotoReady?.call(0, firstLink, provider.providerLabel, provider.ttlMinutes);
           emitProgress();
@@ -659,9 +878,9 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
 
         if (parallelStart < photos.length) {
           var nextIdx = parallelStart;
-          final workers = photos.length - parallelStart < _builtInMaxConcurrentUploads
+          final workers = photos.length - parallelStart < cappedConcurrency
               ? photos.length - parallelStart
-              : _builtInMaxConcurrentUploads;
+              : cappedConcurrency;
 
           Future<void> worker() async {
             while (true) {
@@ -676,10 +895,11 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
                   uploadUri: uploadUri,
                   photo: photos[idx],
                   index: idx,
+                  preferCellular: preferCellular,
                   cancelToken: cancelToken,
                   onPhotoBytesProgress: (sent) {
                     perPhotoBytes[idx] = sent;
-                    final denom = photos[idx].bytes.length;
+                    final denom = photos[idx].effectiveByteLength;
                     if (denom > 0) {
                       onPhotoProgress?.call(idx, (sent / denom).clamp(0.0, 1.0));
                     }
@@ -687,7 +907,7 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
                   },
                 );
                 links[idx] = link;
-                perPhotoBytes[idx] = photos[idx].bytes.length;
+                perPhotoBytes[idx] = photos[idx].effectiveByteLength;
                 completedCount++;
                 onPhotoProgress?.call(idx, 1.0);
                 onPhotoReady?.call(idx, link, provider.providerLabel, provider.ttlMinutes);
@@ -728,6 +948,8 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
     expiresAt: DateTime.now().add(Duration(minutes: provider.ttlMinutes)),
     photoLinks: List<GuestDropShareLink>.unmodifiable(finalLinks),
     providerLabel: provider.providerLabel,
+    providerName: provider.name,
+    viaProxyFallback: provider.isOverseasFallback,
   );
 }
 
@@ -741,93 +963,189 @@ class _FirstPhotoRaceWinner {
   final GuestDropShareLink firstLink;
 }
 
-Future<_FirstPhotoRaceWinner> _raceFirstPhotoAcrossProviders({
-  required List<BuiltInCloudProvider> racers,
+/// Tiered stall-based hedged race (Carbon §1.2):
+/// Always gives primary (`tmpfile.link`, direct image/jpeg) first priority at T=0ms.
+/// Launches hedge (`temp.sh`, mainland-direct HTML fallback) ONLY if primary stalls:
+///   1) Connect/TLS handshake takes > [connectHedgeDelay] (default 1.5s), OR
+///   2) Response headers after body flush take > [responseHedgeDelay] (default 2.0s), OR
+///   3) For small <=600KB photos, total time takes > [smallPhotoHedgeDelay] (default 2.4s), OR
+///   4) Primary throws an error immediately.
+Future<_FirstPhotoRaceWinner> _hedgedFirstPhotoAcrossProviders({
+  required BuiltInCloudProvider primary,
+  required BuiltInCloudProvider hedge,
   required GuestDropPhoto firstPhoto,
   required int totalPhotos,
   required int totalBytes,
   Future<String?> Function()? proxyLoader,
   CloudDropProgressCallback? onProgress,
   CloudDropCancelToken? cancelToken,
+  bool preferCellular = false,
+  Duration connectHedgeDelay = _defaultConnectHedgeDelay,
+  Duration responseHedgeDelay = _defaultResponseHedgeDelay,
+  Duration smallPhotoHedgeDelay = _defaultSmallPhotoHedgeDelay,
 }) {
   final completer = Completer<_FirstPhotoRaceWinner>();
-  final childTokens = <CloudDropCancelToken>[];
-  var remaining = racers.length;
-  var maxReportedSent = 0;
+  final primaryToken = CloudDropCancelToken();
+  final hedgeToken = CloudDropCancelToken();
+  if (cancelToken?.isCancelled == true) {
+    primaryToken.cancel();
+    hedgeToken.cancel();
+  }
 
-  void abortAllChildren() {
-    for (final t in childTokens) {
-      t.cancel();
+  var maxReportedSent = 0;
+  var hedgeStarted = false;
+  var activeRacers = 1;
+  Object? primaryError;
+  Timer? connectTimer;
+  Timer? responseTimer;
+  Timer? smallTotalTimer;
+
+  void cancelTimers() {
+    connectTimer?.cancel();
+    connectTimer = null;
+    responseTimer?.cancel();
+    responseTimer = null;
+    smallTotalTimer?.cancel();
+    smallTotalTimer = null;
+  }
+
+  void abortAll() {
+    cancelTimers();
+    primaryToken.cancel();
+    hedgeToken.cancel();
+  }
+
+  cancelToken?.addListener(abortAll);
+
+  void reportSent(int sent, String providerName) {
+    if (!completer.isCompleted && sent > maxReportedSent) {
+      maxReportedSent = sent;
+      onProgress?.call(
+        CloudDropUploadProgress(
+          completedPhotos: 0,
+          totalPhotos: totalPhotos,
+          uploadedBytes: sent,
+          totalBytes: totalBytes,
+          activeProviderName: providerName,
+        ),
+      );
     }
   }
 
-  cancelToken?.addListener(abortAllChildren);
-
-  for (var i = 0; i < racers.length; i++) {
-    final provider = racers[i];
-    final childToken = CloudDropCancelToken();
-    childTokens.add(childToken);
-    if (cancelToken?.isCancelled == true) {
-      childToken.cancel();
+  void startHedge() {
+    if (hedgeStarted || completer.isCompleted || cancelToken?.isCancelled == true) {
+      return;
     }
-
+    hedgeStarted = true;
+    activeRacers++;
     () async {
       try {
         final link = await _runWithProxyHandshakeFallback<GuestDropShareLink>(
           connectionTimeout: _builtInConnectTimeout,
           proxyLoader: proxyLoader,
-          cancelToken: childToken,
+          cancelToken: hedgeToken,
           action: (client) => _uploadSinglePhotoToProvider(
             client: client,
-            provider: provider,
-            uploadUri: Uri.parse(provider.uploadUrl),
+            provider: hedge,
+            uploadUri: Uri.parse(hedge.uploadUrl),
             photo: firstPhoto,
             index: 0,
-            cancelToken: childToken,
-            onPhotoBytesProgress: (sent) {
-              if (!completer.isCompleted && sent > maxReportedSent) {
-                maxReportedSent = sent;
-                onProgress?.call(
-                  CloudDropUploadProgress(
-                    completedPhotos: 0,
-                    totalPhotos: totalPhotos,
-                    uploadedBytes: sent,
-                    totalBytes: totalBytes,
-                    activeProviderName: provider.name,
-                  ),
-                );
-              }
-            },
+            preferCellular: preferCellular,
+            cancelToken: hedgeToken,
+            onPhotoBytesProgress: (sent) => reportSent(sent, hedge.name),
           ),
         );
         if (!completer.isCompleted) {
+          cancelTimers();
           completer.complete(
-            _FirstPhotoRaceWinner(provider: provider, firstLink: link),
+            _FirstPhotoRaceWinner(provider: hedge, firstLink: link),
           );
-          for (final other in childTokens) {
-            if (!identical(other, childToken)) {
-              other.cancel();
-            }
-          }
+          primaryToken.cancel();
         }
       } on Object catch (e) {
-        remaining--;
-        if (remaining == 0 && !completer.isCompleted) {
+        activeRacers--;
+        if (activeRacers <= 0 && !completer.isCompleted) {
+          cancelTimers();
           completer.completeError(
             cancelToken?.isCancelled == true
                 ? const CloudDropUploadException(
                     '已取消生成取图码',
                     reason: CloudDropFailureReason.cancelled,
                   )
-                : e,
+                : (primaryError ?? e),
           );
         }
       }
     }();
   }
 
+  // Trigger 1: connect/TLS stall
+  connectTimer = Timer(connectHedgeDelay, startHedge);
+  // Trigger 3: small 2K total stall ceiling
+  if (firstPhoto.effectiveByteLength <= _smallPhotoHedgeMaxBytes) {
+    smallTotalTimer = Timer(smallPhotoHedgeDelay, startHedge);
+  }
+
+  () async {
+    try {
+      final link = await _runWithProxyHandshakeFallback<GuestDropShareLink>(
+        connectionTimeout: _builtInConnectTimeout,
+        proxyLoader: proxyLoader,
+        cancelToken: primaryToken,
+        action: (client) => _uploadSinglePhotoToProvider(
+          client: client,
+          provider: primary,
+          uploadUri: Uri.parse(primary.uploadUrl),
+          photo: firstPhoto,
+          index: 0,
+          preferCellular: preferCellular,
+          cancelToken: primaryToken,
+          onPhaseChanged: (phase) {
+            if (phase == 'uploading') {
+              connectTimer?.cancel();
+              connectTimer = null;
+            } else if (phase == 'awaiting_response') {
+              connectTimer?.cancel();
+              connectTimer = null;
+              responseTimer ??= Timer(responseHedgeDelay, startHedge);
+            }
+          },
+          onPhotoBytesProgress: (sent) => reportSent(sent, primary.name),
+        ),
+      );
+      if (!completer.isCompleted) {
+        cancelTimers();
+        completer.complete(
+          _FirstPhotoRaceWinner(provider: primary, firstLink: link),
+        );
+        hedgeToken.cancel();
+      }
+    } on Object catch (e) {
+      primaryError = e;
+      activeRacers--;
+      if (!completer.isCompleted && cancelToken?.isCancelled != true) {
+        if (!hedgeStarted) {
+          cancelTimers();
+          startHedge();
+        } else if (activeRacers <= 0) {
+          cancelTimers();
+          completer.completeError(e);
+        }
+      } else if (!completer.isCompleted) {
+        cancelTimers();
+        completer.completeError(
+          const CloudDropUploadException(
+            '已取消生成取图码',
+            reason: CloudDropFailureReason.cancelled,
+          ),
+        );
+      }
+    }
+  }();
+
   return completer.future.whenComplete(() {
-    cancelToken?.removeListener(abortAllChildren);
+    cancelTimers();
+    cancelToken?.removeListener(abortAll);
   });
 }
 
@@ -838,6 +1156,11 @@ Future<CloudDropUploadResult> uploadViaBuiltInProviders(
   CloudDropProgressCallback? onProgress,
   CloudDropCancelToken? cancelToken,
   bool raceTopProviders = false,
+  bool preferCellular = false,
+  int maxConcurrentUploads = _builtInMaxConcurrentUploads,
+  Duration connectHedgeDelay = _defaultConnectHedgeDelay,
+  Duration responseHedgeDelay = _defaultResponseHedgeDelay,
+  Duration smallPhotoHedgeDelay = _defaultSmallPhotoHedgeDelay,
   void Function(int index, GuestDropShareLink link, String providerLabel, int ttlMinutes)? onPhotoReady,
   void Function(int index, double fraction)? onPhotoProgress,
   void Function(int index, CloudDropUploadException error)? onPhotoFailed,
@@ -847,12 +1170,10 @@ Future<CloudDropUploadResult> uploadViaBuiltInProviders(
   }
   _throwIfCancelled(cancelToken);
 
-  final totalBytes = photos.fold<int>(0, (sum, p) => sum + p.bytes.length);
+  final totalBytes =
+      photos.fold<int>(0, (sum, p) => sum + p.effectiveByteLength);
   Object? lastError;
 
-  // When racing default providers (and no sticky winner is cached yet),
-  // race the top 2 hosts concurrently for photo #1 so China-direct (tmpfile.link)
-  // and proxy/overseas (tmpfiles.org) each win in ~1-2s with zero 15s stalls.
   final stickyName = raceTopProviders ? _activeStickyProviderName() : null;
   var orderedProviders = List<BuiltInCloudProvider>.from(providers);
 
@@ -863,19 +1184,25 @@ Future<CloudDropUploadResult> uploadViaBuiltInProviders(
       orderedProviders.insert(0, winner);
     }
   } else if (raceTopProviders && orderedProviders.length >= 2) {
-    final topTwo = orderedProviders.sublist(0, 2);
+    final primary = orderedProviders[0];
+    final hedge = orderedProviders[1];
     final fallbacks = orderedProviders.sublist(2);
     try {
-      final raced = await _raceFirstPhotoAcrossProviders(
-        racers: topTwo,
+      final raced = await _hedgedFirstPhotoAcrossProviders(
+        primary: primary,
+        hedge: hedge,
         firstPhoto: photos.first,
         totalPhotos: photos.length,
         totalBytes: totalBytes,
         proxyLoader: proxyLoader,
         onProgress: onProgress,
         cancelToken: cancelToken,
+        preferCellular: preferCellular,
+        connectHedgeDelay: connectHedgeDelay,
+        responseHedgeDelay: responseHedgeDelay,
+        smallPhotoHedgeDelay: smallPhotoHedgeDelay,
       );
-      _rememberStickyProvider(raced.provider.name);
+      _rememberStickyProvider(raced.provider);
       onPhotoProgress?.call(0, 1.0);
       onPhotoReady?.call(
         0,
@@ -890,6 +1217,8 @@ Future<CloudDropUploadResult> uploadViaBuiltInProviders(
         proxyLoader: proxyLoader,
         onProgress: onProgress,
         cancelToken: cancelToken,
+        preferCellular: preferCellular,
+        maxConcurrentUploads: maxConcurrentUploads,
         onPhotoReady: onPhotoReady,
         onPhotoProgress: onPhotoProgress,
         onPhotoFailed: onPhotoFailed,
@@ -915,6 +1244,8 @@ Future<CloudDropUploadResult> uploadViaBuiltInProviders(
         photos: photos,
         proxyLoader: proxyLoader,
         cancelToken: cancelToken,
+        preferCellular: preferCellular,
+        maxConcurrentUploads: maxConcurrentUploads,
         onPhotoReady: (idx, link, label, ttl) {
           if (idx == 0) photo0Succeeded = true;
           onPhotoReady?.call(idx, link, label, ttl);
@@ -929,7 +1260,7 @@ Future<CloudDropUploadResult> uploadViaBuiltInProviders(
         },
       );
       if (raceTopProviders) {
-        _rememberStickyProvider(provider.name);
+        _rememberStickyProvider(provider);
       }
       return result;
     } on Object catch (e) {
@@ -938,8 +1269,6 @@ Future<CloudDropUploadResult> uploadViaBuiltInProviders(
         throw classified;
       }
       lastError = classified;
-      // Atomic batch guarantee: only switch to backup provider if photo #1
-      // failed before any photo in this batch succeeded.
       if (!photo0Succeeded && pIdx + 1 < orderedProviders.length) {
         if (raceTopProviders && _stickyProviderName == provider.name) {
           resetPreferredCloudProviderCache();
@@ -962,6 +1291,7 @@ Future<GuestDropShareLink> uploadSinglePhotoViaBuiltIn({
   List<BuiltInCloudProvider> providers = defaultBuiltInCloudProviders,
   Future<String?> Function()? proxyLoader,
   CloudDropCancelToken? cancelToken,
+  bool preferCellular = false,
 }) async {
   final sticky = preferredProviderName ?? _activeStickyProviderName();
   final ordered = List<BuiltInCloudProvider>.from(providers);
@@ -986,6 +1316,7 @@ Future<GuestDropShareLink> uploadSinglePhotoViaBuiltIn({
           uploadUri: Uri.parse(provider.uploadUrl),
           photo: photo,
           index: index,
+          preferCellular: preferCellular,
           cancelToken: cancelToken,
         ),
       );

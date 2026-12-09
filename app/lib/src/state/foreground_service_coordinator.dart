@@ -198,7 +198,8 @@ class ForegroundServiceCoordinator {
     if (cam.isConnected && !cam.isLocalFileSession) {
       _stopGuestDropTicker();
       _ensureNotificationPermission();
-      final isWifi = cam.connectionKind == CameraConnectionKind.wifiPtpIp;
+      final isWifi = cam.connectionKind == CameraConnectionKind.wifiPtpIp ||
+          cam.connectionKind == CameraConnectionKind.wifiHttp;
       final title = '已连接 $cleanModel · 待命中';
       final text = isWifi
           ? '手机 Wi-Fi 正连着相机，上网暂时走移动数据'
@@ -231,8 +232,14 @@ class ForegroundServiceCoordinator {
     if (gd.hasActiveSession && gd.activeSessionMode == GuestDropMode.lanHotspot) {
       _ensureNotificationPermission();
       _ensureGuestDropTicker();
-      final title = '送图进行中 · 已保存 ${gd.totalDownloadCount} 次';
-      final text = '离线热点直传 · ${gd.formattedRemainingCountdown} 后失效';
+      final exp = gd.expiresAt;
+      final expiryClock = exp != null
+          ? '${exp.hour.toString().padLeft(2, '0')}:${exp.minute.toString().padLeft(2, '0')}'
+          : gd.formattedRemainingCountdown;
+      final title = '送图进行中';
+      final text = gd.isUsingLocalOnlyHotspot
+          ? '临时热点 · 已保存 ${gd.totalDownloadCount} 次 · $expiryClock 后失效'
+          : '离线热点 · 已保存 ${gd.totalDownloadCount} 次 · $expiryClock 后失效';
       final sig = 'guest_drop|$title|$text';
       if (_lastSentMode != 'guest_drop' || _lastSentSignature != sig) {
         _lastSentMode = 'guest_drop';
