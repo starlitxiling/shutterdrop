@@ -361,8 +361,9 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(360, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    final session = _FakeControllableSession();
-    final cam = CameraSessionController(simulatorStarter: (_) async => session);
+    final cam = CameraSessionController(
+      simulatorStarter: (_) async => _FakeControllableSession(),
+    );
     final ble = BleGpsController();
     final filters = FilterLibraryController();
     final gd = GuestDropController(
@@ -414,12 +415,23 @@ void main() {
 
     expect(find.byType(GuestDropScreen), findsOneWidget);
     expect(find.byKey(const Key('card_qr_photo_paper')), findsOneWidget);
+    // In v0.5.2, unconfigured manual hotspot starts on Step 1 guidance -> tapping
+    // `对方已连上热点 → 显示取图码` reveals Step 2 Pickup QR cleanly.
+    if (find.byKey(const Key('guest_drop_qr_view')).evaluate().isEmpty) {
+      await tester.tap(find.byKey(const Key('btn_toggle_wifi_qr')));
+      await tester.pumpAndSettle();
+    }
     expect(find.byKey(const Key('guest_drop_qr_view')), findsOneWidget);
     expect(find.byKey(const Key('guest_drop_film_strip')), findsOneWidget);
     expect(find.byKey(const Key('txt_guest_drop_status_line')), findsOneWidget);
 
-    // Close GuestDropScreen (in Hotspot mode `✕` ends session cleanly)
+    // Close GuestDropScreen (in Hotspot mode `✕` ends session & shows reconnect SnackBar)
     await tester.tap(find.byKey(const Key('btn_guest_drop_close')));
+    await tester.pumpAndSettle();
+    expect(find.text('已结束送图，临时热点已关闭'), findsOneWidget);
+
+    // Reconnect camera Wi-Fi after hotspot teardown, then verify Single Preview 2-button dock
+    await cam.connectBrandSimulator(CameraBrand.nikon);
     await tester.pumpAndSettle();
 
     // 2. Single Preview shows 2-button dock (`存原片` / `成片 ···`) -> 成片去向 sheet has 分享到… & 扫码送给路人

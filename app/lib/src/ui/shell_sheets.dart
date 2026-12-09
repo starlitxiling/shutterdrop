@@ -348,7 +348,7 @@ class _ShellSettingsSheetState extends State<ShellSettingsSheet> {
                                       'row_settings_guest_drop_advanced'),
                                   icon: Icons.tune_rounded,
                                   title: '送图高级设置',
-                                  subtitle: '热点名称 · 自建中转 · 默认发 RAW',
+                                  subtitle: '默认画质 · 热点有效期 · 自建中转',
                                   onTap: () =>
                                       GuestDropAdvancedSettingsSheet.show(
                                     context,

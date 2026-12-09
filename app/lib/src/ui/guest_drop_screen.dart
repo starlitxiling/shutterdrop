@@ -48,7 +48,7 @@ class GuestDropScreen extends StatefulWidget {
 }
 
 class _GuestDropScreenState extends State<GuestDropScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const _tabularStyle = [FontFeature.tabularFigures()];
 
   late final AnimationController _shimmerController;
@@ -59,10 +59,12 @@ class _GuestDropScreenState extends State<GuestDropScreen>
   bool _wasReady = false;
   bool _qrVisible = false;
   bool _isExiting = false;
+  bool _waitingReturnFromHotspotSettings = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final gd = widget.guestDropController;
     _seededItems = List<CameraMediaItem>.from(
       widget.initialItems ?? const <CameraMediaItem>[],
@@ -165,7 +167,23 @@ class _GuestDropScreenState extends State<GuestDropScreen>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        _waitingReturnFromHotspotSettings &&
+        mounted) {
+      _waitingReturnFromHotspotSettings = false;
+      final gd = widget.guestDropController;
+      if (!gd.hasActiveSession && gd.hasPendingFallbackPhotos) {
+        unawaited(gd.resumeManualHotspotFromCachedPhotos());
+      } else if (!gd.hasActiveSession && _resolveChosenItems().isNotEmpty) {
+        unawaited(_launchFromAlbum());
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.guestDropController.removeListener(_syncEffects);
     _slowUploadTimer?.cancel();
     _shimmerController.dispose();
@@ -223,12 +241,24 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       }
       return;
     }
-    if (gd.hasActiveSession &&
-        gd.activeSessionMode == GuestDropMode.lanHotspot) {
+    final wasActiveLan = gd.hasActiveSession &&
+        gd.activeSessionMode == GuestDropMode.lanHotspot;
+    final hadCameraBeforeHotspot = gd.wasCameraConnectedBeforeHotspot;
+    if (wasActiveLan) {
       await gd.destroySession();
     }
     if (mounted && nav.canPop()) {
+      final parentCtx = nav.context;
       nav.pop();
+      if (wasActiveLan && parentCtx.mounted) {
+        showWildlightSnackBar(
+          parentCtx,
+          '已结束送图，临时热点已关闭',
+          actionLabel: hadCameraBeforeHotspot ? '重新连接相机' : null,
+          onAction: hadCameraBeforeHotspot ? widget.onGoConnect : null,
+          bottomMargin: 24,
+        );
+      }
     } else {
       _isExiting = false;
     }
@@ -238,13 +268,14 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     final gd = widget.guestDropController;
     final flt = widget.filterController;
     final cam = widget.cameraController;
+    final chosenItems = _resolveChosenItems();
 
     final startMode = gd.mode;
     final startPresetId = flt.activePreset.id;
     final startIntensity = flt.intensity;
     final startWatermark = gd.watermarkStyle;
     final startIncludeCard = gd.effectiveIncludeCard;
-    final startSendRaw = gd.effectiveSendOriginalRaw;
+    final startQuality = gd.effectiveQuality;
     final startTtl = gd.ttlMinutes;
 
     await showModalBottomSheet<void>(
@@ -415,40 +446,156 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                             onChanged: gd.photographerCard.isConfigured
                                 ? (v) => gd.setSessionOverrides(
                                       includeCard: v,
-                                      sendOriginalRaw: gd.effectiveSendOriginalRaw,
                                     )
                                 : null,
                           ),
                           Divider(height: 1, indent: 56, color: sc.border),
-                          SwitchListTile(
-                            key: const Key('switch_send_original_raw'),
-                            secondary: Icon(
-                              Icons.raw_on_rounded,
-                              color: sc.accent,
-                              size: 20,
-                            ),
-                            title: Text(
-                              '本次发送 RAW',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                                color: sc.textPrimary,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '原文件体积大，出码时间会明显增加',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: sc.textSecondary,
-                              ),
-                            ),
-                            value: gd.effectiveSendOriginalRaw,
-                            activeThumbColor: Colors.white,
-                            activeTrackColor: activeTrack,
-                            onChanged: (v) => gd.setSessionOverrides(
-                              includeCard: gd.effectiveIncludeCard,
-                              sendOriginalRaw: v,
-                            ),
+                          Builder(
+                            builder: (qCtx) {
+                              final isLan =
+                                  gd.mode == GuestDropMode.lanHotspot;
+                              final q = gd.effectiveQuality;
+                              final over5gLimit = !isLan &&
+                                  q == GuestDropQuality.original &&
+                                  GuestDropController.exceeds5gOriginalLimit(
+                                    chosenItems,
+                                  );
+                              final subtitleText = over5gLimit
+                                  ? GuestDropController.format5gOverLimitMessage(
+                                      chosenItems,
+                                    )
+                                  : (isLan
+                                      ? (q == GuestDropQuality.original
+                                          ? '相机原文件 · 无大小限制'
+                                          : '原尺寸 JPEG · 局域网直传不压缩 · 速度取决于距离')
+                                      : switch (q) {
+                                          GuestDropQuality.fast2k =>
+                                            '长边 2048 px · 约 0.4 MB/张 · 2–5 秒出码 · 发朋友圈足够',
+                                          GuestDropQuality.hd4k =>
+                                            '长边 4096 px · 约 2–4 MB/张 · 5–15 秒出码 · 可放大裁切',
+                                          GuestDropQuality.original =>
+                                            '相机原文件（NEF / ARW / CR3…）· 5G 单次上限 60 MB',
+                                        });
+                              return Padding(
+                                key: const Key('row_session_quality'),
+                                padding:
+                                    const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    Text(
+                                      '本次画质',
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                        color: sc.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    GuestDropQualitySegmentedBar(
+                                      selected: q,
+                                      isLanMode: isLan,
+                                      onSelected: (nextQ) =>
+                                          gd.setSessionOverrides(
+                                        quality: nextQ,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        if (over5gLimit) ...[
+                                          Padding(
+                                            padding:
+                                                const EdgeInsets.only(top: 1),
+                                            child: Icon(
+                                              Icons.warning_amber_rounded,
+                                              size: 14,
+                                              color: sc.accent,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 5),
+                                        ],
+                                        Expanded(
+                                          child: Text(
+                                            subtitleText,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              height: 1.4,
+                                              color: over5gLimit
+                                                  ? sc.accent
+                                                  : sc.textSecondary,
+                                              fontWeight: over5gLimit
+                                                  ? FontWeight.w600
+                                                  : FontWeight.w400,
+                                              fontFeatures: _tabularStyle,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (over5gLimit) ...[
+                                      const SizedBox(height: 6),
+                                      Row(
+                                        children: [
+                                          TextButton(
+                                            key: const Key(
+                                              'btn_over_limit_use_hotspot',
+                                            ),
+                                            onPressed: () {
+                                              gd.setMode(
+                                                GuestDropMode.lanHotspot,
+                                              );
+                                            },
+                                            style: TextButton.styleFrom(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 8,
+                                                vertical: 2,
+                                              ),
+                                              minimumSize: Size.zero,
+                                              tapTargetSize:
+                                                  MaterialTapTargetSize
+                                                      .shrinkWrap,
+                                            ),
+                                            child: const Text('改用离线热点'),
+                                          ),
+                                          Text(
+                                            '·',
+                                            style:
+                                                TextStyle(color: sc.textMuted),
+                                          ),
+                                          TextButton(
+                                            key: const Key(
+                                              'btn_over_limit_use_hd4k',
+                                            ),
+                                            onPressed: () {
+                                              gd.setSessionOverrides(
+                                                quality: GuestDropQuality.hd4k,
+                                              );
+                                            },
+                                            style: TextButton.styleFrom(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 8,
+                                                vertical: 2,
+                                              ),
+                                              minimumSize: Size.zero,
+                                              tapTargetSize:
+                                                  MaterialTapTargetSize
+                                                      .shrinkWrap,
+                                            ),
+                                            child: const Text('改为高清 4K'),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              );
+                            },
                           ),
                           if (gd.mode == GuestDropMode.lanHotspot) ...[
                             Divider(height: 1, indent: 56, color: sc.border),
@@ -499,7 +646,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
         (flt.intensity - startIntensity).abs() > 0.01 ||
         gd.watermarkStyle != startWatermark ||
         gd.effectiveIncludeCard != startIncludeCard ||
-        gd.effectiveSendOriginalRaw != startSendRaw ||
+        gd.effectiveQuality != startQuality ||
         (gd.mode == GuestDropMode.lanHotspot && gd.ttlMinutes != startTtl);
 
     if (changed && _resolveChosenItems().isNotEmpty && cam.isConnected) {
@@ -772,12 +919,42 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                       _buildQrPhotoPaperCard(
                         c: c,
                         gd: gd,
+                        chosenItems: chosenItems,
                         filterDesc: filterDesc,
                         photoCount: photoCount,
                         isLanMode: isLanMode,
                       ),
 
-                      // Honest 5G card visibility caption (Opus §4.3)
+                      // VPN proxy fallback non-blocking amber warning (Carbon §1.2)
+                      if (gd.hasActiveSession &&
+                          !isLanMode &&
+                          gd.viaProxyFallbackWarning) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.accentSoft,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: c.accent.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Text(
+                            '当前通过代理线路生成，未开启代理的路人可能无法打开，建议切离线热点',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: c.accent,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+
+                      // Honest 5G card visibility / original EXIF caption (Opus §4.3 + Carbon §2.2)
                       if (gd.isBuiltInCloudRelay &&
                           gd.effectivePhotographerCard.hasVisibleContent) ...[
                         const SizedBox(height: 10),
@@ -793,24 +970,32 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                           ),
                         ),
                       ],
+                      if (!isLanMode &&
+                          gd.effectiveQuality == GuestDropQuality.original) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          '原片按原始字节直传，包含机身记录的完整 EXIF / GPS 信息',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: c.isDark ? c.textSecondary : c.textMuted,
+                          ),
+                        ),
+                      ],
 
-                      // Hotspot Step 1 -> Step 2 manual override ghost button (Opus §5.2)
+                      // Hotspot Step 1 -> Step 2 prominent button (Opus §2.1 + Carbon §5.2)
                       if (gd.hasActiveSession &&
                           isLanMode &&
                           gd.showWifiQr) ...[
-                        const SizedBox(height: 10),
-                        Center(
-                          child: OutlinedButton(
-                            key: const Key('btn_toggle_wifi_qr'),
-                            onPressed: () => gd.setShowWifiQr(false),
-                            style: OutlinedButton.styleFrom(
-                              minimumSize: const Size(0, 38),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                            ),
-                            child: const Text('对方已连上 → 显示取图码'),
-                          ),
+                        const SizedBox(height: 12),
+                        WildlightGradientButton(
+                          key: const Key('btn_toggle_wifi_qr'),
+                          label: '对方已连上热点 → 显示取图码',
+                          tone: c.isDark
+                              ? WildlightButtonTone.ember
+                              : WildlightButtonTone.moss,
+                          height: 46,
+                          onPressed: () => gd.setShowWifiQr(false),
                         ),
                       ],
 
@@ -844,6 +1029,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
   Widget _buildQrPhotoPaperCard({
     required ShutterDropPalette c,
     required GuestDropController gd,
+    required List<CameraMediaItem> chosenItems,
     required String filterDesc,
     required int photoCount,
     required bool isLanMode,
@@ -852,15 +1038,31 @@ class _GuestDropScreenState extends State<GuestDropScreen>
         c.isDark ? const Color(0xFFF3EDE0) : const Color(0xFFFFFDF8);
     final payload = gd.activeQrPayload ?? '';
     final isReady = gd.hasActiveSession && payload.isNotEmpty;
-    final isBusyBeforeReady = gd.isBusy && !isReady;
+    final needsHotspotPermission =
+        gd.stage == GuestDropStage.needsHotspotPermission;
+    final isOpeningHotspot = gd.stage == GuestDropStage.openingHotspot;
+    final isBusyBeforeReady = (gd.isBusy || isOpeningHotspot) && !isReady;
     final isExpired = gd.isSessionExpired;
-    final hasError = gd.lastError != null && !isReady && !isBusyBeforeReady;
+    final hasError = gd.lastError != null &&
+        !isReady &&
+        !isBusyBeforeReady &&
+        !needsHotspotPermission;
+    final isLanManualNoSsid = isReady &&
+        isLanMode &&
+        gd.showWifiQr &&
+        gd.displayHotspotSsid.isEmpty;
 
     final String topHeadline;
-    if (isBusyBeforeReady) {
+    if (needsHotspotPermission) {
+      topHeadline = '需要授权开启临时热点';
+    } else if (isOpeningHotspot) {
+      topHeadline = '正在开启临时热点…';
+    } else if (isBusyBeforeReady) {
       if (gd.stage == GuestDropStage.preparing) {
         topHeadline = gd.preparingTotal > 0
-            ? '正在优化图片 ${gd.preparingIndex}/${gd.preparingTotal}'
+            ? (isLanMode
+                ? '正在准备照片 ${gd.preparingIndex}/${gd.preparingTotal}'
+                : '正在优化图片 ${gd.preparingIndex}/${gd.preparingTotal}')
             : '正在准备照片…';
       } else if (gd.stage == GuestDropStage.switchingNetwork) {
         topHeadline = '正在借用 5G 网络…';
@@ -875,19 +1077,43 @@ class _GuestDropScreenState extends State<GuestDropScreen>
         topHeadline = '正在上传$sz · $pct%';
       }
     } else if (isReady) {
-      topHeadline = isLanMode && gd.showWifiQr
-          ? '第 1 步 · 请对方扫码连热点'
-          : '请对方扫码保存';
+      if (isLanMode && gd.showWifiQr) {
+        topHeadline = isLanManualNoSsid
+            ? '第 1 步 · 请对方连接你的热点'
+            : '第 1 步 · 请对方扫码连热点';
+      } else if (isLanMode) {
+        topHeadline = '第 2 步 · 扫码取图';
+      } else {
+        topHeadline = '请对方扫码保存';
+      }
     } else if (isExpired) {
       topHeadline = '链接已失效';
     } else if (hasError) {
-      topHeadline = '出码失败';
+      if (gd.isOver5gOriginalLimitError) {
+        topHeadline = '原片超过 5G 上限';
+      } else if (gd.hotspotFallbackReason != null) {
+        topHeadline = '系统未允许自动开热点';
+      } else {
+        topHeadline = '出码失败';
+      }
     } else {
       topHeadline = photoCount > 0 ? '已备好 $photoCount 张照片' : '请先在相册选片';
     }
 
-    final rightTop =
-        '$photoCount 张 · ${gd.effectiveSendOriginalRaw ? "RAW 原片" : "高清直出"}';
+    String? singleExt;
+    if (photoCount == 1) {
+      final fname = gd.activePhotos.isNotEmpty
+          ? gd.activePhotos.first.filename
+          : (chosenItems.isNotEmpty ? chosenItems.first.filename : '');
+      final dot = fname.lastIndexOf('.');
+      if (dot >= 0 && dot + 1 < fname.length) {
+        singleExt = fname.substring(dot + 1);
+      }
+    }
+    final rightTop = gd.formatQualityBadge(
+      photoCount,
+      singleFileExt: singleExt,
+    );
     final rightBottom = '$filterDesc · ${gd.watermarkStyle.label}';
 
     return Center(
@@ -980,8 +1206,141 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                 child: LayoutBuilder(
                   builder: (context, constraints) {
                     final qrSide = math.min(constraints.maxWidth, 240.0);
+                    if (needsHotspotPermission) {
+                      return Container(
+                        key: const Key('card_hotspot_permission_prompt'),
+                        width: qrSide,
+                        height: qrSide,
+                        padding: const EdgeInsets.all(18),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFFEAE3D5)),
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.wifi_tethering_rounded,
+                              size: 36,
+                              color: c.accent,
+                            ),
+                            const SizedBox(height: 12),
+                            const Text(
+                              '需要授权「附近设备」\n以开启临时热点',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                height: 1.45,
+                                color: Color(0xFF1F1E1C),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            WildlightGradientButton(
+                              key: const Key('btn_grant_hotspot_permission'),
+                              label: '去授权',
+                              tone: c.isDark
+                                  ? WildlightButtonTone.ember
+                                  : WildlightButtonTone.moss,
+                              height: 40,
+                              onPressed: () =>
+                                  gd.requestHotspotPermissionAndResume(),
+                            ),
+                          ],
+                        ),
+                      );
+                    }
+                    if (isOpeningHotspot) {
+                      return Container(
+                        key: const Key('card_hotspot_opening'),
+                        width: qrSide,
+                        height: qrSide,
+                        padding: const EdgeInsets.all(18),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFFEAE3D5)),
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.wifi_tethering_rounded,
+                              size: 38,
+                              color: c.accent,
+                            ),
+                            const SizedBox(height: 12),
+                            SizedBox(
+                              width: 24,
+                              height: 24,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.4,
+                                valueColor:
+                                    AlwaysStoppedAnimation<Color>(c.accent),
+                              ),
+                            ),
+                            if (gd.wasCameraConnectedBeforeHotspot) ...[
+                              const SizedBox(height: 12),
+                              const Text(
+                                '会暂时断开相机 Wi-Fi，照片已在手机上',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: Color(0xFF6B655D),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    }
                     if (isBusyBeforeReady) {
                       return _buildQrLoadingSkeleton(c, gd, qrSide);
+                    }
+                    if (isLanManualNoSsid) {
+                      return Container(
+                        key: const Key('card_hotspot_manual_no_ssid'),
+                        width: qrSide,
+                        height: qrSide,
+                        padding: const EdgeInsets.all(18),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFFEAE3D5)),
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.wifi_rounded,
+                              size: 36,
+                              color: c.accent,
+                            ),
+                            const SizedBox(height: 10),
+                            const Text(
+                              '请对方在 Wi-Fi 列表连接你的个人热点，再点击下方按钮显示取图码',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                height: 1.45,
+                                color: Color(0xFF1F1E1C),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            TextButton(
+                              onPressed: () {
+                                GuestDropAdvancedSettingsSheet.show(
+                                  context,
+                                  guestDropController: gd,
+                                );
+                              },
+                              child: const Text('填写热点名称以生成连接码 ›'),
+                            ),
+                          ],
+                        ),
+                      );
                     }
                     if (isReady) {
                       return GestureDetector(
@@ -1071,7 +1430,11 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                             ),
                             const SizedBox(height: 10),
                             Text(
-                              gd.lastError!,
+                              gd.hotspotFallbackReason != null
+                                  ? (gd.lohsNeedsLocationService
+                                      ? '请开启定位并手动打开个人热点后返回，或改用 5G'
+                                      : '请手动开启个人热点后返回\n或改用 5G 快传')
+                                  : gd.lastError!,
                               textAlign: TextAlign.center,
                               maxLines: 5,
                               overflow: TextOverflow.ellipsis,
@@ -1090,6 +1453,75 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                   },
                 ),
               ),
+
+              // Hotspot Step 1 plain-text credentials & System Camera guidance (Opus §2.1 + Carbon §5.2)
+              if (isReady && isLanMode && gd.showWifiQr && !isLanManualNoSsid) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0x0D1A1A1A),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        '网络  ${gd.displayHotspotSsid}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'monospace',
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF1F1E1C),
+                          fontFeatures: _tabularStyle,
+                        ),
+                      ),
+                      if (gd.displayHotspotPassword.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '密码  ${gd.displayHotspotPassword}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontFamily: 'monospace',
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF1F1E1C),
+                            fontFeatures: _tabularStyle,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 5),
+                      const Text(
+                        '请用手机自带【相机】扫码（勿用微信）；提示无互联网请点【继续使用无线局域网】',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          height: 1.35,
+                          color: Color(0xFF5A554E),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      const Text(
+                        '不联网的临时热点，只用来取图，不消耗你的流量',
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: Color(0xFF7B746B),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ] else if (isReady && isLanMode && !gd.showWifiQr) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  '请让对方用手机自带【相机】扫码（勿用微信扫一扫）',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: Color(0xFF5A554E),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
 
               const SizedBox(height: 10),
               // Reusable 56dp Photographer Signature Strip
@@ -1393,7 +1825,25 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       );
     }
 
+    if (gd.stage == GuestDropStage.needsHotspotPermission) {
+      return OutlinedButton(
+        key: const Key('btn_fallback_5g'),
+        onPressed: () {
+          gd.setMode(GuestDropMode.cloudRelay);
+          unawaited(_launchFromAlbum());
+        },
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(0, 46),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(13),
+          ),
+        ),
+        child: const Text('暂不授权，改用 5G 快传'),
+      );
+    }
+
     if (gd.hasActiveSession) {
+      final isLanStep1 = isLanMode && gd.showWifiQr;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1413,13 +1863,25 @@ class _GuestDropScreenState extends State<GuestDropScreen>
               ),
               const SizedBox(width: 10),
               Expanded(
-                child: WildlightGradientButton(
-                  key: const Key('btn_finish_guest_drop'),
-                  label: isLanMode ? '结束送图' : '完成',
-                  tone: primaryTone,
-                  height: 46,
-                  onPressed: _handleExitOrFinish,
-                ),
+                child: isLanStep1
+                    ? OutlinedButton(
+                        key: const Key('btn_finish_guest_drop'),
+                        onPressed: _handleExitOrFinish,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 46),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(13),
+                          ),
+                        ),
+                        child: const Text('结束送图'),
+                      )
+                    : WildlightGradientButton(
+                        key: const Key('btn_finish_guest_drop'),
+                        label: isLanMode ? '结束送图' : '完成',
+                        tone: primaryTone,
+                        height: 46,
+                        onPressed: _handleExitOrFinish,
+                      ),
               ),
             ],
           ),
@@ -1450,6 +1912,80 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     }
 
     if (gd.lastError != null) {
+      // 1. 5G original over 60 MB limit -> Opus §1 (`改用离线热点` + `改为高清 4K`)
+      if (gd.isOver5gOriginalLimitError) {
+        return Row(
+          children: [
+            Expanded(
+              child: WildlightGradientButton(
+                key: const Key('btn_fallback_hotspot'),
+                label: '改用离线热点',
+                tone: primaryTone,
+                height: 46,
+                onPressed: () {
+                  gd.setMode(GuestDropMode.lanHotspot);
+                  unawaited(_launchFromAlbum());
+                },
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton(
+                key: const Key('btn_error_switch_hd4k'),
+                onPressed: () {
+                  gd.setSessionOverrides(quality: GuestDropQuality.hd4k);
+                  unawaited(_launchFromAlbum());
+                },
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 46),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                ),
+                child: const Text('改为高清 4K'),
+              ),
+            ),
+          ],
+        );
+      }
+
+      // 2. LocalOnlyHotspot rejected / timed out -> Opus §2.2 (`打开热点设置` + `改用 5G 快传`)
+      if (gd.hotspotFallbackReason != null) {
+        return Row(
+          children: [
+            Expanded(
+              child: WildlightGradientButton(
+                key: const Key('btn_open_hotspot_settings'),
+                label: '打开热点设置',
+                tone: primaryTone,
+                height: 46,
+                onPressed: () {
+                  _waitingReturnFromHotspotSettings = true;
+                  unawaited(gd.openHotspotSettings());
+                },
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton(
+                key: const Key('btn_fallback_5g'),
+                onPressed: () {
+                  gd.setMode(GuestDropMode.cloudRelay);
+                  unawaited(_launchFromAlbum());
+                },
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 46),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                ),
+                child: const Text('改用 5G 快传'),
+              ),
+            ),
+          ],
+        );
+      }
+
       final isNoCellular =
           gd.lastFailureReason == CloudDropFailureReason.noCellularOrInternet;
       final isVpnBlocked =
@@ -1476,7 +2012,10 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                 child: isLanMode
                     ? OutlinedButton(
                         key: const Key('btn_open_hotspot_settings'),
-                        onPressed: gd.openHotspotSettings,
+                        onPressed: () {
+                          _waitingReturnFromHotspotSettings = true;
+                          unawaited(gd.openHotspotSettings());
+                        },
                         style: OutlinedButton.styleFrom(
                           minimumSize: const Size(0, 46),
                           shape: RoundedRectangleBorder(
@@ -1490,7 +2029,9 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                         onPressed: () {
                           if (isNoCellular) {
                             unawaited(
-                              gd.disconnectCameraWifiAndSwitchToHotspot(),
+                              gd.disconnectCameraWifiAndSwitchToHotspot(
+                                cam: cam,
+                              ),
                             );
                           } else {
                             gd.setMode(GuestDropMode.lanHotspot);

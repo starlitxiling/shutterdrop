@@ -296,6 +296,7 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
         borderRadius: widget.borderRadius,
         child: Image.memory(
           widget.imageBytes,
+          width: double.infinity,
           fit: widget.fit,
           gaplessPlayback: true,
         ),
@@ -317,6 +318,7 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
           : null;
       Widget img = Image.memory(
         widget.imageBytes,
+        width: double.infinity,
         fit: widget.fit,
         gaplessPlayback: true,
       );
@@ -341,16 +343,18 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
     return ClipRRect(
       borderRadius: widget.borderRadius,
       child: Stack(
-        alignment: Alignment.topRight,
+        alignment: Alignment.center,
         children: [
           Image.memory(
             displayBytes,
+            width: double.infinity,
             fit: widget.fit,
             gaplessPlayback: true,
           ),
           if (_isRenderingLut)
-            Padding(
-              padding: const EdgeInsets.all(8),
+            Positioned(
+              top: 8,
+              right: 8,
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                 decoration: BoxDecoration(

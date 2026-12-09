@@ -1276,14 +1276,12 @@ class _EmulsionPresetChip extends StatelessWidget {
                     ),
                   ),
                   Container(
-                    height: 5,
+                    height: 4,
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
                         colors: [
-                          swatch,
-                          c.isDark
-                              ? const Color(0xFFE3E3D8)
-                              : const Color(0xFF20241D),
+                          Color.lerp(swatch, Colors.black, 0.18)!,
+                          Color.lerp(swatch, Colors.black, 0.48)!,
                         ],
                       ),
                     ),

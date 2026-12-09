@@ -17,6 +17,7 @@ import 'package:shutterdrop_app/src/theme/shutterdrop_theme.dart';
 import 'package:shutterdrop_app/src/ui/connect_screen.dart';
 import 'package:shutterdrop_app/src/ui/guest_drop_screen.dart';
 import 'package:shutterdrop_app/src/ui/media_preview_dialog.dart';
+import 'package:shutterdrop_app/src/ui/photographer_card_sheets.dart';
 import 'package:shutterdrop_app/src/ui/shell_sheets.dart';
 import 'package:shutterdrop_app/src/ui/shutterdrop_shell.dart';
 
@@ -526,6 +527,104 @@ void main() {
       expect(find.text('GUEST DROP · 送给路人'), findsOneWidget);
       expect(find.text('设置摄影师名片'), findsOneWidget);
       expect(find.byKey(const Key('row_settings_guest_drop_advanced')), findsOneWidget);
+    });
+
+    testWidgets('8. v0.5.2 GuestDropAdvancedSettingsSheet shows 3-tier 默认画质 & collapsible backup hotspot', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      final gd = GuestDropController();
+      addTearDown(gd.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildShutterDropTheme(),
+          home: Scaffold(
+            body: GuestDropAdvancedSettingsSheet(guestDropController: gd),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Default 3-tier segmented bar replaces old boolean RAW switch
+      expect(find.text('默认画质'), findsOneWidget);
+      expect(find.text('极速 2K'), findsOneWidget);
+      expect(find.text('高清 4K'), findsOneWidget);
+      expect(find.text('原片'), findsOneWidget);
+      expect(find.byKey(const Key('switch_default_send_raw')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('quality_hd4k')));
+      await tester.pumpAndSettle();
+      expect(gd.defaultQuality, GuestDropQuality.hd4k);
+
+      // Manual hotspot inputs start collapsed under `备用：手动热点信息`
+      expect(find.text('备用：手动热点信息'), findsOneWidget);
+      expect(find.byKey(const Key('input_manual_hotspot_ssid')), findsNothing);
+      final backupRow = find.byKey(const Key('row_backup_manual_hotspot'));
+      await tester.ensureVisible(backupRow);
+      await tester.pumpAndSettle();
+      await tester.tap(backupRow);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('input_manual_hotspot_ssid')), findsOneWidget);
+    });
+
+    testWidgets('9. v0.5.2 GuestDrop 5G over-60MB original guard shows inline warning and quick-switch CTAs', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      final bigRawItems = List<CameraMediaItem>.generate(
+        3,
+        (i) => CameraMediaItem(
+          id: 'raw$i',
+          storageId: 'slot1',
+          storageLabel: 'SD 卡 1',
+          filename: 'DSC_900$i.NEF',
+          mediaKind: MediaKind.raw,
+          formatTag: 'NEF',
+          sizeBytes: 30 * 1024 * 1024, // 90 MB total > 60 MB limit
+          captureDate: DateTime(2026, 12, 9, 12, i),
+        ),
+      );
+      final cam = CameraSessionController(
+        simulatorStarter: (_) async => _TestCameraSession(photoCount: 2),
+      );
+      final flt = FilterLibraryController();
+      final gd = GuestDropController();
+      addTearDown(() {
+        cam.dispose();
+        flt.dispose();
+        gd.dispose();
+      });
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildShutterDropTheme(),
+          home: GuestDropScreen(
+            cameraController: cam,
+            filterController: flt,
+            guestDropController: gd,
+            initialItems: bigRawItems,
+            autoStart: false,
+            onGoConnect: () {},
+            onGoGallery: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open `本次送图` sheet and choose `原片` -> shows 60 MB warning + quick switches
+      await tester.tap(find.byKey(const Key('btn_appbar_filter_tune')));
+      await tester.pumpAndSettle();
+      expect(find.text('本次画质'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('quality_original')));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('超过 5G 单次 60 MB 上限'), findsOneWidget);
+      expect(find.byKey(const Key('btn_over_limit_use_hotspot')), findsOneWidget);
+      expect(find.byKey(const Key('btn_over_limit_use_hd4k')), findsOneWidget);
+
+      // Tapping `改为高清 4K` immediately clears warning
+      await tester.tap(find.byKey(const Key('btn_over_limit_use_hd4k')));
+      await tester.pumpAndSettle();
+      expect(gd.effectiveQuality, GuestDropQuality.hd4k);
+      expect(find.textContaining('超过 5G 单次 60 MB 上限'), findsNothing);
     });
   });
 }

@@ -418,6 +418,7 @@ class _GuestDropAdvancedSettingsSheetState
   late final TextEditingController _passwordController;
   late final TextEditingController _relayUrlController;
   bool _obscurePassword = true;
+  bool _manualHotspotExpanded = false;
   String? _relayUrlError;
 
   @override
@@ -427,6 +428,7 @@ class _GuestDropAdvancedSettingsSheetState
     _ssidController = TextEditingController(text: gd.hotspotSsid);
     _passwordController = TextEditingController(text: gd.hotspotPassword);
     _relayUrlController = TextEditingController(text: gd.cloudRelayUrl);
+    _manualHotspotExpanded = gd.isLohsMarkedUnsupported;
   }
 
   @override
@@ -480,8 +482,20 @@ class _GuestDropAdvancedSettingsSheetState
       animation: gd,
       builder: (context, _) {
         final c = context.sdColors;
-        final activeTrack =
-            c.isDark ? ShutterDropPalette.ember : ShutterDropPalette.moss;
+        final qualitySubtitle = switch (gd.defaultQuality) {
+          GuestDropQuality.fast2k =>
+            '长边 2048 px · 约 0.4 MB/张 · 2–5 秒出码 · 发朋友圈足够',
+          GuestDropQuality.hd4k =>
+            '长边 4096 px · 约 2–4 MB/张 · 5–15 秒出码 · 可放大裁切',
+          GuestDropQuality.original =>
+            '相机原文件（NEF / ARW / CR3…）· 5G 单次上限 60 MB · 超限时会提示改用热点',
+        };
+        final trimmedSsid = _ssidController.text.trim();
+        final manualHotspotSubtitle = gd.isLohsMarkedUnsupported
+            ? '本机不支持自动开热点，请填写你的个人热点'
+            : (trimmedSsid.isEmpty
+                ? '自动开热点失败时使用 · 未填写'
+                : '自动开热点失败时使用 · $trimmedSsid');
 
         return EditorialModalSheetScaffold(
           child: ConstrainedBox(
@@ -538,44 +552,36 @@ class _GuestDropAdvancedSettingsSheetState
                     ],
                   ),
                   const SizedBox(height: 10),
-                  // 1. Default send RAW switch
+                  // 1. Default 5G quality tier (Opus v0.5.2 §1 — replaces boolean RAW switch)
                   TactileSurfaceCard(
                     radius: 14,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 10,
-                    ),
-                    child: Row(
+                    padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '默认发送 RAW 原片',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w700,
-                                  color: c.textPrimary,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '开启后不压缩，出码会明显变慢',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: c.textSecondary,
-                                ),
-                              ),
-                            ],
+                        Text(
+                          '默认画质',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: c.textPrimary,
                           ),
                         ),
-                        Switch(
-                          key: const Key('switch_default_send_raw'),
-                          value: gd.sendOriginalRaw,
-                          activeThumbColor: Colors.white,
-                          activeTrackColor: activeTrack,
-                          onChanged: gd.setSendOriginalRaw,
+                        const SizedBox(height: 10),
+                        GuestDropQualitySegmentedBar(
+                          selected: gd.defaultQuality,
+                          isLanMode: false,
+                          onSelected: (q) => gd.setDefaultQuality(q),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          qualitySubtitle,
+                          style: TextStyle(
+                            fontSize: 11,
+                            height: 1.4,
+                            color: c.textSecondary,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
                         ),
                       ],
                     ),
@@ -603,48 +609,7 @@ class _GuestDropAdvancedSettingsSheetState
                     }).toList(growable: false),
                   ),
                   const SizedBox(height: 14),
-                  // 3. Hotspot SSID & Password
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _ssidController,
-                          onEditingComplete: _persistHotspot,
-                          onChanged: (_) => _persistHotspot(),
-                          decoration: const InputDecoration(
-                            labelText: '热点名称',
-                            hintText: 'ShutterDrop_AP',
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: _passwordController,
-                          obscureText: _obscurePassword,
-                          onEditingComplete: _persistHotspot,
-                          onChanged: (_) => _persistHotspot(),
-                          decoration: InputDecoration(
-                            labelText: '热点密码（可留空）',
-                            suffixIcon: IconButton(
-                              tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
-                              onPressed: () => setState(
-                                () => _obscurePassword = !_obscurePassword,
-                              ),
-                              icon: Icon(
-                                _obscurePassword
-                                    ? Icons.visibility_outlined
-                                    : Icons.visibility_off_outlined,
-                                size: 18,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  // 4. Custom relay URL (https:// validated)
+                  // 3. Custom relay URL (https:// validated)
                   TextField(
                     key: const Key('input_cloud_relay_url'),
                     controller: _relayUrlController,
@@ -665,12 +630,226 @@ class _GuestDropAdvancedSettingsSheetState
                       color: c.textMuted,
                     ),
                   ),
+                  const SizedBox(height: 14),
+                  // 4. Collapsible manual hotspot fallback fields (Opus v0.5.2 §2.3)
+                  TactileSurfaceCard(
+                    radius: 14,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        InkWell(
+                          key: const Key('row_backup_manual_hotspot'),
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: () => setState(
+                            () => _manualHotspotExpanded =
+                                !_manualHotspotExpanded,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 11, 12, 11),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '备用：手动热点信息',
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: c.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        manualHotspotSubtitle,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: c.textSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Icon(
+                                  _manualHotspotExpanded
+                                      ? Icons.keyboard_arrow_up_rounded
+                                      : Icons.keyboard_arrow_down_rounded,
+                                  size: 20,
+                                  color: c.textMuted,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        if (_manualHotspotExpanded) ...[
+                          Divider(height: 1, color: c.border),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: TextField(
+                                    key: const Key('input_manual_hotspot_ssid'),
+                                    controller: _ssidController,
+                                    onEditingComplete: _persistHotspot,
+                                    onChanged: (_) {
+                                      _persistHotspot();
+                                      setState(() {});
+                                    },
+                                    decoration: const InputDecoration(
+                                      labelText: '热点名称',
+                                      hintText: '如：MyPhone',
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: TextField(
+                                    key: const Key(
+                                      'input_manual_hotspot_password',
+                                    ),
+                                    controller: _passwordController,
+                                    obscureText: _obscurePassword,
+                                    onEditingComplete: _persistHotspot,
+                                    onChanged: (_) => _persistHotspot(),
+                                    decoration: InputDecoration(
+                                      labelText: '热点密码（可留空）',
+                                      suffixIcon: IconButton(
+                                        tooltip: _obscurePassword
+                                            ? '显示密码'
+                                            : '隐藏密码',
+                                        onPressed: () => setState(
+                                          () => _obscurePassword =
+                                              !_obscurePassword,
+                                        ),
+                                        icon: Icon(
+                                          _obscurePassword
+                                              ? Icons.visibility_outlined
+                                              : Icons.visibility_off_outlined,
+                                          size: 18,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ],
               ),
             ),
           ),
         );
       },
+    );
+  }
+}
+
+/// Reusable 3-tier (5G) / 2-tier (Hotspot) delivery quality segmented control (Opus v0.5.2 §1).
+class GuestDropQualitySegmentedBar extends StatelessWidget {
+  const GuestDropQualitySegmentedBar({
+    super.key,
+    required this.selected,
+    required this.isLanMode,
+    required this.onSelected,
+  });
+
+  final GuestDropQuality selected;
+  final bool isLanMode;
+  final ValueChanged<GuestDropQuality> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.sdColors;
+    final options = isLanMode
+        ? const <(GuestDropQuality, String, String)>[
+            (GuestDropQuality.hd4k, '高清原图', 'quality_hd_lan'),
+            (GuestDropQuality.original, '原片', 'quality_original'),
+          ]
+        : const <(GuestDropQuality, String, String)>[
+            (GuestDropQuality.fast2k, '极速 2K', 'quality_fast2k'),
+            (GuestDropQuality.hd4k, '高清 4K', 'quality_hd4k'),
+            (GuestDropQuality.original, '原片', 'quality_original'),
+          ];
+    final effectiveSelected = isLanMode && selected == GuestDropQuality.fast2k
+        ? GuestDropQuality.hd4k
+        : selected;
+
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: c.surfaceElevated,
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: c.border),
+      ),
+      child: Row(
+        children: [
+          for (var i = 0; i < options.length; i++) ...[
+            if (i > 0) const SizedBox(width: 3),
+            Expanded(
+              child: _QualityPillOption(
+                key: Key(options[i].$3),
+                label: options[i].$2,
+                selected: effectiveSelected == options[i].$1,
+                onTap: () => onSelected(options[i].$1),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _QualityPillOption extends StatelessWidget {
+  const _QualityPillOption({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.sdColors;
+    final activeBg = c.isDark ? ShutterDropPalette.ember : c.surface;
+    final activeFg = c.isDark ? const Color(0xFF1D0700) : c.textPrimary;
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        height: 34,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? activeBg : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+          border: selected && !c.isDark
+              ? Border.all(color: c.borderStrong)
+              : null,
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+            color: selected ? activeFg : c.textSecondary,
+          ),
+        ),
+      ),
     );
   }
 }
