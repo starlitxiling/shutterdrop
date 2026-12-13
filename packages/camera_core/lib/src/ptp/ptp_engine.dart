@@ -23,14 +23,29 @@ class PtpEngine {
   PtpDeviceInfo? _cachedDeviceInfo;
   Map<int, String> _storageLabelCache = {};
   bool? _bulkPropListSupported;
+  bool? _propValue64Supported;
   Map<int, CameraMediaItem>? _bulkPropListCache;
+  final Map<int, CameraMediaItem> _objectItemCache = {};
 
   void invalidateCatalogCache() {
     _bulkPropListCache = null;
+    _objectItemCache.clear();
   }
 
   bool get isSessionOpen => _sessionOpen;
   PtpDeviceInfo? get deviceInfo => _cachedDeviceInfo;
+  bool get supportsGetPartialObject =>
+      _cachedDeviceInfo?.supportsOperation(PtpOpcodes.getPartialObject) ?? true;
+  bool get supportsNikonGetPartialObjectEx =>
+      _cachedDeviceInfo?.supportsOperation(
+        PtpOpcodes.nikonGetPartialObjectEx,
+      ) ??
+      false;
+  bool get supportsAndroidGetPartialObject64 =>
+      _cachedDeviceInfo?.supportsOperation(PtpOpcodes.getPartialObject64) ??
+      false;
+  bool get supportsGetPartialObject64 =>
+      supportsNikonGetPartialObjectEx || supportsAndroidGetPartialObject64;
   Stream<PtpEvent> get events => transport.events;
 
   static String formatHandleId(int handle) =>
@@ -62,7 +77,9 @@ class PtpEngine {
     }
     _sessionOpen = false;
     _bulkPropListSupported = null;
+    _propValue64Supported = null;
     _bulkPropListCache = null;
+    _objectItemCache.clear();
     await transport.disconnect();
   }
 
@@ -77,7 +94,9 @@ class PtpEngine {
   Future<void> openSession({int sessionId = 1}) async {
     _sessionId = sessionId;
     _bulkPropListSupported = null;
+    _propValue64Supported = null;
     _bulkPropListCache = null;
+    _objectItemCache.clear();
     final res = await transport.sendCommand(
       PtpOpcodes.openSession,
       params: [_sessionId],
@@ -182,68 +201,158 @@ class PtpEngine {
             handles.length <= maxHandlesForWholeCardBulkPropList)) {
       final bulk = await _tryBulkPropList(
         storageId: storageId,
-        targetHandles: pageHandles,
+        allHandles: handles,
+        offset: offset,
+        limit: limit,
+        newestFirst: newestFirst,
       );
       if (bulk != null && bulk.isNotEmpty) {
         return bulk;
       }
     }
 
+    // Dual-slot large cards (>150 handles): GetObjectHandles(allStorages) lists
+    // Slot 1 completely before Slot 2, so raw reversal pushes older Slot 2 files
+    // ahead of today's Slot 1 captures. Merge per-slot newest slices sorted by
+    // captureDate descending so newest captures always appear on top.
+    if (storageId == CameraProtocolConstants.allStorages &&
+        newestFirst &&
+        _storageLabelCache.length > 1) {
+      final merged = await _listMergedMultiStoragePage(
+        offset: offset,
+        limit: limit,
+      );
+      if (merged != null) {
+        return merged;
+      }
+    }
+
     final items = <CameraMediaItem>[];
     for (final handle in pageHandles) {
-      final info = await getObjectInfo(handle);
-      if (info.objectFormat == PtpObjectFormats.association) {
-        continue;
+      final item = await _loadObjectItem(handle);
+      if (item != null) {
+        items.add(item);
       }
-      var sizeBytes = info.objectCompressedSize;
-      if (sizeBytes == 0xFFFFFFFF) {
-        sizeBytes = await _tryRead64BitSize(handle) ?? sizeBytes;
-      }
-      final kind = CameraMediaItem.classifyMediaKind(
-        info.filename,
-        info.objectFormat,
-      );
-      items.add(
-        CameraMediaItem(
-          id: formatHandleId(handle),
-          storageId: formatStorageId(info.storageId),
-          storageLabel: _storageLabelCache[info.storageId] ??
-              '存储槽 ${((info.storageId >> 16) & 0xFFFF).clamp(1, 9)}',
-          filename: info.filename,
-          mediaKind: kind,
-          formatTag: CameraMediaItem.extractFormatTag(info.filename, kind),
-          sizeBytes: sizeBytes,
-          width: info.imagePixWidth,
-          height: info.imagePixHeight,
-          captureDate: CameraMediaItem.parsePtpDateTime(info.captureDate),
-          isProtected: info.protectionStatus != 0,
-        ),
-      );
     }
     return items;
   }
 
+  Future<CameraMediaItem?> _loadObjectItem(int handle) async {
+    final cached = _objectItemCache[handle];
+    if (cached != null) return cached;
+    final info = await getObjectInfo(handle);
+    if (info.objectFormat == PtpObjectFormats.association) {
+      return null;
+    }
+    var sizeBytes = info.objectCompressedSize;
+    if (sizeBytes == 0xFFFFFFFF) {
+      sizeBytes = await _tryRead64BitSize(handle) ?? sizeBytes;
+    }
+    final kind = CameraMediaItem.classifyMediaKind(
+      info.filename,
+      info.objectFormat,
+    );
+    final item = CameraMediaItem(
+      id: formatHandleId(handle),
+      storageId: formatStorageId(info.storageId),
+      storageLabel: _storageLabelCache[info.storageId] ??
+          '存储槽 ${((info.storageId >> 16) & 0xFFFF).clamp(1, 9)}',
+      filename: info.filename,
+      mediaKind: kind,
+      formatTag: CameraMediaItem.extractFormatTag(info.filename, kind),
+      sizeBytes: sizeBytes,
+      width: info.imagePixWidth,
+      height: info.imagePixHeight,
+      captureDate: CameraMediaItem.parsePtpDateTime(info.captureDate),
+      isProtected: info.protectionStatus != 0,
+    );
+    _objectItemCache[handle] = item;
+    return item;
+  }
+
+  Future<List<CameraMediaItem>?> _listMergedMultiStoragePage({
+    required int offset,
+    required int limit,
+  }) async {
+    final windowSize = offset + limit;
+    if (windowSize <= 0) return const [];
+    final candidates = <CameraMediaItem>[];
+    var activeSlots = 0;
+    for (final sid in _storageLabelCache.keys) {
+      final slotHandles = await getObjectHandles(storageId: sid);
+      if (slotHandles.isEmpty) continue;
+      activeSlots++;
+      final rev = slotHandles.reversed.toList(growable: false);
+      final takeCount = rev.length < windowSize ? rev.length : windowSize;
+      for (var i = 0; i < takeCount; i++) {
+        final item = await _loadObjectItem(rev[i]);
+        if (item != null) {
+          candidates.add(item);
+        }
+      }
+    }
+    if (activeSlots <= 1) return null;
+    candidates.sort((a, b) {
+      final ad = a.captureDate;
+      final bd = b.captureDate;
+      if (ad != null && bd != null) {
+        final cmp = bd.compareTo(ad);
+        if (cmp != 0) return cmp;
+      } else if (ad != null) {
+        return -1;
+      } else if (bd != null) {
+        return 1;
+      }
+      return b.filename.compareTo(a.filename);
+    });
+    if (offset >= candidates.length) return const [];
+    final end = (offset + limit).clamp(0, candidates.length);
+    return candidates.sublist(offset, end);
+  }
+
   Future<int?> _tryRead64BitSize(int handle) async {
-    final supportsPropVal = _cachedDeviceInfo?.supportsOperation(
+    // 1) Optimistically probe MTP 0x9803 (GetObjectPropValue) even if
+    // GetDeviceInfo omitted it (Nikon Z bodies frequently omit MTP 0x98xx).
+    if (_propValue64Supported != false) {
+      try {
+        final res = await transport.sendCommand(
           PtpOpcodes.getObjectPropValue,
+          params: [handle, PtpObjectPropCodes.objectCompressedSize],
+        );
+        if (res.responseCode == PtpResponseCodes.ok && res.data.length >= 8) {
+          _propValue64Supported = true;
+          return PtpReader(res.data).readUint64();
+        }
+        if (res.responseCode == PtpResponseCodes.operationNotSupported) {
+          _propValue64Supported = false;
+        }
+      } catch (_) {}
+    }
+    // 2) Nikon vendor 64-bit object size query (0x9421 PTP_OC_NIKON_GetObjectSize).
+    final supportsNikonSize = _cachedDeviceInfo?.supportsOperation(
+          PtpOpcodes.nikonGetObjectSize,
         ) ??
         false;
-    if (!supportsPropVal) return null;
-    try {
-      final res = await transport.sendCommand(
-        PtpOpcodes.getObjectPropValue,
-        params: [handle, PtpObjectPropCodes.objectCompressedSize],
-      );
-      if (res.responseCode == PtpResponseCodes.ok && res.data.length >= 8) {
-        return PtpReader(res.data).readUint64();
-      }
-    } catch (_) {}
+    if (supportsNikonSize) {
+      try {
+        final res = await transport.sendCommand(
+          PtpOpcodes.nikonGetObjectSize,
+          params: [handle],
+        );
+        if (res.responseCode == PtpResponseCodes.ok && res.data.length >= 8) {
+          return PtpReader(res.data).readUint64();
+        }
+      } catch (_) {}
+    }
     return null;
   }
 
   Future<List<CameraMediaItem>?> _tryBulkPropList({
     required int storageId,
-    required List<int> targetHandles,
+    required List<int> allHandles,
+    required int offset,
+    required int limit,
+    required bool newestFirst,
     bool forceRefresh = false,
   }) async {
     try {
@@ -282,15 +391,35 @@ class PtpEngine {
       final filterSid = storageId == CameraProtocolConstants.allStorages
           ? null
           : formatStorageId(storageId);
-      final ordered = <CameraMediaItem>[];
-      for (final h in targetHandles) {
-        final item = cached[h];
+      final indexed = <(CameraMediaItem item, int order)>[];
+      var hasCaptureDates = false;
+      for (var i = 0; i < allHandles.length; i++) {
+        final item = cached[allHandles[i]];
         if (item != null &&
             (filterSid == null || item.storageId == filterSid)) {
-          ordered.add(item);
+          if (item.captureDate != null) hasCaptureDates = true;
+          indexed.add((item, i));
         }
       }
-      return ordered;
+      // Sort chronologically across multi-folder / dual-slot cards whenever
+      // capture timestamps exist, preserving handle order as tie-breaker.
+      if (hasCaptureDates && indexed.length > 1) {
+        indexed.sort((a, b) {
+          final da = a.$1.captureDate;
+          final db = b.$1.captureDate;
+          if (da != null && db != null && da != db) {
+            return newestFirst ? db.compareTo(da) : da.compareTo(db);
+          }
+          return a.$2.compareTo(b.$2);
+        });
+      }
+      if (offset >= indexed.length || limit <= 0) {
+        return const [];
+      }
+      final end = (offset + limit).clamp(0, indexed.length);
+      return [
+        for (var i = offset; i < end; i++) indexed[i].$1,
+      ];
     } catch (_) {
       _bulkPropListSupported = false;
       _bulkPropListCache = null;
@@ -433,10 +562,8 @@ class PtpEngine {
       if (res.responseCode == PtpResponseCodes.ok) {
         return res.data;
       }
-      if (res.responseCode != PtpResponseCodes.operationNotSupported &&
-          res.responseCode != PtpResponseCodes.parameterNotSupported) {
-        _assertOk(res, opcode);
-      }
+      // Nikon bodies return vendor/object-specific codes (e.g. 0xA004 / 0x200A)
+      // on video or non-still handles; fall back cleanly to standard GetThumb.
     }
     return getThumbnail(handle);
   }
@@ -481,6 +608,14 @@ class PtpEngine {
     return builder.takeBytes();
   }
 
+  static const List<Duration> _deviceBusyBackoffs = <Duration>[
+    Duration(milliseconds: 200),
+    Duration(milliseconds: 400),
+    Duration(milliseconds: 800),
+    Duration(milliseconds: 1200),
+    Duration(milliseconds: 1600),
+  ];
+
   Future<void> downloadObject(
     int handle, {
     int? expectedSize,
@@ -490,40 +625,74 @@ class PtpEngine {
   }) async {
     final sw = Stopwatch()..start();
     var received = 0;
+    var windowStartUs = 0;
+    var windowBytes = 0;
+    var smoothedBps = 0.0;
 
-    final res = await transport.sendCommandStreaming(
-      PtpOpcodes.getObject,
-      params: [handle],
-      cancelToken: cancelToken,
-      onDataChunk: (chunk, totalFromHeader) async {
-        await onChunk(chunk);
-        received += chunk.length;
-        final total = totalFromHeader ?? expectedSize ?? received;
-        final elapsedSec = sw.elapsedMicroseconds / 1e6;
-        final bps = elapsedSec > 0 ? received / elapsedSec : 0.0;
-        onProgress?.call(
-          TransferProgress(
-            bytesReceived: received,
-            totalBytes: total,
-            bytesPerSecond: bps,
-          ),
-        );
-      },
-    );
-    _assertOk(res, PtpOpcodes.getObject);
+    for (var attempt = 0;; attempt++) {
+      final res = await transport.sendCommandStreaming(
+        PtpOpcodes.getObject,
+        params: [handle],
+        cancelToken: cancelToken,
+        onDataChunk: (chunk, totalFromHeader) async {
+          await onChunk(chunk);
+          received += chunk.length;
+          windowBytes += chunk.length;
+          final total = totalFromHeader ?? expectedSize ?? received;
+          final nowUs = sw.elapsedMicroseconds;
+          final windowUs = nowUs - windowStartUs;
+          if (windowUs >= 500000) {
+            final instantBps = windowBytes / (windowUs / 1e6);
+            smoothedBps = smoothedBps <= 0
+                ? instantBps
+                : (smoothedBps * 0.55 + instantBps * 0.45);
+            windowStartUs = nowUs;
+            windowBytes = 0;
+          }
+          final elapsedSec = nowUs / 1e6;
+          final bps = smoothedBps > 0
+              ? smoothedBps
+              : (elapsedSec > 0 ? received / elapsedSec : 0.0);
+          onProgress?.call(
+            TransferProgress(
+              bytesReceived: received,
+              totalBytes: total,
+              bytesPerSecond: bps,
+            ),
+          );
+        },
+      );
+      if (res.responseCode == PtpResponseCodes.deviceBusy &&
+          received == 0 &&
+          attempt < _deviceBusyBackoffs.length &&
+          cancelToken?.isCancelled != true) {
+        await Future<void>.delayed(_deviceBusyBackoffs[attempt]);
+        continue;
+      }
+      _assertOk(res, PtpOpcodes.getObject);
+      return;
+    }
   }
 
   Future<void> downloadObjectResumable(
     int handle, {
     required int totalSize,
     int startOffset = 0,
-    int chunkSize = 512 * 1024,
+    int chunkSize = 4 * 1024 * 1024,
     required FutureOr<void> Function(Uint8List chunk) onChunk,
     void Function(TransferProgress progress)? onProgress,
     CancelToken? cancelToken,
   }) async {
     final sw = Stopwatch()..start();
     var offset = startOffset;
+    var activeChunkSize = chunkSize;
+    var steppedDownChunk = false;
+    var windowStartUs = 0;
+    var windowBytes = 0;
+    var smoothedBps = 0.0;
+    final supportsNikon64 = supportsNikonGetPartialObjectEx;
+    final supportsAndroid64 = supportsAndroidGetPartialObject64;
+    final supportsPartial64 = supportsNikon64 || supportsAndroid64;
 
     while (offset < totalSize) {
       if (cancelToken?.isCancelled == true) {
@@ -533,31 +702,125 @@ class PtpEngine {
         );
       }
       final remaining = totalSize - offset;
-      final toRead = remaining < chunkSize ? remaining : chunkSize;
-      final res = await transport.sendCommand(
-        PtpOpcodes.getPartialObject,
-        params: [handle, offset, toRead],
-      );
-      _assertOk(res, PtpOpcodes.getPartialObject);
-      if (res.data.isEmpty) {
+      final toRead = remaining < activeChunkSize ? remaining : activeChunkSize;
+      final exceeds4GiB = offset > 0xFFFFFFFF || (offset + toRead) > 0x100000000;
+      if (exceeds4GiB && !supportsPartial64) {
         throw PtpException(
-          'Camera returned 0 bytes at offset $offset',
-          opcode: PtpOpcodes.getPartialObject,
+          'Camera does not support 64-bit GetPartialObject beyond 4 GiB',
+          responseCode: PtpResponseCodes.operationNotSupported,
+          opcode: PtpOpcodes.getPartialObject64,
         );
       }
-      await onChunk(res.data);
-      offset += res.data.length;
+      // When a 64-bit partial opcode is available (Nikon 0x9431 or Android
+      // 0x95C1), switch above 2 GiB (0x7FFFFFFF) to avoid signed int32 lseek
+      // rejections as well as 4 GiB uint32 wraparound.
+      final use64 = supportsPartial64 &&
+          (offset > 0x7FFFFFFF || (offset + toRead) > 0x7FFFFFFF);
+      final int opcode;
+      final List<int> params;
+      if (use64 && supportsNikon64) {
+        opcode = PtpOpcodes.nikonGetPartialObjectEx;
+        params = <int>[
+          handle,
+          offset & 0xFFFFFFFF,
+          (offset ~/ 0x100000000) & 0xFFFFFFFF,
+          toRead & 0xFFFFFFFF,
+          (toRead ~/ 0x100000000) & 0xFFFFFFFF,
+        ];
+      } else if (use64 && supportsAndroid64) {
+        opcode = PtpOpcodes.getPartialObject64;
+        params = <int>[
+          handle,
+          offset & 0xFFFFFFFF,
+          (offset ~/ 0x100000000) & 0xFFFFFFFF,
+          toRead,
+        ];
+      } else {
+        opcode = PtpOpcodes.getPartialObject;
+        params = <int>[handle, offset, toRead];
+      }
 
-      final transferredThisRun = offset - startOffset;
-      final elapsedSec = sw.elapsedMicroseconds / 1e6;
-      final bps = elapsedSec > 0 ? transferredThisRun / elapsedSec : 0.0;
-      onProgress?.call(
-        TransferProgress(
-          bytesReceived: offset,
-          totalBytes: totalSize,
-          bytesPerSecond: bps,
-        ),
-      );
+      var chunkReceived = 0;
+      var retrySmallerChunk = false;
+      for (var attempt = 0;; attempt++) {
+        chunkReceived = 0;
+        final res = await transport.sendCommandStreaming(
+          opcode,
+          params: params,
+          cancelToken: cancelToken,
+          timeout: const Duration(seconds: 60),
+          onDataChunk: (chunk, _) async {
+            if (chunk.isEmpty) return;
+            await onChunk(chunk);
+            chunkReceived += chunk.length;
+            offset += chunk.length;
+            windowBytes += chunk.length;
+
+            final nowUs = sw.elapsedMicroseconds;
+            final windowUs = nowUs - windowStartUs;
+            if (windowUs >= 500000) {
+              final instantBps = windowBytes / (windowUs / 1e6);
+              smoothedBps = smoothedBps <= 0
+                  ? instantBps
+                  : (smoothedBps * 0.55 + instantBps * 0.45);
+              windowStartUs = nowUs;
+              windowBytes = 0;
+            }
+            final transferredThisRun = offset - startOffset;
+            final elapsedSec = nowUs / 1e6;
+            final bps = smoothedBps > 0
+                ? smoothedBps
+                : (elapsedSec > 0 ? transferredThisRun / elapsedSec : 0.0);
+            onProgress?.call(
+              TransferProgress(
+                bytesReceived: offset,
+                totalBytes: totalSize,
+                bytesPerSecond: bps,
+              ),
+            );
+          },
+        );
+        if (res.responseCode == PtpResponseCodes.deviceBusy &&
+            chunkReceived == 0 &&
+            attempt < _deviceBusyBackoffs.length &&
+            cancelToken?.isCancelled != true) {
+          await Future<void>.delayed(_deviceBusyBackoffs[attempt]);
+          continue;
+        }
+        // If a camera rejects >1 MiB GetPartialObject requests before sending
+        // chunk bytes (e.g. 0x201D InvalidParameter / 0x2002 GeneralError /
+        // 0x2007 IncompleteTransfer), step down to 1 MiB once and retry.
+        if (chunkReceived == 0 &&
+            !steppedDownChunk &&
+            activeChunkSize > 1024 * 1024 &&
+            (res.responseCode == PtpResponseCodes.invalidParameter ||
+                res.responseCode == PtpResponseCodes.parameterNotSupported ||
+                res.responseCode == PtpResponseCodes.generalError ||
+                res.responseCode == PtpResponseCodes.incompleteTransfer)) {
+          steppedDownChunk = true;
+          activeChunkSize = 1024 * 1024;
+          retrySmallerChunk = true;
+          break;
+        }
+        _assertOk(res, opcode);
+        break;
+      }
+      if (retrySmallerChunk) {
+        continue;
+      }
+      if (chunkReceived == 0) {
+        throw PtpException(
+          'Camera returned 0 bytes at offset $offset/$totalSize',
+          opcode: opcode,
+        );
+      }
+      // Learn the camera's natural max partial chunk size if it intentionally
+      // capped a full request (not EOF) to a smaller boundary (e.g. 1–2 MiB).
+      if (chunkReceived < toRead &&
+          offset < totalSize &&
+          chunkReceived >= 256 * 1024) {
+        activeChunkSize = chunkReceived;
+      }
     }
   }
 

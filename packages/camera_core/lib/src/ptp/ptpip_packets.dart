@@ -1,3 +1,5 @@
+import 'dart:collection';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'ptp_buffer.dart';
@@ -410,57 +412,164 @@ class PongPacket extends PtpIpPacket {
   Uint8List encode() => PtpIpPacket._wrapPacket(packetType, Uint8List(0));
 }
 
-/// Incremental TCP stream framer for PTP/IP packets.
+/// Incremental zero-copy TCP stream framer for PTP/IP packets.
+///
+/// When [streamDataPayloads] is `true` (default), `DataPacket (0x0A)` and
+/// `EndDataPacket (0x0C)` frames of arbitrary size (including multi-hundred-MB
+/// `.MOV`/`.MP4` videos and 50+ MB RAW files up to 4 GiB) are streamed chunk by
+/// chunk using zero-copy `Uint8List.sublistView` slices instead of buffering
+/// the entire frame in memory or enforcing [maxFrameBytes].
 class PtpIpFrameDecoder {
+  PtpIpFrameDecoder({this.streamDataPayloads = true});
+
+  /// Maximum allowed frame length for non-streaming control packets.
   static const int maxFrameBytes = 32 * 1024 * 1024;
 
-  final BytesBuilder _buffer = BytesBuilder(copy: false);
-  Uint8List _pending = Uint8List(0);
-  int _offset = 0;
+  final bool streamDataPayloads;
+  final Queue<Uint8List> _chunks = Queue<Uint8List>();
+  int _headOffset = 0;
+  int _bufferedBytes = 0;
+
+  bool _inDataStream = false;
+  int _streamPacketType = 0;
+  int _streamTxId = 0;
+  int _streamRemaining = 0;
 
   void addChunk(List<int> chunk) {
     if (chunk.isEmpty) return;
-    if (_offset >= _pending.length) {
-      _pending = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-      _offset = 0;
-    } else {
-      _buffer.add(_pending.sublist(_offset));
-      _buffer.add(chunk);
-      _pending = _buffer.takeBytes();
-      _offset = 0;
+    final bytes = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
+    _chunks.addLast(bytes);
+    _bufferedBytes += bytes.length;
+  }
+
+  void _advanceHead(int count) {
+    _headOffset += count;
+    _bufferedBytes -= count;
+    if (_chunks.isNotEmpty && _headOffset >= _chunks.first.length) {
+      _chunks.removeFirst();
+      _headOffset = 0;
     }
+  }
+
+  int _peekUint32(int relativeOffset) {
+    final head = _chunks.first;
+    final start = _headOffset + relativeOffset;
+    if (start + 4 <= head.length) {
+      return ByteData.sublistView(head, start, start + 4)
+          .getUint32(0, Endian.little);
+    }
+    var skip = relativeOffset;
+    final tmp = Uint8List(4);
+    var outIdx = 0;
+    var isFirst = true;
+    for (final chunk in _chunks) {
+      var pos = isFirst ? _headOffset : 0;
+      isFirst = false;
+      final avail = chunk.length - pos;
+      if (skip >= avail) {
+        skip -= avail;
+        continue;
+      }
+      pos += skip;
+      skip = 0;
+      while (pos < chunk.length && outIdx < 4) {
+        tmp[outIdx++] = chunk[pos++];
+      }
+      if (outIdx == 4) break;
+    }
+    return ByteData.sublistView(tmp).getUint32(0, Endian.little);
+  }
+
+  Uint8List _readExact(int count) {
+    if (count == 0) return Uint8List(0);
+    final head = _chunks.first;
+    final headAvail = head.length - _headOffset;
+    if (headAvail >= count) {
+      final view = Uint8List.sublistView(head, _headOffset, _headOffset + count);
+      _advanceHead(count);
+      return view;
+    }
+    final out = Uint8List(count);
+    var outOff = 0;
+    while (outOff < count) {
+      final cur = _chunks.first;
+      final curAvail = cur.length - _headOffset;
+      final take = math.min(curAvail, count - outOff);
+      out.setRange(outOff, outOff + take, cur, _headOffset);
+      outOff += take;
+      _advanceHead(take);
+    }
+    return out;
   }
 
   List<PtpIpPacket> drainPackets() {
     final packets = <PtpIpPacket>[];
     while (true) {
-      final avail = _pending.length - _offset;
-      if (avail < 8) break;
+      if (_inDataStream) {
+        if (_bufferedBytes == 0) break;
+        final head = _chunks.first;
+        final headAvail = head.length - _headOffset;
+        final take = math.min(headAvail, _streamRemaining);
+        final slice =
+            Uint8List.sublistView(head, _headOffset, _headOffset + take);
+        _advanceHead(take);
+        _streamRemaining -= take;
+        if (_streamRemaining == 0) {
+          _inDataStream = false;
+          packets.add(
+            _streamPacketType == PtpIpPacketType.endDataPacket
+                ? EndDataPacket(transactionId: _streamTxId, payload: slice)
+                : DataPacket(transactionId: _streamTxId, payload: slice),
+          );
+        } else {
+          packets.add(DataPacket(transactionId: _streamTxId, payload: slice));
+        }
+        continue;
+      }
 
-      final view = ByteData.sublistView(_pending, _offset, _offset + 4);
-      final frameLen = view.getUint32(0, Endian.little);
+      if (_bufferedBytes < 8) break;
+      final frameLen = _peekUint32(0);
+      final packetType = _peekUint32(4);
+
+      final isStreamingDataFrame = streamDataPayloads &&
+          (packetType == PtpIpPacketType.dataPacket ||
+              packetType == PtpIpPacketType.endDataPacket);
+
+      if (isStreamingDataFrame) {
+        if (frameLen < 12) {
+          throw PtpProtocolException(
+            'Invalid PTP/IP data frame length: $frameLen',
+          );
+        }
+        if (_bufferedBytes < 12) break;
+        final header = _readExact(12);
+        final txId = ByteData.sublistView(header, 8, 12)
+            .getUint32(0, Endian.little);
+        final payloadLen = frameLen - 12;
+        if (payloadLen == 0) {
+          packets.add(
+            packetType == PtpIpPacketType.endDataPacket
+                ? EndDataPacket(transactionId: txId)
+                : DataPacket(transactionId: txId, payload: Uint8List(0)),
+          );
+        } else {
+          _inDataStream = true;
+          _streamPacketType = packetType;
+          _streamTxId = txId;
+          _streamRemaining = payloadLen;
+        }
+        continue;
+      }
+
       if (frameLen < 8 || frameLen > maxFrameBytes) {
         throw PtpProtocolException(
           'Invalid PTP/IP frame length: $frameLen',
         );
       }
-      if (avail < frameLen) break;
+      if (_bufferedBytes < frameLen) break;
 
-      final frame = Uint8List.sublistView(
-        _pending,
-        _offset,
-        _offset + frameLen,
-      );
-      _offset += frameLen;
+      final frame = _readExact(frameLen);
       packets.add(PtpIpPacket.decode(frame));
-    }
-
-    if (_offset >= _pending.length) {
-      _pending = Uint8List(0);
-      _offset = 0;
-    } else if (_offset > 65536) {
-      _pending = Uint8List.fromList(_pending.sublist(_offset));
-      _offset = 0;
     }
     return packets;
   }

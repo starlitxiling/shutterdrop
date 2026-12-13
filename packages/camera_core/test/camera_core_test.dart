@@ -858,6 +858,443 @@ LUT_1D_SIZE 3
     });
   });
 
+  group('Zero-copy streaming PtpIpFrameDecoder & chronological bulk listing', () {
+    test('PtpIpFrameDecoder streams >32MB single EndDataPacket incrementally with zero cap errors', () {
+      final decoder = PtpIpFrameDecoder();
+      const txId = 7;
+      // 40 MiB single EndDataPacket (> old 32 MiB maxFrameBytes cap, e.g. Nikon Z5 MOV/NEF)
+      const payloadSize = 40 * 1024 * 1024;
+      const frameLen = 12 + payloadSize;
+
+      // Feed the 12-byte EndDataPacket header split awkwardly across 5 + 7 bytes.
+      final header = Uint8List(12);
+      final hv = ByteData.sublistView(header);
+      hv.setUint32(0, frameLen, Endian.little);
+      hv.setUint32(4, PtpIpPacketType.endDataPacket, Endian.little);
+      hv.setUint32(8, txId, Endian.little);
+
+      decoder.addChunk(header.sublist(0, 5));
+      expect(decoder.drainPackets(), isEmpty);
+      decoder.addChunk(header.sublist(5, 12));
+      expect(decoder.drainPackets(), isEmpty);
+
+      // Stream 40 MiB payload in 1 MiB reusable chunks + trailing CmdResponse in final chunk.
+      final oneMb = Uint8List(1024 * 1024);
+      for (var i = 0; i < oneMb.length; i++) {
+        oneMb[i] = i & 0xFF;
+      }
+      var receivedBytes = 0;
+      var sawEndData = false;
+      var sawCmdResp = false;
+
+      for (var m = 0; m < 40; m++) {
+        if (m < 39) {
+          decoder.addChunk(oneMb);
+        } else {
+          final cmdResp = const CmdResponsePacket(
+            responseCode: PtpResponseCodes.ok,
+            transactionId: txId,
+          ).encode();
+          final tail = Uint8List(oneMb.length + cmdResp.length)
+            ..setRange(0, oneMb.length, oneMb)
+            ..setRange(oneMb.length, oneMb.length + cmdResp.length, cmdResp);
+          decoder.addChunk(tail);
+        }
+        final pkts = decoder.drainPackets();
+        expect(pkts, isNotEmpty);
+        for (final pkt in pkts) {
+          if (pkt is DataPacket) {
+            expect(pkt.transactionId, txId);
+            receivedBytes += pkt.payload.length;
+          } else if (pkt is EndDataPacket) {
+            expect(pkt.transactionId, txId);
+            receivedBytes += pkt.payload.length;
+            sawEndData = true;
+          } else if (pkt is CmdResponsePacket) {
+            expect(pkt.transactionId, txId);
+            expect(pkt.responseCode, PtpResponseCodes.ok);
+            sawCmdResp = true;
+          }
+        }
+      }
+
+      expect(receivedBytes, payloadSize);
+      expect(sawEndData, isTrue);
+      expect(sawCmdResp, isTrue);
+    });
+
+    test('PtpIpFrameDecoder still rejects oversized control frames and malformed data headers', () {
+      final decoder = PtpIpFrameDecoder();
+      final badControl = Uint8List(8);
+      ByteData.sublistView(badControl)
+        ..setUint32(0, PtpIpFrameDecoder.maxFrameBytes + 16, Endian.little)
+        ..setUint32(4, PtpIpPacketType.cmdResponse, Endian.little);
+      decoder.addChunk(badControl);
+      expect(
+        decoder.drainPackets,
+        throwsA(isA<PtpProtocolException>()),
+      );
+
+      final decoder2 = PtpIpFrameDecoder();
+      final badData = Uint8List(12);
+      ByteData.sublistView(badData)
+        ..setUint32(0, 10, Endian.little)
+        ..setUint32(4, PtpIpPacketType.endDataPacket, Endian.little);
+      decoder2.addChunk(badData);
+      expect(
+        decoder2.drainPackets,
+        throwsA(isA<PtpProtocolException>()),
+      );
+    });
+
+    test('PtpEngine.listMediaPage sorts bulk prop list newest-first by captureDate across out-of-order handles', () async {
+      final w = PtpWriter();
+      void addStringProp(int handle, int prop, String val) {
+        w
+          ..writeUint32(handle)
+          ..writeUint16(prop)
+          ..writeUint16(PtpDataTypes.string)
+          ..writePtpString(val);
+      }
+
+      void addUint32Prop(int handle, int prop, int val) {
+        w
+          ..writeUint32(handle)
+          ..writeUint16(prop)
+          ..writeUint16(PtpDataTypes.uint32)
+          ..writeUint32(val);
+      }
+
+      void addUint16Prop(int handle, int prop, int val) {
+        w
+          ..writeUint32(handle)
+          ..writeUint16(prop)
+          ..writeUint16(PtpDataTypes.uint16)
+          ..writeUint16(val);
+      }
+
+      // 3 items * 4 props = 12 elements; handles intentionally out of captureDate order
+      w.writeUint32(12);
+      // Handle 0x00010001 (newest date, earlier handle)
+      addUint32Prop(0x00010001, PtpObjectPropCodes.storageId, 0x00010001);
+      addUint16Prop(0x00010001, PtpObjectPropCodes.objectFormat, PtpObjectFormats.jpeg);
+      addStringProp(0x00010001, PtpObjectPropCodes.objectFileName, 'DSC_0003.JPG');
+      addStringProp(0x00010001, PtpObjectPropCodes.dateCreated, '20261212T213000');
+      // Handle 0x00010002 (oldest date)
+      addUint32Prop(0x00010002, PtpObjectPropCodes.storageId, 0x00020001);
+      addUint16Prop(0x00010002, PtpObjectPropCodes.objectFormat, PtpObjectFormats.jpeg);
+      addStringProp(0x00010002, PtpObjectPropCodes.objectFileName, 'DSC_0001.JPG');
+      addStringProp(0x00010002, PtpObjectPropCodes.dateCreated, '20261212T211000');
+      // Handle 0x00010003 (middle date, highest handle)
+      addUint32Prop(0x00010003, PtpObjectPropCodes.storageId, 0x00020001);
+      addUint16Prop(0x00010003, PtpObjectPropCodes.objectFormat, PtpObjectFormats.jpeg);
+      addStringProp(0x00010003, PtpObjectPropCodes.objectFileName, 'DSC_0002.JPG');
+      addStringProp(0x00010003, PtpObjectPropCodes.dateCreated, '20261212T212000');
+
+      final propPayload = w.toBytes();
+      final transport = _ChronoPropListTransport(propPayload);
+      final engine = PtpEngine(transport);
+      await engine.connectAndOpenSession();
+
+      final items = await engine.listMediaPage(limit: 10, newestFirst: true);
+      expect(
+        items.map((e) => e.filename).toList(),
+        ['DSC_0003.JPG', 'DSC_0002.JPG', 'DSC_0001.JPG'],
+      );
+    });
+
+    test('PtpIpTransport answers PingPacket on both event and idle command sockets and handles CancelTransaction', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+
+      Socket? serverCmd;
+      Socket? serverEvent;
+      final cmdPongCompleter = Completer<void>();
+      final eventPongCompleter = Completer<void>();
+      final cmdDecoder = PtpIpFrameDecoder();
+      final eventDecoder = PtpIpFrameDecoder();
+      var socketIndex = 0;
+
+      server.listen((sock) {
+        final idx = socketIndex++;
+        if (idx == 0) {
+          serverCmd = sock;
+          sock.listen((chunk) {
+            cmdDecoder.addChunk(chunk);
+            for (final pkt in cmdDecoder.drainPackets()) {
+              if (pkt is InitCommandRequestPacket) {
+                sock.add(
+                  InitCommandAckPacket(
+                    connectionNumber: 42,
+                    cameraGuid: Uint8List(16),
+                    cameraName: 'Nikon Z 5',
+                  ).encode(),
+                );
+              } else if (pkt is PongPacket && !cmdPongCompleter.isCompleted) {
+                cmdPongCompleter.complete();
+              } else if (pkt is CmdRequestPacket &&
+                  pkt.opcode == PtpOpcodes.getObject) {
+                sock.add(
+                  CancelTransactionPacket(transactionId: pkt.transactionId)
+                      .encode(),
+                );
+              }
+            }
+          });
+        } else {
+          serverEvent = sock;
+          sock.listen((chunk) {
+            eventDecoder.addChunk(chunk);
+            for (final pkt in eventDecoder.drainPackets()) {
+              if (pkt is InitEventRequestPacket) {
+                sock.add(const InitEventAckPacket().encode());
+              } else if (pkt is PongPacket && !eventPongCompleter.isCompleted) {
+                eventPongCompleter.complete();
+              }
+            }
+          });
+        }
+      });
+
+      final transport = PtpIpTransport(
+        host: InternetAddress.loopbackIPv4.address,
+        port: server.port,
+      );
+      addTearDown(transport.disconnect);
+      await transport.connect();
+
+      // Send PingPacket keepalives on BOTH idle command socket and event socket
+      serverCmd!.add(const PingPacket().encode());
+      serverEvent!.add(const PingPacket().encode());
+      await cmdPongCompleter.future.timeout(const Duration(seconds: 2));
+      await eventPongCompleter.future.timeout(const Duration(seconds: 2));
+
+      // Camera sending CancelTransaction during GetObject must fail immediately, not hang
+      await expectLater(
+        transport.sendCommandStreaming(
+          PtpOpcodes.getObject,
+          params: const [0x00010001],
+          onDataChunk: (_, __) {},
+          timeout: const Duration(seconds: 3),
+        ),
+        throwsA(
+          isA<PtpException>().having(
+            (e) => e.message,
+            'message',
+            contains('cancelled'),
+          ),
+        ),
+      );
+
+      // Closing event socket unexpectedly must trigger onUnexpectedDisconnect
+      final dropCompleter = Completer<String>();
+      transport.onUnexpectedDisconnect = (reason) {
+        if (!dropCompleter.isCompleted) dropCompleter.complete(reason);
+      };
+      await serverEvent!.close();
+      final dropReason =
+          await dropCompleter.future.timeout(const Duration(seconds: 2));
+      expect(dropReason, contains('event socket'));
+      expect(transport.isConnected, isFalse);
+    });
+
+    test('PtpIpTransport timeout before data phase does not corrupt queue and mid-data timeout disconnects cleanly', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+
+      var socketIndex = 0;
+      var getStorageCalls = 0;
+      var sawCancelPacket = false;
+      final cmdDecoder = PtpIpFrameDecoder();
+      final eventDecoder = PtpIpFrameDecoder();
+
+      server.listen((sock) {
+        final idx = socketIndex++;
+        if (idx == 0) {
+          sock.listen((chunk) {
+            cmdDecoder.addChunk(chunk);
+            for (final pkt in cmdDecoder.drainPackets()) {
+              if (pkt is InitCommandRequestPacket) {
+                sock.add(
+                  InitCommandAckPacket(
+                    connectionNumber: 77,
+                    cameraGuid: Uint8List(16),
+                    cameraName: 'Nikon Z 5',
+                  ).encode(),
+                );
+              } else if (pkt is CancelTransactionPacket) {
+                sawCancelPacket = true;
+              } else if (pkt is CmdRequestPacket &&
+                  pkt.opcode == PtpOpcodes.getStorageIds) {
+                getStorageCalls++;
+                if (getStorageCalls == 1) {
+                  // Intentionally stall first command before any data phase!
+                } else {
+                  // Second command responds normally — proves mailbox wasn't corrupted by StreamIterator!
+                  final payload = (PtpWriter()..writeUint32Array([0x00010001]))
+                      .toBytes();
+                  sock.add(
+                    StartDataPacket(
+                      transactionId: pkt.transactionId,
+                      totalDataLength: payload.length,
+                    ).encode(),
+                  );
+                  sock.add(
+                    EndDataPacket(
+                      transactionId: pkt.transactionId,
+                      payload: payload,
+                    ).encode(),
+                  );
+                  sock.add(
+                    CmdResponsePacket(
+                      responseCode: PtpResponseCodes.ok,
+                      transactionId: pkt.transactionId,
+                    ).encode(),
+                  );
+                }
+              } else if (pkt is CmdRequestPacket &&
+                  pkt.opcode == PtpOpcodes.getObject) {
+                // Start data phase then stall forever -> transport MUST disconnect!
+                sock.add(
+                  StartDataPacket(
+                    transactionId: pkt.transactionId,
+                    totalDataLength: 1024 * 1024,
+                  ).encode(),
+                );
+                sock.add(
+                  DataPacket(
+                    transactionId: pkt.transactionId,
+                    payload: Uint8List(1024),
+                  ).encode(),
+                );
+              }
+            }
+          });
+        } else {
+          sock.listen((chunk) {
+            eventDecoder.addChunk(chunk);
+            for (final pkt in eventDecoder.drainPackets()) {
+              if (pkt is InitEventRequestPacket) {
+                sock.add(const InitEventAckPacket().encode());
+              }
+            }
+          });
+        }
+      });
+
+      final transport = PtpIpTransport(
+        host: InternetAddress.loopbackIPv4.address,
+        port: server.port,
+      );
+      addTearDown(transport.disconnect);
+      await transport.connect();
+
+      // 1) Pre-data timeout sends CancelTransaction and keeps mailbox healthy (no StateError!)
+      await expectLater(
+        transport.sendCommand(
+          PtpOpcodes.getStorageIds,
+          timeout: const Duration(milliseconds: 600),
+        ),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(transport.isConnected, isTrue);
+
+      // Subsequent command succeeds cleanly instead of throwing StateError("Already waiting for next")
+      final okRes = await transport.sendCommand(
+        PtpOpcodes.getStorageIds,
+        timeout: const Duration(seconds: 2),
+      );
+      expect(okRes.responseCode, PtpResponseCodes.ok);
+      expect(sawCancelPacket, isTrue);
+
+      // 2) Mid-data-phase stall tears down the link cleanly to prevent framing desync
+      await expectLater(
+        transport.sendCommandStreaming(
+          PtpOpcodes.getObject,
+          params: const [0x00010001],
+          onDataChunk: (_, __) {},
+          timeout: const Duration(milliseconds: 600),
+        ),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(transport.isConnected, isFalse);
+    });
+
+    test('PtpEngine blocks 32-bit GetPartialObject wraparound above 4 GiB and probes 0x9803 optimistically', () async {
+      final transport = _FourGbEdgeTransport();
+      final engine = PtpEngine(transport);
+      await engine.connectAndOpenSession();
+
+      // Even though DeviceInfo omitted 0x9803, listMediaPage probes 64-bit size for 0xFFFFFFFF sentinel.
+      final items = await engine.listMediaPage(limit: 5);
+      expect(items.length, 1);
+      expect(items.first.sizeBytes, 5 * 1024 * 1024 * 1024);
+      expect(transport.propValue64Calls, 1);
+
+      // Without 0x95C1 (GetPartialObject64), downloadObjectResumable MUST refuse crossing 4 GiB
+      // instead of silently wrapping uint32 offset back to byte 0!
+      await expectLater(
+        engine.downloadObjectResumable(
+          0x00010001,
+          totalSize: 0x100000000 + 1024,
+          startOffset: 0xFFFFF000,
+          chunkSize: 1024 * 1024,
+          onChunk: (_) {},
+        ),
+        throwsA(
+          isA<PtpException>().having(
+            (e) => e.responseCode,
+            'responseCode',
+            PtpResponseCodes.operationNotSupported,
+          ),
+        ),
+      );
+      expect(transport.partial32Calls, 0);
+
+      // Mid-stream (> startOffset) 4 MiB chunk rejection steps down cleanly to 1 MiB.
+      final received = BytesBuilder(copy: false);
+      await engine.downloadObjectResumable(
+        0x00010001,
+        totalSize: 5 * 1024 * 1024,
+        chunkSize: 4 * 1024 * 1024,
+        onChunk: (c) => received.add(c),
+      );
+      expect(received.length, 5 * 1024 * 1024);
+      expect(transport.sawMidStreamStepDownTo1MiB, isTrue);
+    });
+
+    test('PtpEngine uses Nikon 0x9431 (5-param) above 2 GiB when supported and queries 0x9421 size fallback', () async {
+      final transport = _Nikon64BitEdgeTransport();
+      final engine = PtpEngine(transport);
+      await engine.connectAndOpenSession();
+      expect(engine.supportsNikonGetPartialObjectEx, isTrue);
+      expect(engine.supportsGetPartialObject64, isTrue);
+
+      final items = await engine.listMediaPage(limit: 5);
+      expect(items.length, 1);
+      expect(items.first.sizeBytes, 5 * 1024 * 1024 * 1024);
+      expect(transport.nikonSizeCalls, 1);
+
+      const startAt = 0x100000000; // 4 GiB
+      final out = BytesBuilder(copy: false);
+      await engine.downloadObjectResumable(
+        0x00010001,
+        totalSize: startAt + 1024 * 1024,
+        startOffset: startAt,
+        chunkSize: 1024 * 1024,
+        onChunk: (c) => out.add(c),
+      );
+      expect(out.length, 1024 * 1024);
+      expect(transport.lastNikonExParams, [
+        0x00010001,
+        0, // offsetLo
+        1, // offsetHi (1 * 4 GiB)
+        1024 * 1024, // maxBytesLo
+        0, // maxBytesHi
+      ]);
+    });
+  });
+
   group('Multi-brand real-world RAW classification, preview & EXIF', () {
     test('classifies all native RAW formats, PTP codes, MIME types, labels & brands', () {
       const rawFiles = <String, ({String mime, String label, CameraBrand? brand})>{
@@ -1902,6 +2339,465 @@ class _FakePropListFallbackTransport implements PtpTransport {
     CancelToken? cancelToken,
     Duration timeout = const Duration(seconds: 120),
   }) async {
+    return sendCommand(opcode, params: params, dataOut: dataOut, timeout: timeout);
+  }
+}
+
+class _ChronoPropListTransport implements PtpTransport {
+  _ChronoPropListTransport(this.propListBytes);
+
+  final Uint8List propListBytes;
+  bool _connected = false;
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  String get transportLabel => 'ChronoFake';
+
+  @override
+  Stream<PtpEvent> get events => const Stream<PtpEvent>.empty();
+
+  @override
+  Future<void> connect() async => _connected = true;
+
+  @override
+  Future<void> disconnect() async => _connected = false;
+
+  @override
+  Future<PtpCommandResult> sendCommand(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    switch (opcode) {
+      case PtpOpcodes.getDeviceInfo:
+        final w = PtpWriter()
+          ..writeUint16(100)
+          ..writeUint32(0)
+          ..writeUint16(100)
+          ..writePtpString('')
+          ..writeUint16(0)
+          ..writeUint16Array([
+            PtpOpcodes.getDeviceInfo,
+            PtpOpcodes.openSession,
+            PtpOpcodes.getStorageIds,
+            PtpOpcodes.getStorageInfo,
+            PtpOpcodes.getObjectHandles,
+            PtpOpcodes.getObjectPropList,
+          ])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writePtpString('Nikon')
+          ..writePtpString('Z 5')
+          ..writePtpString('1.50')
+          ..writePtpString('8002847');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.openSession:
+      case PtpOpcodes.closeSession:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: Uint8List(0),
+        );
+      case PtpOpcodes.getStorageIds:
+        final w = PtpWriter()..writeUint32Array([0x00010001, 0x00020001]);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getStorageInfo:
+        final w = PtpWriter()
+          ..writeUint16(0x0004)
+          ..writeUint16(0x0002)
+          ..writeUint16(0x0000)
+          ..writeUint64(64 * 1024 * 1024 * 1024)
+          ..writeUint64(32 * 1024 * 1024 * 1024)
+          ..writeUint32(0)
+          ..writePtpString('SD')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectHandles:
+        final w = PtpWriter()
+          ..writeUint32Array([0x00010001, 0x00010002, 0x00010003]);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectPropList:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: propListBytes,
+        );
+      default:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.operationNotSupported,
+          params: const [],
+          data: Uint8List(0),
+        );
+    }
+  }
+
+  @override
+  Future<PtpCommandResult> sendCommandStreaming(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    required DataChunkHandler onDataChunk,
+    CancelToken? cancelToken,
+    Duration timeout = const Duration(seconds: 120),
+  }) =>
+      sendCommand(opcode, params: params, dataOut: dataOut, timeout: timeout);
+}
+
+class _FourGbEdgeTransport implements PtpTransport {
+  bool _connected = false;
+  int propValue64Calls = 0;
+  int partial32Calls = 0;
+  bool sawMidStreamStepDownTo1MiB = false;
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  String get transportLabel => '4GiB edge fake';
+
+  @override
+  Stream<PtpEvent> get events => const Stream<PtpEvent>.empty();
+
+  @override
+  Future<void> connect() async => _connected = true;
+
+  @override
+  Future<void> disconnect() async => _connected = false;
+
+  @override
+  Future<PtpCommandResult> sendCommand(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    switch (opcode) {
+      case PtpOpcodes.getDeviceInfo:
+        final w = PtpWriter()
+          ..writeUint16(100)
+          ..writeUint32(0)
+          ..writeUint16(100)
+          ..writePtpString('')
+          ..writeUint16(0)
+          // Intentionally omit 0x9803 (GetObjectPropValue) and 0x95C1 (GetPartialObject64)
+          // just like Nikon Z5 firmware!
+          ..writeUint16Array([
+            PtpOpcodes.getDeviceInfo,
+            PtpOpcodes.openSession,
+            PtpOpcodes.getStorageIds,
+            PtpOpcodes.getStorageInfo,
+            PtpOpcodes.getObjectHandles,
+            PtpOpcodes.getObjectInfo,
+            PtpOpcodes.getPartialObject,
+          ])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writePtpString('Nikon')
+          ..writePtpString('Z 5')
+          ..writePtpString('1.50')
+          ..writePtpString('8002847');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.openSession:
+      case PtpOpcodes.closeSession:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: Uint8List(0),
+        );
+      case PtpOpcodes.getStorageIds:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: (PtpWriter()..writeUint32Array([0x00010001])).toBytes(),
+        );
+      case PtpOpcodes.getStorageInfo:
+        final w = PtpWriter()
+          ..writeUint16(0x0004)
+          ..writeUint16(0x0002)
+          ..writeUint16(0x0000)
+          ..writeUint64(64 * 1024 * 1024 * 1024)
+          ..writeUint64(32 * 1024 * 1024 * 1024)
+          ..writeUint32(0)
+          ..writePtpString('SD')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectHandles:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: (PtpWriter()..writeUint32Array([0x00010001])).toBytes(),
+        );
+      case PtpOpcodes.getObjectInfo:
+        final w = PtpWriter()
+          ..writeUint32(0x00010001)
+          ..writeUint16(PtpObjectFormats.mov)
+          ..writeUint16(0)
+          ..writeUint32(0xFFFFFFFF) // >4 GiB sentinel!
+          ..writeUint16(0)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writeUint32(3840)
+          ..writeUint32(2160)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writeUint16(0)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writePtpString('DSC_5GB.MOV')
+          ..writePtpString('20261213T120000')
+          ..writePtpString('20261213T120000')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectPropValue:
+        propValue64Calls++;
+        final w = PtpWriter()..writeUint64(5 * 1024 * 1024 * 1024);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      default:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.operationNotSupported,
+          params: const [],
+          data: Uint8List(0),
+        );
+    }
+  }
+
+  @override
+  Future<PtpCommandResult> sendCommandStreaming(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    required DataChunkHandler onDataChunk,
+    CancelToken? cancelToken,
+    Duration timeout = const Duration(seconds: 120),
+  }) async {
+    if (opcode == PtpOpcodes.getPartialObject) {
+      partial32Calls++;
+      final off = params[1];
+      final maxBytes = params[2];
+      // Reject 4 MiB only on chunk 2 (offset > 0) to verify mid-stream step-down!
+      if (off > 0 && maxBytes > 1024 * 1024) {
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.incompleteTransfer,
+          params: const [],
+          data: Uint8List(0),
+        );
+      }
+      if (off > 0 && maxBytes <= 1024 * 1024) {
+        sawMidStreamStepDownTo1MiB = true;
+      }
+      await onDataChunk(Uint8List(maxBytes), maxBytes);
+      return PtpCommandResult(
+        responseCode: PtpResponseCodes.ok,
+        params: [maxBytes],
+        data: Uint8List(0),
+      );
+    }
+    return sendCommand(opcode, params: params, dataOut: dataOut, timeout: timeout);
+  }
+}
+
+class _Nikon64BitEdgeTransport implements PtpTransport {
+  bool _connected = false;
+  int nikonSizeCalls = 0;
+  List<int>? lastNikonExParams;
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  String get transportLabel => 'Nikon 64-bit fake';
+
+  @override
+  Stream<PtpEvent> get events => const Stream<PtpEvent>.empty();
+
+  @override
+  Future<void> connect() async => _connected = true;
+
+  @override
+  Future<void> disconnect() async => _connected = false;
+
+  @override
+  Future<PtpCommandResult> sendCommand(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    switch (opcode) {
+      case PtpOpcodes.getDeviceInfo:
+        final w = PtpWriter()
+          ..writeUint16(100)
+          ..writeUint32(0)
+          ..writeUint16(100)
+          ..writePtpString('')
+          ..writeUint16(0)
+          ..writeUint16Array([
+            PtpOpcodes.getDeviceInfo,
+            PtpOpcodes.openSession,
+            PtpOpcodes.getStorageIds,
+            PtpOpcodes.getStorageInfo,
+            PtpOpcodes.getObjectHandles,
+            PtpOpcodes.getObjectInfo,
+            PtpOpcodes.getPartialObject,
+            PtpOpcodes.nikonGetObjectSize,
+            PtpOpcodes.nikonGetPartialObjectEx,
+          ])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writePtpString('Nikon')
+          ..writePtpString('Z 5')
+          ..writePtpString('1.50')
+          ..writePtpString('8002847');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.openSession:
+      case PtpOpcodes.closeSession:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: Uint8List(0),
+        );
+      case PtpOpcodes.getStorageIds:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: (PtpWriter()..writeUint32Array([0x00010001])).toBytes(),
+        );
+      case PtpOpcodes.getStorageInfo:
+        final w = PtpWriter()
+          ..writeUint16(0x0004)
+          ..writeUint16(0x0002)
+          ..writeUint16(0x0000)
+          ..writeUint64(64 * 1024 * 1024 * 1024)
+          ..writeUint64(32 * 1024 * 1024 * 1024)
+          ..writeUint32(0)
+          ..writePtpString('SD')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectHandles:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: (PtpWriter()..writeUint32Array([0x00010001])).toBytes(),
+        );
+      case PtpOpcodes.getObjectInfo:
+        final w = PtpWriter()
+          ..writeUint32(0x00010001)
+          ..writeUint16(PtpObjectFormats.mov)
+          ..writeUint16(0)
+          ..writeUint32(0xFFFFFFFF)
+          ..writeUint16(0)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writeUint32(3840)
+          ..writeUint32(2160)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writeUint16(0)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writePtpString('DSC_5GB.MOV')
+          ..writePtpString('20261213T120000')
+          ..writePtpString('20261213T120000')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectPropValue:
+        // Simulate body rejecting 0x9803 so engine falls back to Nikon 0x9421!
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.operationNotSupported,
+          params: const [],
+          data: Uint8List(0),
+        );
+      case PtpOpcodes.nikonGetObjectSize:
+        nikonSizeCalls++;
+        final w = PtpWriter()..writeUint64(5 * 1024 * 1024 * 1024);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      default:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.operationNotSupported,
+          params: const [],
+          data: Uint8List(0),
+        );
+    }
+  }
+
+  @override
+  Future<PtpCommandResult> sendCommandStreaming(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    required DataChunkHandler onDataChunk,
+    CancelToken? cancelToken,
+    Duration timeout = const Duration(seconds: 120),
+  }) async {
+    if (opcode == PtpOpcodes.nikonGetPartialObjectEx) {
+      lastNikonExParams = List<int>.from(params);
+      final maxBytes = params[3];
+      await onDataChunk(Uint8List(maxBytes), maxBytes);
+      return PtpCommandResult(
+        responseCode: PtpResponseCodes.ok,
+        params: [maxBytes, 0],
+        data: Uint8List(0),
+      );
+    }
     return sendCommand(opcode, params: params, dataOut: dataOut, timeout: timeout);
   }
 }

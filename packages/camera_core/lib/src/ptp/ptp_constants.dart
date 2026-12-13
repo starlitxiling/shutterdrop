@@ -19,8 +19,11 @@ abstract final class PtpOpcodes {
   /// MTP bulk metadata query (vastly reduces roundtrips over Wi-Fi/USB).
   static const int getObjectPropList = 0x9805;
 
-  /// Nikon vendor extension: fetch larger preview JPEG without downloading RAW.
+  /// Nikon vendor extensions: large preview JPEG, 64-bit file size (>4 GiB),
+  /// and 64-bit partial object streaming (`PTP_OC_NIKON_GetPartialObjectEx`).
   static const int nikonGetLargeThumb = 0x90C4;
+  static const int nikonGetObjectSize = 0x9421;
+  static const int nikonGetPartialObjectEx = 0x9431;
 
   static String nameOf(int opcode) {
     return switch (opcode) {
@@ -39,6 +42,8 @@ abstract final class PtpOpcodes {
       getObjectPropValue => 'GetObjectPropValue',
       getObjectPropList => 'GetObjectPropList',
       nikonGetLargeThumb => 'NikonGetLargeThumb',
+      nikonGetObjectSize => 'NikonGetObjectSize',
+      nikonGetPartialObjectEx => 'NikonGetPartialObjectEx',
       _ => '0x${opcode.toRadixString(16).padLeft(4, '0').toUpperCase()}',
     };
   }

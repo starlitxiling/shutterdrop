@@ -21,6 +21,12 @@ typedef DataChunkHandler = FutureOr<void> Function(
   int? totalExpectedBytes,
 );
 
+/// Optional interface implemented by socket-backed transports that can notify
+/// sessions immediately when the underlying connection closes unexpectedly.
+abstract interface class PtpDisconnectNotifiable implements PtpTransport {
+  set onUnexpectedDisconnect(void Function(String reason)? handler);
+}
+
 /// Platform-agnostic PTP/MTP transport abstraction shared across PTP/IP TCP,
 /// native USB-C bulk channels, and in-memory camera simulators.
 abstract class PtpTransport {

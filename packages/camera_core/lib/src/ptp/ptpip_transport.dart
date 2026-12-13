@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -11,7 +12,7 @@ import 'ptp_transport.dart';
 import 'ptpip_packets.dart';
 
 /// Real `dart:io` dual-TCP-socket PTP/IP transport (CIPA DC-X005, port 15740).
-class PtpIpTransport implements PtpTransport {
+class PtpIpTransport implements PtpTransport, PtpDisconnectNotifiable {
   PtpIpTransport({
     required this.host,
     this.port = CameraProtocolConstants.defaultPtpIpPort,
@@ -31,19 +32,36 @@ class PtpIpTransport implements PtpTransport {
   StreamSubscription<Uint8List>? _cmdSub;
   StreamSubscription<Uint8List>? _eventSub;
 
+  static const int _backpressureHighWaterBytes = 8 * 1024 * 1024;
+  static const int _backpressureLowWaterBytes = 2 * 1024 * 1024;
+  static const int _coalesceThresholdBytes = 256 * 1024;
+  static const Duration _coalesceMaxDelay = Duration(milliseconds: 40);
+
   final PtpIpFrameDecoder _cmdDecoder = PtpIpFrameDecoder();
   final PtpIpFrameDecoder _eventDecoder = PtpIpFrameDecoder();
   final StreamController<PtpEvent> _eventController =
       StreamController<PtpEvent>.broadcast();
 
-  final StreamController<PtpIpPacket> _cmdPacketQueue =
-      StreamController<PtpIpPacket>();
-  StreamIterator<PtpIpPacket>? _cmdIterator;
+  final Queue<PtpIpPacket> _readyPackets = Queue<PtpIpPacket>();
+  Completer<void>? _packetArrived;
+  Object? _queueError;
+  StackTrace? _queueErrorStack;
+  bool _queueClosed = false;
 
   bool _connected = false;
+  int _queuedPayloadBytes = 0;
+  bool _cmdReadPaused = false;
+  int? _coalesceTxId;
+  final BytesBuilder _coalesceBuf = BytesBuilder(copy: false);
+  Timer? _coalesceFlushTimer;
   int _nextTransactionId = 1;
   Future<void> _txChain = Future<void>.value();
   String _cameraName = '';
+
+  /// Optional hook invoked if the command TCP socket closes unexpectedly while
+  /// the transport was connected.
+  @override
+  void Function(String reason)? onUnexpectedDisconnect;
 
   String get cameraName => _cameraName;
 
@@ -94,9 +112,101 @@ class PtpIpTransport implements PtpTransport {
     return bytes;
   }
 
+  void _notifyPacketWaiter() {
+    final waiter = _packetArrived;
+    if (waiter != null && !waiter.isCompleted) {
+      _packetArrived = null;
+      waiter.complete();
+    }
+  }
+
+  void _enqueueCmdPacket(PtpIpPacket pkt) {
+    if (_queueClosed) return;
+    if (pkt is DataPacket) {
+      _queuedPayloadBytes += pkt.payload.length;
+    } else if (pkt is EndDataPacket) {
+      _queuedPayloadBytes += pkt.payload.length;
+    }
+    _readyPackets.addLast(pkt);
+    _notifyPacketWaiter();
+    if (!_cmdReadPaused &&
+        _queuedPayloadBytes >= _backpressureHighWaterBytes) {
+      _cmdReadPaused = true;
+      _cmdSub?.pause();
+    }
+  }
+
+  void _enqueueCmdError(Object err, StackTrace st) {
+    if (_queueClosed) return;
+    _queueError ??= err;
+    _queueErrorStack ??= st;
+    _notifyPacketWaiter();
+  }
+
+  void _closeCmdQueue() {
+    _queueClosed = true;
+    _notifyPacketWaiter();
+  }
+
+  void _handleSocketClosedCleanup(String reason) {
+    _flushCoalescedData();
+    final wasConnected = _connected;
+    _connected = false;
+    _coalesceFlushTimer?.cancel();
+    _coalesceFlushTimer = null;
+    _coalesceTxId = null;
+    _coalesceBuf.clear();
+    _queuedPayloadBytes = 0;
+    _cmdReadPaused = false;
+    _closeCmdQueue();
+
+    final cmdSub = _cmdSub;
+    final eventSub = _eventSub;
+    final cmdSock = _cmdSocket;
+    final eventSock = _eventSocket;
+    _cmdSub = null;
+    _eventSub = null;
+    _cmdSocket = null;
+    _eventSocket = null;
+    if (cmdSub != null) unawaited(cmdSub.cancel());
+    if (eventSub != null) unawaited(eventSub.cancel());
+    try {
+      cmdSock?.destroy();
+    } catch (_) {}
+    try {
+      eventSock?.destroy();
+    } catch (_) {}
+
+    if (wasConnected) {
+      onUnexpectedDisconnect?.call(reason);
+    }
+  }
+
+  void _flushCoalescedData() {
+    _coalesceFlushTimer?.cancel();
+    _coalesceFlushTimer = null;
+    final txId = _coalesceTxId;
+    if (txId == null || _coalesceBuf.isEmpty) {
+      _coalesceTxId = null;
+      return;
+    }
+    final merged = _coalesceBuf.takeBytes();
+    _coalesceTxId = null;
+    _enqueueCmdPacket(DataPacket(transactionId: txId, payload: merged));
+  }
+
   @override
   Future<void> connect() async {
     if (_connected) return;
+    _readyPackets.clear();
+    _packetArrived = null;
+    _queueError = null;
+    _queueErrorStack = null;
+    _queueClosed = false;
+    _queuedPayloadBytes = 0;
+    _cmdReadPaused = false;
+    _coalesceTxId = null;
+    _coalesceBuf.clear();
     try {
       final cmdSocket = await Socket.connect(
         host,
@@ -105,33 +215,75 @@ class PtpIpTransport implements PtpTransport {
       );
       cmdSocket.setOption(SocketOption.tcpNoDelay, true);
       _cmdSocket = cmdSocket;
-      _cmdIterator = StreamIterator<PtpIpPacket>(_cmdPacketQueue.stream);
 
       _cmdSub = cmdSocket.listen(
         (chunk) {
           try {
             _cmdDecoder.addChunk(chunk);
             for (final pkt in _cmdDecoder.drainPackets()) {
-              if (!_cmdPacketQueue.isClosed) {
-                _cmdPacketQueue.add(pkt);
+              if (pkt is PingPacket) {
+                try {
+                  cmdSocket.add(const PongPacket().encode());
+                } catch (_) {}
+                continue;
               }
+              if (pkt is DataPacket) {
+                if (_coalesceTxId != null &&
+                    _coalesceTxId != pkt.transactionId) {
+                  _flushCoalescedData();
+                }
+                // Zero-copy fast path for already-large DataPackets: bypass
+                // BytesBuilder copying when no partial chunk is buffered.
+                if (_coalesceBuf.isEmpty &&
+                    pkt.payload.length >= _coalesceThresholdBytes) {
+                  _coalesceTxId = null;
+                  _enqueueCmdPacket(pkt);
+                } else {
+                  _coalesceTxId = pkt.transactionId;
+                  _coalesceBuf.add(pkt.payload);
+                  if (_coalesceBuf.length >= _coalesceThresholdBytes) {
+                    _flushCoalescedData();
+                  } else {
+                    _coalesceFlushTimer ??=
+                        Timer(_coalesceMaxDelay, _flushCoalescedData);
+                  }
+                }
+                continue;
+              }
+              if (pkt is EndDataPacket) {
+                if (_coalesceTxId == pkt.transactionId &&
+                    _coalesceBuf.isNotEmpty) {
+                  _coalesceFlushTimer?.cancel();
+                  _coalesceFlushTimer = null;
+                  _coalesceBuf.add(pkt.payload);
+                  final merged = _coalesceBuf.takeBytes();
+                  _coalesceTxId = null;
+                  _enqueueCmdPacket(
+                    EndDataPacket(
+                      transactionId: pkt.transactionId,
+                      payload: merged,
+                    ),
+                  );
+                } else {
+                  _flushCoalescedData();
+                  _enqueueCmdPacket(pkt);
+                }
+                continue;
+              }
+              _flushCoalescedData();
+              _enqueueCmdPacket(pkt);
             }
           } catch (e, st) {
-            if (!_cmdPacketQueue.isClosed) {
-              _cmdPacketQueue.addError(e, st);
-            }
+            _flushCoalescedData();
+            _enqueueCmdError(e, st);
           }
         },
         onError: (Object err, StackTrace st) {
-          if (!_cmdPacketQueue.isClosed) {
-            _cmdPacketQueue.addError(err, st);
-          }
+          _flushCoalescedData();
+          _enqueueCmdError(err, st);
         },
         onDone: () {
-          _connected = false;
-          if (!_cmdPacketQueue.isClosed) {
-            _cmdPacketQueue.close();
-          }
+          _handleSocketClosedCleanup('PTP/IP command socket closed by camera');
         },
       );
 
@@ -178,6 +330,12 @@ class PtpIpTransport implements PtpTransport {
                     'Camera rejected PTP/IP InitEvent (reason=0x${pkt.reason.toRadixString(16)})',
                   ),
                 );
+              } else if (pkt is PingPacket) {
+                // CIPA DC-X005 Probe_Request (0x0D) keepalive on Event channel:
+                // respond immediately so camera firmware never drops long transfers.
+                try {
+                  eventSocket.add(const PongPacket().encode());
+                } catch (_) {}
               } else if (pkt is EventPacket) {
                 _eventController.add(
                   PtpEvent(
@@ -206,6 +364,8 @@ class PtpIpTransport implements PtpTransport {
                 'PTP/IP event socket closed by camera before InitEventAck',
               ),
             );
+          } else if (_connected) {
+            _handleSocketClosedCleanup('PTP/IP event socket closed by camera');
           }
         },
       );
@@ -224,36 +384,152 @@ class PtpIpTransport implements PtpTransport {
     }
   }
 
-  Future<PtpIpPacket> _nextCmdPacket(Duration timeout) async {
-    final iter = _cmdIterator;
-    if (iter == null) {
-      throw PtpException('PTP/IP command socket is not initialized');
+  void _releaseQueuedBytes(PtpIpPacket pkt) {
+    if (pkt is DataPacket) {
+      _queuedPayloadBytes =
+          (_queuedPayloadBytes - pkt.payload.length).clamp(0, 1 << 30);
+    } else if (pkt is EndDataPacket) {
+      _queuedPayloadBytes =
+          (_queuedPayloadBytes - pkt.payload.length).clamp(0, 1 << 30);
     }
-    final hasNext = await iter.moveNext().timeout(
+    if (_cmdReadPaused && _queuedPayloadBytes <= _backpressureLowWaterBytes) {
+      _cmdReadPaused = false;
+      _cmdSub?.resume();
+    }
+  }
+
+  /// Drains leftover packets for a cancelled/aborted [txId] so the 8 MiB
+  /// backpressure pause never deadlocks and the next PTP command never collides
+  /// with in-flight camera frames on the command TCP stream.
+  Future<void> _drainAbortedTransaction(
+    int txId, {
+    Duration budget = const Duration(milliseconds: 1500),
+  }) async {
+    if (!_connected) return;
+    final sw = Stopwatch()..start();
+    try {
+      while (_connected) {
+        final remaining = budget - sw.elapsed;
+        if (remaining <= Duration.zero) {
+          await disconnect();
+          return;
+        }
+        final pkt = await _nextCmdPacket(remaining);
+        if (pkt is PingPacket) {
+          try {
+            _cmdSocket?.add(const PongPacket().encode());
+          } catch (_) {}
+          continue;
+        }
+        if ((pkt is CmdResponsePacket && pkt.transactionId == txId) ||
+            (pkt is CancelTransactionPacket && pkt.transactionId == txId)) {
+          return;
+        }
+      }
+    } catch (_) {
+      if (_connected) {
+        await disconnect();
+      }
+    }
+  }
+
+  void _discardBufferedForTx(int txId) {
+    if (_readyPackets.isEmpty) {
+      if (_cmdReadPaused && _queuedPayloadBytes <= _backpressureLowWaterBytes) {
+        _cmdReadPaused = false;
+        _cmdSub?.resume();
+      }
+      return;
+    }
+    final keep = <PtpIpPacket>[];
+    while (_readyPackets.isNotEmpty) {
+      final pkt = _readyPackets.removeFirst();
+      final matches = (pkt is DataPacket && pkt.transactionId == txId) ||
+          (pkt is EndDataPacket && pkt.transactionId == txId) ||
+          (pkt is StartDataPacket && pkt.transactionId == txId);
+      if (matches) {
+        _releaseQueuedBytes(pkt);
+      } else {
+        keep.add(pkt);
+      }
+    }
+    for (final pkt in keep) {
+      _readyPackets.addLast(pkt);
+    }
+    if (_cmdReadPaused && _queuedPayloadBytes <= _backpressureLowWaterBytes) {
+      _cmdReadPaused = false;
+      _cmdSub?.resume();
+    }
+  }
+
+  Future<PtpIpPacket> _nextCmdPacket(
+    Duration timeout, {
+    Future<void>? stallFuture,
+    bool Function()? isStalled,
+  }) async {
+    while (true) {
+      if (_readyPackets.isNotEmpty) {
+        final pkt = _readyPackets.removeFirst();
+        _releaseQueuedBytes(pkt);
+        return pkt;
+      }
+      if (_queueError != null) {
+        final err = _queueError!;
+        final st = _queueErrorStack ?? StackTrace.current;
+        _queueError = null;
+        _queueErrorStack = null;
+        Error.throwWithStackTrace(err, st);
+      }
+      if (_queueClosed) {
+        throw PtpException('PTP/IP command socket closed by camera');
+      }
+      if (isStalled?.call() == true) {
+        throw TimeoutException(
+          'Timed out waiting for PTP/IP packet from $host:$port',
+          timeout,
+        );
+      }
+      final waiter = _packetArrived ??= Completer<void>();
+      if (stallFuture != null) {
+        await Future.any<void>([waiter.future, stallFuture]);
+        if (_readyPackets.isEmpty &&
+            _queueError == null &&
+            !_queueClosed &&
+            isStalled?.call() == true) {
+          throw TimeoutException(
+            'Timed out waiting for PTP/IP packet from $host:$port',
+            timeout,
+          );
+        }
+      } else {
+        await waiter.future.timeout(
           timeout,
           onTimeout: () => throw TimeoutException(
             'Timed out waiting for PTP/IP packet from $host:$port',
             timeout,
           ),
         );
-    if (!hasNext) {
-      throw PtpException('PTP/IP command socket closed by camera');
+      }
     }
-    return iter.current;
   }
 
   @override
   Future<void> disconnect() async {
     _connected = false;
-    final iter = _cmdIterator;
-    _cmdIterator = null;
-    try {
-      await iter?.cancel().timeout(const Duration(milliseconds: 300));
-    } catch (_) {}
-    await _cmdSub?.cancel();
-    await _eventSub?.cancel();
+    _coalesceFlushTimer?.cancel();
+    _coalesceFlushTimer = null;
+    _coalesceTxId = null;
+    _coalesceBuf.clear();
+    _queuedPayloadBytes = 0;
+    _cmdReadPaused = false;
+    _readyPackets.clear();
+    _closeCmdQueue();
+    final cmdSub = _cmdSub;
+    final eventSub = _eventSub;
     _cmdSub = null;
     _eventSub = null;
+    await cmdSub?.cancel();
+    await eventSub?.cancel();
     try {
       _cmdSocket?.destroy();
     } catch (_) {}
@@ -262,9 +538,6 @@ class PtpIpTransport implements PtpTransport {
     } catch (_) {}
     _cmdSocket = null;
     _eventSocket = null;
-    if (!_cmdPacketQueue.isClosed) {
-      unawaited(_cmdPacketQueue.close());
-    }
   }
 
   Future<T> _serialized<T>(Future<T> Function() action) {
@@ -320,9 +593,12 @@ class PtpIpTransport implements PtpTransport {
       if (cancelToken?.isCancelled == true) {
         throw PtpException('Transfer cancelled before start', opcode: opcode);
       }
+      final socket = _cmdSocket;
+      if (!_connected || socket == null) {
+        throw PtpException('Not connected to PTP/IP camera', opcode: opcode);
+      }
 
       final txId = _nextTransactionId++;
-      final socket = _cmdSocket!;
       final hasDataOut = dataOut != null && dataOut.isNotEmpty;
 
       socket.add(
@@ -349,44 +625,116 @@ class PtpIpTransport implements PtpTransport {
 
       int? expectedTotalBytes;
       var cancelSent = false;
-
-      while (true) {
-        if (cancelToken?.isCancelled == true && !cancelSent) {
-          cancelSent = true;
-          socket.add(CancelTransactionPacket(transactionId: txId).encode());
-          await socket.flush();
-          throw PtpException('Transfer cancelled', opcode: opcode);
-        }
-
-        final pkt = await _nextCmdPacket(timeout);
-        if (pkt is PingPacket) {
-          socket.add(const PongPacket().encode());
-          await socket.flush();
-          continue;
-        }
-        if (pkt is StartDataPacket && pkt.transactionId == txId) {
-          expectedTotalBytes = pkt.totalDataLength;
-          continue;
-        }
-        if (pkt is DataPacket && pkt.transactionId == txId) {
-          if (pkt.payload.isNotEmpty) {
-            await onDataChunk(pkt.payload, expectedTotalBytes);
+      var enteredDataPhase = false;
+      var timedOut = false;
+      final activitySw = Stopwatch()..start();
+      var lastActivityMs = 0;
+      final timeoutMs = timeout.inMilliseconds;
+      final stallCompleter = Completer<void>();
+      final watchdog = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) {
+          if (!stallCompleter.isCompleted &&
+              activitySw.elapsedMilliseconds - lastActivityMs >= timeoutMs) {
+            timedOut = true;
+            stallCompleter.complete();
           }
-          continue;
-        }
-        if (pkt is EndDataPacket && pkt.transactionId == txId) {
-          if (pkt.payload.isNotEmpty) {
-            await onDataChunk(pkt.payload, expectedTotalBytes);
+        },
+      );
+
+      try {
+        while (true) {
+          if (cancelToken?.isCancelled == true && !cancelSent) {
+            cancelSent = true;
+            try {
+              socket.add(CancelTransactionPacket(transactionId: txId).encode());
+              await socket.flush();
+            } catch (_) {}
+            if (enteredDataPhase) {
+              await _drainAbortedTransaction(txId);
+            }
+            throw PtpException('Transfer cancelled', opcode: opcode);
           }
-          continue;
-        }
-        if (pkt is CmdResponsePacket && pkt.transactionId == txId) {
-          return PtpCommandResult(
-            responseCode: pkt.responseCode,
-            params: pkt.params,
-            data: Uint8List(0),
+
+          final pkt = await _nextCmdPacket(
+            timeout,
+            stallFuture: stallCompleter.future,
+            isStalled: () => timedOut,
           );
+          lastActivityMs = activitySw.elapsedMilliseconds;
+          if (pkt is PingPacket) {
+            socket.add(const PongPacket().encode());
+            await socket.flush();
+            continue;
+          }
+          if (pkt is StartDataPacket && pkt.transactionId == txId) {
+            enteredDataPhase = true;
+            final rawLen = pkt.totalDataLength;
+            // CIPA DC-X005 allows 0xFFFFFFFF / 0xFFFFFFFFFFFFFFFF (-1 signed)
+            // for indeterminate/streaming length; ignore sentinels so caller's
+            // expectedSize remains intact.
+            if (rawLen > 0 && rawLen != 0xFFFFFFFF) {
+              expectedTotalBytes = rawLen;
+            }
+            continue;
+          }
+          if (pkt is CancelTransactionPacket && pkt.transactionId == txId) {
+            throw PtpException(
+              'Camera cancelled PTP/IP transaction',
+              opcode: opcode,
+            );
+          }
+          if (pkt is DataPacket && pkt.transactionId == txId) {
+            enteredDataPhase = true;
+            if (pkt.payload.isNotEmpty) {
+              await onDataChunk(pkt.payload, expectedTotalBytes);
+            }
+            continue;
+          }
+          if (pkt is EndDataPacket && pkt.transactionId == txId) {
+            enteredDataPhase = true;
+            if (pkt.payload.isNotEmpty) {
+              await onDataChunk(pkt.payload, expectedTotalBytes);
+            }
+            continue;
+          }
+          if (pkt is CmdResponsePacket && pkt.transactionId == txId) {
+            return PtpCommandResult(
+              responseCode: pkt.responseCode,
+              params: pkt.params,
+              data: Uint8List(0),
+            );
+          }
         }
+      } on TimeoutException {
+        if (enteredDataPhase) {
+          // Single-socket PTP/IP framing cannot safely resynchronize after a
+          // mid-stream data stall; tear down sockets cleanly for reconnect.
+          await disconnect();
+        } else if (!cancelSent && _connected) {
+          cancelSent = true;
+          try {
+            socket.add(CancelTransactionPacket(transactionId: txId).encode());
+            await socket.flush();
+          } catch (_) {}
+        }
+        rethrow;
+      } catch (e) {
+        // If onDataChunk failed (e.g. ENOSPC disk full) mid-stream while the
+        // camera is still pushing data, cancel & drain so backpressure pause
+        // never deadlocks and subsequent commands stay frame-aligned.
+        if (enteredDataPhase && !cancelSent && _connected) {
+          cancelSent = true;
+          try {
+            socket.add(CancelTransactionPacket(transactionId: txId).encode());
+            await socket.flush();
+          } catch (_) {}
+          await _drainAbortedTransaction(txId);
+        }
+        rethrow;
+      } finally {
+        watchdog.cancel();
+        _discardBufferedForTx(txId);
       }
     });
   }

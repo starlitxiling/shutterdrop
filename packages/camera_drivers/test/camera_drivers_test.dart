@@ -657,4 +657,304 @@ void main() {
       expect(PowerOffWakeupCatalog.nikon.sleepPayloadBytes, <int>[0x80]);
     });
   });
+
+  group('PtpCameraSession large video streaming & GetPartialObject fallback', () {
+    test('downloadMedia streams MOV videos directly via chunked GetPartialObject and retries DeviceBusy (0x2019)', () async {
+      final videoPayload = Uint8List.fromList(
+        List<int>.generate(256 * 1024, (i) => (i * 13 + 7) & 0xFF),
+      );
+      final transport = _RejectGetObjectTransport(
+        videoPayload,
+        busyResponsesBeforeFirstChunk: 1,
+      );
+      final engine = PtpEngine(transport);
+      final session = PtpCameraSession(
+        engine: engine,
+        brand: CameraBrand.nikon,
+        connectionKind: CameraConnectionKind.wifiPtpIp,
+        capabilities: const CameraCapabilities(),
+      );
+      await session.connect();
+      final media = await session.listMedia();
+      expect(media.length, 1);
+      expect(media.first.filename, 'DSC_3076.MOV');
+
+      final out = BytesBuilder(copy: false);
+      await session.downloadMedia(
+        media.first.id,
+        onChunk: (c) => out.add(c),
+      );
+      expect(out.takeBytes(), videoPayload);
+      expect(transport.getObjectCalls, 0);
+      expect(transport.getPartialCalls, greaterThanOrEqualTo(2));
+      await session.disconnect();
+    });
+
+    test('downloadMedia falls back to GetObject when camera rejects GetPartialObject on a video at 0 bytes', () async {
+      final videoPayload = Uint8List.fromList(
+        List<int>.generate(64 * 1024, (i) => (i * 7 + 3) & 0xFF),
+      );
+      final transport = _RejectGetObjectTransport(
+        videoPayload,
+        rejectPartialObject: true,
+      );
+      final engine = PtpEngine(transport);
+      final session = PtpCameraSession(
+        engine: engine,
+        brand: CameraBrand.nikon,
+        connectionKind: CameraConnectionKind.wifiPtpIp,
+        capabilities: const CameraCapabilities(),
+      );
+      await session.connect();
+      final media = await session.listMedia();
+
+      final out = BytesBuilder(copy: false);
+      await session.downloadMedia(
+        media.first.id,
+        onChunk: (c) => out.add(c),
+      );
+      expect(out.takeBytes(), videoPayload);
+      expect(transport.getPartialCalls, 1);
+      expect(transport.getObjectCalls, 1);
+      await session.disconnect();
+    });
+
+    test('downloadObjectResumable adapts down from 4 MiB to 1 MiB when camera rejects >1 MiB partial reads', () async {
+      final videoPayload = Uint8List.fromList(
+        List<int>.generate(2 * 1024 * 1024 + 123, (i) => (i * 19 + 5) & 0xFF),
+      );
+      final transport = _RejectGetObjectTransport(
+        videoPayload,
+        maxPartialChunkBytes: 1024 * 1024,
+      );
+      final engine = PtpEngine(transport);
+      final session = PtpCameraSession(
+        engine: engine,
+        brand: CameraBrand.nikon,
+        connectionKind: CameraConnectionKind.wifiPtpIp,
+        capabilities: const CameraCapabilities(),
+      );
+      await session.connect();
+      final media = await session.listMedia();
+
+      final out = BytesBuilder(copy: false);
+      await session.downloadMedia(
+        media.first.id,
+        onChunk: (c) => out.add(c),
+      );
+      expect(out.takeBytes(), videoPayload);
+      // 1 rejected 4 MiB probe + 3 successful <=1 MiB chunks
+      expect(transport.getPartialCalls, 4);
+      expect(transport.getObjectCalls, 0);
+      await session.disconnect();
+    });
+  });
+}
+
+class _RejectGetObjectTransport implements PtpTransport {
+  _RejectGetObjectTransport(
+    this.payload, {
+    this.busyResponsesBeforeFirstChunk = 0,
+    this.rejectPartialObject = false,
+    this.maxPartialChunkBytes,
+  });
+
+  final Uint8List payload;
+  final int busyResponsesBeforeFirstChunk;
+  final bool rejectPartialObject;
+  final int? maxPartialChunkBytes;
+  bool _connected = false;
+  int getObjectCalls = 0;
+  int getPartialCalls = 0;
+  int _busyLeft = -1;
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  String get transportLabel => 'RejectGetObjectFake';
+
+  @override
+  Stream<PtpEvent> get events => const Stream<PtpEvent>.empty();
+
+  @override
+  Future<void> connect() async {
+    _connected = true;
+    _busyLeft = busyResponsesBeforeFirstChunk;
+  }
+
+  @override
+  Future<void> disconnect() async => _connected = false;
+
+  @override
+  Future<PtpCommandResult> sendCommand(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    switch (opcode) {
+      case PtpOpcodes.getDeviceInfo:
+        final w = PtpWriter()
+          ..writeUint16(100)
+          ..writeUint32(0)
+          ..writeUint16(100)
+          ..writePtpString('')
+          ..writeUint16(0)
+          ..writeUint16Array([
+            PtpOpcodes.getDeviceInfo,
+            PtpOpcodes.openSession,
+            PtpOpcodes.getStorageIds,
+            PtpOpcodes.getStorageInfo,
+            PtpOpcodes.getObjectHandles,
+            PtpOpcodes.getObjectInfo,
+            PtpOpcodes.getObject,
+            PtpOpcodes.getPartialObject,
+          ])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writeUint16Array(const [])
+          ..writePtpString('Nikon')
+          ..writePtpString('Z 5')
+          ..writePtpString('1.50')
+          ..writePtpString('8002847');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.openSession:
+      case PtpOpcodes.closeSession:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: Uint8List(0),
+        );
+      case PtpOpcodes.getStorageIds:
+        final w = PtpWriter()..writeUint32Array([0x00010001]);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getStorageInfo:
+        final w = PtpWriter()
+          ..writeUint16(0x0004)
+          ..writeUint16(0x0002)
+          ..writeUint16(0x0000)
+          ..writeUint64(64 * 1024 * 1024 * 1024)
+          ..writeUint64(32 * 1024 * 1024 * 1024)
+          ..writeUint32(0)
+          ..writePtpString('SD')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectHandles:
+        final w = PtpWriter()..writeUint32Array([0x00010001]);
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      case PtpOpcodes.getObjectInfo:
+        final w = PtpWriter()
+          ..writeUint32(0x00010001)
+          ..writeUint16(0x300D)
+          ..writeUint16(0)
+          ..writeUint32(payload.length)
+          ..writeUint16(PtpObjectFormats.jpeg)
+          ..writeUint32(0)
+          ..writeUint32(160)
+          ..writeUint32(120)
+          ..writeUint32(3840)
+          ..writeUint32(2160)
+          ..writeUint32(24)
+          ..writeUint32(0)
+          ..writeUint16(0)
+          ..writeUint32(0)
+          ..writeUint32(0)
+          ..writePtpString('DSC_3076.MOV')
+          ..writePtpString('20261212T213500')
+          ..writePtpString('')
+          ..writePtpString('');
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.ok,
+          params: const [],
+          data: w.toBytes(),
+        );
+      default:
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.operationNotSupported,
+          params: const [],
+          data: Uint8List(0),
+        );
+    }
+  }
+
+  @override
+  Future<PtpCommandResult> sendCommandStreaming(
+    int opcode, {
+    List<int> params = const [],
+    Uint8List? dataOut,
+    required DataChunkHandler onDataChunk,
+    CancelToken? cancelToken,
+    Duration timeout = const Duration(seconds: 120),
+  }) async {
+    if (opcode == PtpOpcodes.getPartialObject) {
+      getPartialCalls++;
+      if (rejectPartialObject) {
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.operationNotSupported,
+          params: const [],
+          data: Uint8List(0),
+        );
+      }
+      if (_busyLeft > 0) {
+        _busyLeft--;
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.deviceBusy,
+          params: const [],
+          data: Uint8List(0),
+        );
+      }
+      final off = params[1];
+      final maxBytes = params[2];
+      if (maxPartialChunkBytes != null && maxBytes > maxPartialChunkBytes!) {
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.invalidParameter,
+          params: const [],
+          data: Uint8List(0),
+        );
+      }
+      final end = (off + maxBytes).clamp(0, payload.length);
+      final slice = Uint8List.sublistView(payload, off, end);
+      await onDataChunk(slice, slice.length);
+      return PtpCommandResult(
+        responseCode: PtpResponseCodes.ok,
+        params: [slice.length],
+        data: Uint8List(0),
+      );
+    }
+    if (opcode == PtpOpcodes.getObject) {
+      getObjectCalls++;
+      if (!rejectPartialObject) {
+        return PtpCommandResult(
+          responseCode: PtpResponseCodes.operationNotSupported,
+          params: const [],
+          data: Uint8List(0),
+        );
+      }
+      await onDataChunk(payload, payload.length);
+      return PtpCommandResult(
+        responseCode: PtpResponseCodes.ok,
+        params: const [],
+        data: Uint8List(0),
+      );
+    }
+    return sendCommand(opcode, params: params, dataOut: dataOut, timeout: timeout);
+  }
 }

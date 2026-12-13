@@ -72,7 +72,7 @@ class VirtualPtpIpServer {
     socket.setOption(SocketOption.tcpNoDelay, true);
     _sockets.add(socket);
 
-    final decoder = PtpIpFrameDecoder();
+    final decoder = PtpIpFrameDecoder(streamDataPayloads: false);
     int? connId;
     var isEventSocket = false;
 

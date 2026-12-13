@@ -16,9 +16,14 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
     String? fallbackModel,
     String? customTransportLabel,
     this.virtualCatalog,
+    Duration? idleKeepaliveInterval,
   })  : _brand = brand,
         _cameraModel = fallbackModel ?? brand.displayName,
-        _customTransportLabel = customTransportLabel;
+        _customTransportLabel = customTransportLabel,
+        _idleKeepaliveInterval = idleKeepaliveInterval ??
+            (connectionKind == CameraConnectionKind.wifiPtpIp
+                ? const Duration(seconds: 15)
+                : null);
 
   final PtpEngine engine;
   final CameraBrand _brand;
@@ -28,12 +33,20 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
   final CameraCapabilities capabilities;
   final VirtualCameraCatalog? virtualCatalog;
   final String? _customTransportLabel;
+  final Duration? _idleKeepaliveInterval;
+
+  /// Preferred `GetPartialObject` chunk size; controller bumps this to 8 MiB on
+  /// verified 5 GHz Wi-Fi links and keeps 4 MiB on 2.4 GHz / unknown links.
+  int preferredPartialChunkSize = 4 * 1024 * 1024;
 
   String _cameraModel;
   CameraBrand _resolvedBrand = CameraBrand.generic;
   final StreamController<CameraSessionEvent> _events =
       StreamController<CameraSessionEvent>.broadcast();
   StreamSubscription<PtpEvent>? _ptpEventSub;
+  Timer? _idleKeepaliveTimer;
+  int _activePtpOps = 0;
+  DateTime _lastPtpActivityAt = DateTime.now();
   final Map<String, CameraMediaItem> _itemCache = {};
   final Map<String, CameraExifInfo?> _exifHeaderCache = {};
 
@@ -54,8 +67,37 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
   @override
   Stream<CameraSessionEvent> get events => _events.stream;
 
+  Future<T> _trackOp<T>(Future<T> Function() action) async {
+    _activePtpOps++;
+    _lastPtpActivityAt = DateTime.now();
+    try {
+      return await action();
+    } finally {
+      _activePtpOps = (_activePtpOps - 1).clamp(0, 1 << 20);
+      _lastPtpActivityAt = DateTime.now();
+    }
+  }
+
+  void _startIdleKeepalive() {
+    _idleKeepaliveTimer?.cancel();
+    _idleKeepaliveTimer = null;
+    final interval = _idleKeepaliveInterval;
+    if (interval == null) return;
+    _idleKeepaliveTimer = Timer.periodic(interval, (_) {
+      if (!isConnected || _activePtpOps > 0) return;
+      if (DateTime.now().difference(_lastPtpActivityAt) < interval) return;
+      // Lightweight PTP transaction (GetStorageIDs) refreshes Nikon Z5 SoftAP
+      // idle standby timers while the user browses or selects videos.
+      unawaited(_trackOp(() async {
+        try {
+          await engine.getStorageIds();
+        } catch (_) {}
+      }));
+    });
+  }
+
   Future<void> connect() async {
-    final info = await engine.connectAndOpenSession();
+    final info = await _trackOp(() => engine.connectAndOpenSession());
     _cameraModel = info.model.isNotEmpty
         ? '${info.manufacturer.split(' ').first} ${info.model}'.trim()
         : _cameraModel;
@@ -63,6 +105,17 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
       '${info.manufacturer} ${info.model}',
     );
     _resolvedBrand = detected == CameraBrand.generic ? _brand : detected;
+
+    final transport = engine.transport;
+    if (transport is PtpDisconnectNotifiable) {
+      transport.onUnexpectedDisconnect = (String reason) {
+        _idleKeepaliveTimer?.cancel();
+        _idleKeepaliveTimer = null;
+        if (!_events.isClosed) {
+          _events.add(DisconnectedEvent(reason));
+        }
+      };
+    }
 
     _ptpEventSub ??= engine.events.listen((ev) {
       if (ev.eventCode == PtpEventCodes.objectAdded && ev.firstParam != null) {
@@ -73,10 +126,12 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
         engine.invalidateCatalogCache();
       }
     });
+    _startIdleKeepalive();
   }
 
   @override
-  Future<List<CameraStorage>> listStorages() => engine.listCameraStorages();
+  Future<List<CameraStorage>> listStorages() =>
+      _trackOp(() => engine.listCameraStorages());
 
   @override
   Future<List<CameraMediaItem>> listMedia({
@@ -87,11 +142,13 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
     final numericSid = storageId != null
         ? PtpEngine.parseHandleId(storageId)
         : CameraProtocolConstants.allStorages;
-    final items = await engine.listMediaPage(
-      storageId: numericSid,
-      offset: offset,
-      limit: limit,
-      newestFirst: true,
+    final items = await _trackOp(
+      () => engine.listMediaPage(
+        storageId: numericSid,
+        offset: offset,
+        limit: limit,
+        newestFirst: true,
+      ),
     );
 
     final enriched = items.map((item) {
@@ -124,7 +181,7 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
   @override
   Future<Uint8List?> getThumbnail(String mediaId) async {
     final handle = PtpEngine.parseHandleId(mediaId);
-    final raw = await engine.getThumbnail(handle);
+    final raw = await _trackOp(() => engine.getThumbnail(handle));
     final extracted = RawPreviewExtractor.extract(
       raw,
       filename: _itemCache[mediaId]?.filename,
@@ -134,8 +191,11 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
 
   @override
   Future<Uint8List?> getLargePreview(String mediaId) async {
+    if (_itemCache[mediaId]?.mediaKind == MediaKind.video) {
+      return getThumbnail(mediaId);
+    }
     final handle = PtpEngine.parseHandleId(mediaId);
-    final raw = await engine.getLargePreview(handle);
+    final raw = await _trackOp(() => engine.getLargePreview(handle));
     final extracted = RawPreviewExtractor.extract(
       raw,
       filename: _itemCache[mediaId]?.filename,
@@ -148,8 +208,14 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
     if (_exifHeaderCache.containsKey(mediaId)) {
       return _exifHeaderCache[mediaId];
     }
+    if (_itemCache[mediaId]?.mediaKind == MediaKind.video) {
+      _exifHeaderCache[mediaId] = null;
+      return null;
+    }
     final handle = PtpEngine.parseHandleId(mediaId);
-    final header = await engine.getObjectHeaderBytes(handle, maxBytes: 131072);
+    final header = await _trackOp(
+      () => engine.getObjectHeaderBytes(handle, maxBytes: 131072),
+    );
     if (header == null || header.isEmpty) {
       _exifHeaderCache[mediaId] = null;
       return null;
@@ -165,20 +231,99 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
     required FutureOr<void> Function(Uint8List chunk) onChunk,
     void Function(TransferProgress progress)? onProgress,
     CancelToken? cancelToken,
-  }) async {
-    final handle = PtpEngine.parseHandleId(mediaId);
-    final item = _itemCache[mediaId];
-    await engine.downloadObject(
-      handle,
-      expectedSize: item?.sizeBytes,
-      onChunk: onChunk,
-      onProgress: onProgress,
-      cancelToken: cancelToken,
-    );
-  }
+  }) =>
+      _trackOp(() async {
+        final handle = PtpEngine.parseHandleId(mediaId);
+        final item = _itemCache[mediaId];
+        final expectedSize = item?.sizeBytes ?? 0;
+        final isVideo = item?.mediaKind == MediaKind.video;
+
+        // For videos (.MOV/.MP4) and large files (>=64 MiB), prefer bounded
+        // streaming GetPartialObject chunks just like Nikon SnapBridge &
+        // libgphoto2. However, never use 32-bit GetPartialObject (0x101B) when
+        // expectedSize >= 4 GiB (or unresolved 0xFFFFFFFF sentinel) without
+        // 64-bit 0x95C1 support — stream via GetObject (0x1009) instead so
+        // 32-bit offsets can never wrap around to byte 0.
+        const largeChunkedThresholdBytes = 64 * 1024 * 1024;
+        const max32BitPartialSize = 0xFFFFFFFF;
+        final requires64BitPartial = expectedSize >= max32BitPartialSize;
+        final canSafelyPartial = engine.supportsGetPartialObject &&
+            (!requires64BitPartial || engine.supportsGetPartialObject64);
+        final preferChunkedPartial = expectedSize > 0 &&
+            canSafelyPartial &&
+            (isVideo || expectedSize >= largeChunkedThresholdBytes);
+
+        if (preferChunkedPartial) {
+          var emittedBytes = 0;
+          try {
+            await engine.downloadObjectResumable(
+              handle,
+              totalSize: expectedSize,
+              chunkSize: preferredPartialChunkSize,
+              onChunk: (chunk) async {
+                emittedBytes += chunk.length;
+                await onChunk(chunk);
+              },
+              onProgress: onProgress,
+              cancelToken: cancelToken,
+            );
+            return;
+          } on PtpException catch (e) {
+            // Fall back to streaming GetObject only if the camera rejected
+            // GetPartialObject before sending any bytes.
+            if (emittedBytes == 0 &&
+                e.responseCode != null &&
+                cancelToken?.isCancelled != true) {
+              await engine.downloadObject(
+                handle,
+                expectedSize: item?.sizeBytes,
+                onChunk: onChunk,
+                onProgress: onProgress,
+                cancelToken: cancelToken,
+              );
+              return;
+            }
+            rethrow;
+          }
+        }
+
+        var emittedBytes = 0;
+        try {
+          await engine.downloadObject(
+            handle,
+            expectedSize: item?.sizeBytes,
+            onChunk: (chunk) async {
+              emittedBytes += chunk.length;
+              await onChunk(chunk);
+            },
+            onProgress: onProgress,
+            cancelToken: cancelToken,
+          );
+        } on PtpException catch (e) {
+          // Fallback if a camera rejects GetObject before sending any bytes.
+          if (emittedBytes == 0 &&
+              e.responseCode != null &&
+              expectedSize > 0 &&
+              canSafelyPartial &&
+              cancelToken?.isCancelled != true) {
+            await engine.downloadObjectResumable(
+              handle,
+              totalSize: expectedSize,
+              chunkSize: preferredPartialChunkSize,
+              onChunk: onChunk,
+              onProgress: onProgress,
+              cancelToken: cancelToken,
+            );
+            return;
+          }
+          rethrow;
+        }
+      });
 
   @override
   Future<void> disconnect() async {
+    _idleKeepaliveTimer?.cancel();
+    _idleKeepaliveTimer = null;
     await _ptpEventSub?.cancel();
     _ptpEventSub = null;
     await engine.disconnectAndClose();

@@ -156,6 +156,23 @@ class InMemoryPtpTransport implements PtpTransport {
           return emptyResult(PtpResponseCodes.invalidObjectHandle);
         }
         return emitData(obj.payloadBytes);
+      case PtpOpcodes.getPartialObject:
+        if (params.length < 3) {
+          return emptyResult(PtpResponseCodes.invalidParameter);
+        }
+        final handle = params[0];
+        final offset = params[1];
+        final maxBytes = params[2];
+        final obj = catalog.getObject(handle);
+        if (obj == null) {
+          return emptyResult(PtpResponseCodes.invalidObjectHandle);
+        }
+        if (offset < 0 || offset >= obj.payloadBytes.length) {
+          return emptyResult(PtpResponseCodes.invalidParameter);
+        }
+        final end = math.min(offset + maxBytes, obj.payloadBytes.length);
+        final slice = Uint8List.sublistView(obj.payloadBytes, offset, end);
+        return emitData(slice);
       default:
         return emptyResult(PtpResponseCodes.operationNotSupported);
     }
