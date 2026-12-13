@@ -86,6 +86,38 @@ abstract final class NikonBleUuids {
       connectionEstablishmentCharacteristic;
 }
 
+/// Decoded 1-byte enum from Nikon `00002001` (`POWER_CONTROL`) characteristic,
+/// matching SnapBridge `BlePowerControlData$Types`.
+enum NikonPowerControlState {
+  stop(0x00, 'STOP'),
+  wakeWait(0x01, 'WAKE_WAIT'),
+  invalidWake(0x02, 'INVALID_WAKE'),
+  validWake(0x03, 'VALID_WAKE'),
+  undefined(-1, 'UNDEFINED');
+
+  const NikonPowerControlState(this.code, this.label);
+
+  final int code;
+  final String label;
+
+  static NikonPowerControlState fromByte(int value) {
+    return switch (value & 0xFF) {
+      0x00 => NikonPowerControlState.stop,
+      0x01 => NikonPowerControlState.wakeWait,
+      0x02 => NikonPowerControlState.invalidWake,
+      0x03 => NikonPowerControlState.validWake,
+      _ => NikonPowerControlState.undefined,
+    };
+  }
+
+  static NikonPowerControlState tryDecode(Uint8List? bytes) {
+    if (bytes == null || bytes.isEmpty) {
+      return NikonPowerControlState.undefined;
+    }
+    return fromByte(bytes[0]);
+  }
+}
+
 class DecodedNikonTime {
   const DecodedNikonTime({
     required this.year,

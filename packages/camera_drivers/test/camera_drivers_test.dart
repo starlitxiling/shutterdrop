@@ -566,6 +566,11 @@ void main() {
       expect(info1!.deviceId, 0x12345601);
       expect(info1.deviceIdHex, '12345601');
       expect(info1.isStandby, isTrue);
+      expect(info1.isDeepSleep, isTrue);
+      expect(info1.isAutoTransfer, isFalse);
+      expect(info1.isRemoteControl, isFalse);
+      expect(info1.hasQuickWakeUp, isFalse);
+      expect(info1.requiresDeepSleepWakePulse, isTrue);
       expect(info1.statusByte, 0x01);
 
       // Raw AD 0xFF awake (statusByte=0x00)
@@ -576,8 +581,10 @@ void main() {
       expect(info2, isNotNull);
       expect(info2!.deviceId, 0xDDCCBBAA);
       expect(info2.isStandby, isFalse);
+      expect(info2.isDeepSleep, isFalse);
+      expect(info2.requiresDeepSleepWakePulse, isFalse);
 
-      // Android ScanRecord.getManufacturerSpecificData(0x0399) (stripped 5B)
+      // Android ScanRecord.getManufacturerSpecificData(0x0399) (stripped 5B, deep sleep + autoTransfer)
       final androidStripped = Uint8List.fromList(<int>[
         0x01, 0x56, 0x34, 0x12, 0x03,
       ]);
@@ -585,6 +592,21 @@ void main() {
       expect(info3, isNotNull);
       expect(info3!.deviceId, 0x12345601);
       expect(info3.isStandby, isTrue);
+      expect(info3.isAutoTransfer, isTrue);
+      expect(info3.isRemoteControl, isFalse);
+      expect(info3.hasQuickWakeUp, isFalse);
+      expect(info3.requiresDeepSleepWakePulse, isTrue);
+
+      // Deep sleep + quick wake-up + remote control (0x01 | 0x04 | 0x08 = 0x0D)
+      final quickWakeAdv = Uint8List.fromList(<int>[
+        0x01, 0x56, 0x34, 0x12, 0x0D,
+      ]);
+      final infoQuick = NikonBleAdvInfo.tryParseManufacturerData(quickWakeAdv);
+      expect(infoQuick, isNotNull);
+      expect(infoQuick!.isDeepSleep, isTrue);
+      expect(infoQuick.isRemoteControl, isTrue);
+      expect(infoQuick.hasQuickWakeUp, isTrue);
+      expect(infoQuick.requiresDeepSleepWakePulse, isFalse);
 
       // Android stripped 4B (no status byte)
       final android4B = Uint8List.fromList(<int>[0x78, 0x56, 0x34, 0x12]);
@@ -592,7 +614,38 @@ void main() {
       expect(info4, isNotNull);
       expect(info4!.deviceId, 0x12345678);
       expect(info4.isStandby, isFalse);
+      expect(info4.requiresDeepSleepWakePulse, isFalse);
       expect(info4.statusByte, isNull);
+
+      // Power control characteristic (00002001) enum decoding
+      expect(
+        NikonPowerControlState.tryDecode(Uint8List.fromList([0x00])),
+        NikonPowerControlState.stop,
+      );
+      expect(
+        NikonPowerControlState.tryDecode(Uint8List.fromList([0x01])),
+        NikonPowerControlState.wakeWait,
+      );
+      expect(
+        NikonPowerControlState.tryDecode(Uint8List.fromList([0x02])),
+        NikonPowerControlState.invalidWake,
+      );
+      expect(
+        NikonPowerControlState.tryDecode(Uint8List.fromList([0x03])),
+        NikonPowerControlState.validWake,
+      );
+      expect(
+        NikonPowerControlState.tryDecode(Uint8List.fromList([0x7F])),
+        NikonPowerControlState.undefined,
+      );
+      expect(
+        NikonPowerControlState.tryDecode(Uint8List(0)),
+        NikonPowerControlState.undefined,
+      );
+      expect(
+        NikonPowerControlState.tryDecode(null),
+        NikonPowerControlState.undefined,
+      );
 
       // Non-Nikon company ID & short buffers rejected
       final appleAdv = Uint8List.fromList(<int>[

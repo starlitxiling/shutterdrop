@@ -723,8 +723,12 @@ abstract final class NikonBleAuthHandshake {
 
 /// Parsed Nikon BLE advertising manufacturer data (`0x0399`, LE `99 03`).
 ///
-/// Paired Nikon cameras advertise `[0x99, 0x03][expectedDeviceId: u32 LE][statusByte?]`
-/// where `(statusByte & 0x01) == 1` indicates standby/sleep and `0` indicates awake.
+/// Paired Nikon cameras advertise `[0x99, 0x03][expectedDeviceId: u32 LE][lssAdInfo?]`
+/// where `lssAdInfo` bits (verified against SnapBridge `BleScanData`):
+/// - bit 0 (`0x01`): `isDeepSleep` (camera power switch OFF, low-power BLE standby)
+/// - bit 1 (`0x02`): `isAutoTransfer`
+/// - bit 2 (`0x04`): `isRemoteControl`
+/// - bit 3 (`0x08`): `hasQuickWakeUp` (`false` on Nikon Z 5 / Z 6 / Z 7 / D850)
 class NikonBleAdvInfo {
   const NikonBleAdvInfo({
     required this.deviceId,
@@ -735,11 +739,28 @@ class NikonBleAdvInfo {
   /// Expected 32-bit little-endian client Device ID advertised by the camera.
   final int deviceId;
 
-  /// `true` when `(statusByte & 0x01) != 0` (camera in powered-off standby).
+  /// `true` when `(statusByte & 0x01) != 0` (camera in powered-off deep sleep).
   final bool isStandby;
 
-  /// Raw status byte when present in the manufacturer payload.
+  /// Raw `lssAdInfo` status byte when present in the manufacturer payload.
   final int? statusByte;
+
+  /// Alias of [isStandby]: `true` when camera power switch is OFF (deep sleep).
+  bool get isDeepSleep => isStandby;
+
+  /// `true` when `(statusByte & 0x02) != 0`.
+  bool get isAutoTransfer => statusByte != null && (statusByte! & 0x02) != 0;
+
+  /// `true` when `(statusByte & 0x04) != 0`.
+  bool get isRemoteControl => statusByte != null && (statusByte! & 0x04) != 0;
+
+  /// `true` when `(statusByte & 0x08) != 0` (camera supports single-step wake).
+  bool get hasQuickWakeUp => statusByte != null && (statusByte! & 0x08) != 0;
+
+  /// `true` when the camera requires SnapBridge's two-step deep-sleep wake pulse
+  /// (brief GATT ACL connect -> 50ms -> graceful disconnect -> wait -> re-scan ->
+  /// normal GATT connect) before LSS service discovery and Blowfish auth succeed.
+  bool get requiresDeepSleepWakePulse => isDeepSleep && !hasQuickWakeUp;
 
   /// Upper-case 8-character hex representation of [deviceId].
   String get deviceIdHex =>
