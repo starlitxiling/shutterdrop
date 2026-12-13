@@ -46,8 +46,24 @@ enum WifiProtocol {
 class StreamedDiskTarget {
   StreamedDiskTarget({required this.path});
   final String path;
-  void addChunk(Uint8List chunk) {}
+  Future<void> addChunk(Uint8List chunk) async {}
   Future<void> finish() async {}
+  Future<void> abort() async {}
+}
+
+class DirectGalleryStreamTarget {
+  DirectGalleryStreamTarget({
+    required this.uri,
+    required this.filename,
+    this.isRaw = false,
+  });
+  final String uri;
+  final String filename;
+  final bool isRaw;
+  Future<void> addChunk(Uint8List chunk) async {}
+  Future<void> finish() async {}
+  Future<String> commitToGallery({int? capturedAtMillis}) async => '已保存';
+  Future<void> abort() async {}
 }
 
 Future<CameraSession> connectWifiCameraSession({
@@ -78,6 +94,21 @@ Future<String?> resolveTempFilePath(String filename) async => null;
 
 Future<StreamedDiskTarget?> openDiskStreamTarget(String filename) async => null;
 
+Future<DirectGalleryStreamTarget?> openDirectGalleryStreamTarget({
+  required String filename,
+  required String mimeType,
+  int? capturedAtMillis,
+}) async =>
+    null;
+
+Future<void> cleanupOrphanShutterDropTempFiles({
+  Duration maxAge = const Duration(minutes: 30),
+  int maxTotalBytes = 256 * 1024 * 1024,
+  Set<String> activePaths = const <String>{},
+}) async {}
+
+Future<void> deleteTempFileSafely(String? path) async {}
+
 Future<Uint8List?> readLocalFileBytes(String path) async => null;
 
 Future<int?> getLocalFileSize(String path) async => null;
@@ -94,6 +125,8 @@ Future<String> publishFileToGallery({
   required String filePath,
   required String filename,
   required String mimeType,
+  int? capturedAtMillis,
+  bool deleteSourceOnSuccess = false,
 }) async =>
     '内存校验通过';
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:typed_data';
 
 import 'package:camera_core/camera_core.dart';
@@ -61,6 +62,8 @@ class TransferTaskItem {
     this.savedLocation,
     this.localFilePath,
     this.previewBytes,
+    this.effectiveCapturedAtMillis,
+    this.isPublishingToGallery = false,
   });
 
   final CameraMediaItem item;
@@ -71,6 +74,8 @@ class TransferTaskItem {
   String? savedLocation;
   String? localFilePath;
   Uint8List? previewBytes;
+  int? effectiveCapturedAtMillis;
+  bool isPublishingToGallery;
   final CancelToken cancelToken = CancelToken();
 
   double get progress => item.sizeBytes > 0
@@ -157,6 +162,12 @@ class CameraSessionController extends ChangeNotifier {
       required int port,
     })? wifiConnector,
     Duration thumbnailPacing = const Duration(milliseconds: 25),
+    Duration postWakeupSettleDelay = const Duration(milliseconds: 5000),
+    Duration postWakeupBindRetryDelay = const Duration(milliseconds: 2500),
+    int postWakeupBindMaxAttempts = 3,
+    Duration bleWakeupScanTimeout = const Duration(seconds: 8),
+    Duration bleWakeupConnectTimeout = const Duration(seconds: 15),
+    List<Duration>? postWakeupWifiBackoffs,
   })  : _ledger = ledger ?? TransferLedger(native: native),
         _native = native ?? ShutterDropNative.instance,
         _savedCameras = savedCameras ?? SavedCameraStore(native: native),
@@ -166,7 +177,21 @@ class CameraSessionController extends ChangeNotifier {
         _localFilePicker = localFilePicker,
         _localMediaPicker = localMediaPicker,
         _customWifiConnector = wifiConnector,
-        _thumbnailPacing = thumbnailPacing {
+        _thumbnailPacing = thumbnailPacing,
+        _postWakeupSettleDelay = postWakeupSettleDelay,
+        _postWakeupBindRetryDelay = postWakeupBindRetryDelay,
+        _postWakeupBindMaxAttempts = postWakeupBindMaxAttempts.clamp(1, 5),
+        _bleWakeupScanTimeout = bleWakeupScanTimeout,
+        _bleWakeupConnectTimeout = bleWakeupConnectTimeout,
+        _postWakeupWifiBackoffs = postWakeupWifiBackoffs ??
+            const <Duration>[
+              Duration.zero,
+              Duration(milliseconds: 1500),
+              Duration(milliseconds: 2000),
+              Duration(milliseconds: 2500),
+              Duration(milliseconds: 3000),
+              Duration(milliseconds: 3500),
+            ] {
     _savedCameras.addListener(_safeNotify);
   }
 
@@ -185,6 +210,12 @@ class CameraSessionController extends ChangeNotifier {
     required int port,
   })? _customWifiConnector;
   final Duration _thumbnailPacing;
+  final Duration _postWakeupSettleDelay;
+  final Duration _postWakeupBindRetryDelay;
+  final int _postWakeupBindMaxAttempts;
+  final Duration _bleWakeupScanTimeout;
+  final Duration _bleWakeupConnectTimeout;
+  final List<Duration> _postWakeupWifiBackoffs;
 
   Future<CameraSession> _openWifiProtocolSession({
     required WifiProtocol protocol,
@@ -192,17 +223,23 @@ class CameraSessionController extends ChangeNotifier {
     required int port,
   }) async {
     final custom = _customWifiConnector;
+    final CameraSession session;
     if (custom != null) {
-      return custom(protocol: protocol, host: host, port: port);
+      session = await custom(protocol: protocol, host: host, port: port);
+    } else {
+      final identity = await _savedCameras.getOrCreateClientIdentity();
+      session = await connectWifiCameraSession(
+        protocol: protocol,
+        host: host,
+        port: port,
+        clientName: identity.clientName,
+        clientGuid: identity.ptpIpGuid,
+      );
     }
-    final identity = await _savedCameras.getOrCreateClientIdentity();
-    return connectWifiCameraSession(
-      protocol: protocol,
-      host: host,
-      port: port,
-      clientName: identity.clientName,
-      clientGuid: identity.ptpIpGuid,
-    );
+    _lastWifiProtocol = protocol;
+    _lastWifiHost = host;
+    _lastWifiPort = port;
+    return session;
   }
 
   CameraSession? _session;
@@ -232,6 +269,7 @@ class CameraSessionController extends ChangeNotifier {
   final Map<String, Uint8List> _thumbCache = {};
   final Set<String> _thumbInFlight = {};
   final Set<String> _thumbFailedIds = {};
+  final Set<String> _deferredThumbIds = {};
   Future<void> _thumbQueue = Future<void>.value();
   final Map<String, InstantPreviewData> _largePreviewCache = {};
 
@@ -246,9 +284,38 @@ class CameraSessionController extends ChangeNotifier {
   DateTime? _batchEndedAt;
   bool _autoSleepOnClose = true;
   bool _processingQueue = false;
+  Future<void> _publishChain = Future<void>.value();
+  final Queue<Future<void>> _inFlightPublishes = Queue<Future<void>>();
+  TransferTaskItem? _activeDownloadTask;
+  int? _lastAssignedCaptureMillis;
+  int? _connectedWifiFrequencyMhz;
+  int? _connectedWifiLinkSpeedMbps;
+  WifiProtocol? _lastWifiProtocol;
+  String? _lastWifiHost;
+  int? _lastWifiPort;
+  bool _keepScreenOnHeld = false;
   bool _disposed = false;
   int _totalTransferredBytes = 0;
   double _currentSpeedBytesPerSec = 0;
+
+  void _syncKeepScreenOn() {
+    if (_disposed) return;
+    final shouldKeepOn =
+        isConnected || _processingQueue || activeTransferCount > 0;
+    if (shouldKeepOn == _keepScreenOnHeld) return;
+    _keepScreenOnHeld = shouldKeepOn;
+    unawaited(_native.setKeepScreenOn(shouldKeepOn));
+  }
+
+  void _recordBoundWifiRadio(WifiBindResult res) {
+    if (!res.bound) return;
+    if (res.frequencyMhz != null && res.frequencyMhz! > 0) {
+      _connectedWifiFrequencyMhz = res.frequencyMhz;
+    }
+    if (res.linkSpeedMbps != null && res.linkSpeedMbps! > 0) {
+      _connectedWifiLinkSpeedMbps = res.linkSpeedMbps;
+    }
+  }
 
   void _safeNotify() {
     if (!_disposed) {
@@ -275,6 +342,14 @@ class CameraSessionController extends ChangeNotifier {
   String? get lastSleepNotice => _lastSleepNotice;
   String? get lastShareFeedback => _lastShareFeedback;
   String? get localIpAddress => _localIpAddress;
+  int? get connectedWifiFrequencyMhz => _connectedWifiFrequencyMhz;
+  int? get connectedWifiLinkSpeedMbps => _connectedWifiLinkSpeedMbps;
+  bool get isConnectedWifi24Ghz =>
+      _connectedWifiFrequencyMhz != null &&
+      _connectedWifiFrequencyMhz! >= 2400 &&
+      _connectedWifiFrequencyMhz! < 3000;
+  bool get isConnectedWifi5Ghz =>
+      _connectedWifiFrequencyMhz != null && _connectedWifiFrequencyMhz! >= 4900;
 
   CameraBrand get activeBrand => _session?.brand ?? CameraBrand.generic;
   CameraConnectionKind? get connectionKind => _session?.connectionKind;
@@ -359,6 +434,7 @@ class CameraSessionController extends ChangeNotifier {
     var totalBytes = 0;
     var transferredBytes = 0;
     TransferTaskItem? downloading;
+    TransferTaskItem? publishing;
     TransferTaskItem? firstQueued;
     String? failureSummary;
 
@@ -375,7 +451,11 @@ class CameraSessionController extends ChangeNotifier {
           failureSummary ??= _summarizeTransferError(t.errorMessage);
         case TransferStatus.downloading:
           active++;
-          downloading ??= t;
+          if (t.isPublishingToGallery) {
+            publishing ??= t;
+          } else {
+            downloading ??= t;
+          }
           transferredBytes += size > 0
               ? t.bytesReceived.clamp(0, size)
               : t.bytesReceived;
@@ -388,9 +468,17 @@ class CameraSessionController extends ChangeNotifier {
     }
 
     final totalCount = liveTasks.length;
-    final currentTask = downloading ?? firstQueued;
+    final activeLive = _activeDownloadTask;
+    final currentTask = (activeLive != null &&
+            activeLive.status == TransferStatus.downloading &&
+            !activeLive.isPublishingToGallery &&
+            liveTasks.contains(activeLive))
+        ? activeLive
+        : (downloading ?? publishing ?? firstQueued);
+    final currentPos = currentTask != null ? liveTasks.indexOf(currentTask) : -1;
     final currentIndex = active > 0
-        ? (completed + failed + 1).clamp(1, totalCount)
+        ? (currentPos >= 0 ? currentPos + 1 : (completed + failed + 1))
+            .clamp(1, totalCount)
         : completed;
     final double overallProgress;
     if (totalBytes > 0) {
@@ -437,15 +525,109 @@ class CameraSessionController extends ChangeNotifier {
     final msg = (raw ?? '').trim();
     if (msg.isEmpty) return '相机 Wi-Fi 断开';
     final lower = msg.toLowerCase();
-    if (lower.contains('socket') ||
+    if (lower.contains('not connected') ||
+        lower.contains('socket') ||
         lower.contains('broken pipe') ||
         lower.contains('connection') ||
         lower.contains('未连接') ||
-        lower.contains('timeout') ||
+        lower.contains('已断开') ||
         lower.contains('closed')) {
-      return '相机 Wi-Fi 断开';
+      return '相机连接已断开';
+    }
+    if (lower.contains('timeout') || lower.contains('超时')) {
+      return '传输超时，请靠近相机后重试';
+    }
+    if (lower.contains('no space') ||
+        lower.contains('enospc') ||
+        lower.contains('空间不足')) {
+      return '手机存储空间不足';
     }
     return msg.length > 28 ? '${msg.substring(0, 28)}…' : msg;
+  }
+
+  static String _formatTransferError(
+    Object error, {
+    int receivedBytes = 0,
+  }) {
+    final progressTag = receivedBytes > 0
+        ? (receivedBytes >= 1024 * 1024
+            ? '已传 ${(receivedBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+            : '已传 ${(receivedBytes / 1024).toStringAsFixed(0)} KB')
+        : null;
+
+    if (error is PtpException && error.responseCode != null) {
+      final codeHex =
+          '0x${error.responseCode!.toRadixString(16).padLeft(4, '0').toUpperCase()}';
+      final opLabel =
+          error.opcode != null ? PtpOpcodes.nameOf(error.opcode!) : 'PTP';
+      final detail = progressTag != null
+          ? '$opLabel $codeHex · $progressTag'
+          : '$opLabel $codeHex';
+      return '相机拒绝传输（$detail）';
+    }
+
+    final msg = error.toString().trim();
+    final lower = msg.toLowerCase();
+    if (lower.contains('not connected') ||
+        lower.contains('socket closed') ||
+        lower.contains('broken pipe') ||
+        lower.contains('connection reset') ||
+        lower.contains('connection aborted')) {
+      final cause = lower.contains('event socket')
+          ? '事件通道断开'
+          : (lower.contains('reset')
+              ? '连接被重置'
+              : (lower.contains('socket closed') ? '相机主动断开' : '连接已断开'));
+      final detail = progressTag != null ? '$progressTag · $cause' : cause;
+      return '相机连接已断开（$detail），请重新连接后再重试';
+    }
+    if (error is TimeoutException || lower.contains('timed out')) {
+      final detail = progressTag != null ? '（$progressTag）' : '';
+      return '传输等待超时$detail，请靠近相机并保持亮屏后重试';
+    }
+    if (lower.contains('no space') || lower.contains('enospc')) {
+      return '手机剩余存储空间不足，无法写入文件';
+    }
+    return progressTag != null ? '$msg（$progressTag）' : msg;
+  }
+
+  /// Sorts a batch of selected media items in chronological **oldest-first**
+  /// order so older shots enter Android MediaStore / iOS Photos before newer
+  /// shots. Combined with `DATE_TAKEN` / `creationDate`, this guarantees phone
+  /// galleries (sorted newest-on-top by `DATE_ADDED` or `DATE_TAKEN`) display
+  /// newer shots on top and older shots below — matching user intuition.
+  static List<CameraMediaItem> sortItemsForChronologicalImport(
+    List<CameraMediaItem> items, {
+    List<CameraMediaItem> galleryOrder = const [],
+  }) {
+    if (items.length <= 1) return List<CameraMediaItem>.of(items);
+    final galleryIndexById = <String, int>{
+      for (var i = 0; i < galleryOrder.length; i++) galleryOrder[i].id: i,
+    };
+    final originalIndex = <String, int>{
+      for (var i = 0; i < items.length; i++) items[i].id: i,
+    };
+    final sorted = List<CameraMediaItem>.of(items);
+    sorted.sort((a, b) {
+      final da = a.captureDate;
+      final db = b.captureDate;
+      if (da != null && db != null && da != db) {
+        return da.compareTo(db);
+      }
+      final ga = galleryIndexById[a.id];
+      final gb = galleryIndexById[b.id];
+      if (ga != null && gb != null && ga != gb) {
+        // Gallery is newest-first (index 0 = newest), so larger index = older.
+        return gb.compareTo(ga);
+      }
+      final nameCmp =
+          a.filename.toLowerCase().compareTo(b.filename.toLowerCase());
+      if (nameCmp != 0) return nameCmp;
+      final idCmp = a.id.compareTo(b.id);
+      if (idCmp != 0) return idCmp;
+      return (originalIndex[a.id] ?? 0).compareTo(originalIndex[b.id] ?? 0);
+    });
+    return sorted;
   }
 
   int get pickedCount => _allMedia.where(isPicked).length;
@@ -592,27 +774,125 @@ class CameraSessionController extends ChangeNotifier {
     );
   }
 
+  Future<bool> _delayCancellable(Duration delay, int generation) async {
+    if (delay <= Duration.zero) return !_isConnectCancelled(generation);
+    const slice = Duration(milliseconds: 200);
+    var remaining = delay;
+    while (remaining > Duration.zero) {
+      if (_isConnectCancelled(generation)) return false;
+      final step = remaining > slice ? slice : remaining;
+      await Future<void>.delayed(step);
+      remaining -= step;
+    }
+    return !_isConnectCancelled(generation);
+  }
+
+  Future<WifiBindResult> _bindCameraWifiWithWakeupRetry({
+    required CameraBrand brand,
+    required String ssid,
+    required String passphrase,
+    required String? savedBssid,
+    required bool bleWakeTriggered,
+    required int generation,
+    required bool isSimulatedBle,
+  }) async {
+    final maxAttempts = bleWakeTriggered ? _postWakeupBindMaxAttempts : 1;
+    final cleanSavedBssid = SavedCameraProfile.normalizeWifiBssid(savedBssid);
+    WifiBindResult lastResult = const WifiBindResult(bound: false);
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      if (_isConnectCancelled(generation)) {
+        return const WifiBindResult(bound: false);
+      }
+      if (attempt > 0) {
+        _setSmartConnectStep(
+          '相机热点仍在启动，正在重新接入「$ssid」（第 ${attempt + 1}/$maxAttempts 次）…',
+        );
+        final wait = isSimulatedBle
+            ? const Duration(milliseconds: 50)
+            : _postWakeupBindRetryDelay;
+        if (!await _delayCancellable(wait, generation)) {
+          return const WifiBindResult(bound: false);
+        }
+      } else {
+        _setSmartConnectStep('正在接入相机热点「$ssid」…');
+      }
+      // During cold BLE wakeup retries, keep saved BSSID on early attempts so
+      // Android scans silently without flashing system Wi-Fi popups while the
+      // camera AP boots. Drop BSSID only on the final fallback attempt, and
+      // never wipe the stored BSSID on timeout or cancellation.
+      final isFinalAttempt = attempt == maxAttempts - 1;
+      final useBssid = (!bleWakeTriggered || !isFinalAttempt || maxAttempts == 1)
+          ? cleanSavedBssid
+          : null;
+      final allowInlineFallback = !bleWakeTriggered;
+      lastResult = await _bindCameraWifiWithBssidFallback(
+        brand: brand,
+        ssid: ssid,
+        passphrase: passphrase,
+        savedBssid: useBssid,
+        generation: generation,
+        allowBssidFallback: allowInlineFallback,
+        timeout: bleWakeTriggered ? const Duration(seconds: 12) : null,
+      );
+      if (_isConnectCancelled(generation)) {
+        if (lastResult.bound) {
+          await _unbindCameraWifiSafely();
+        }
+        return const WifiBindResult(bound: false);
+      }
+      if (lastResult.bound) {
+        return lastResult;
+      }
+    }
+    return lastResult;
+  }
+
   Future<WifiBindResult> _bindCameraWifiWithBssidFallback({
     required CameraBrand brand,
     required String ssid,
     required String passphrase,
     required String? savedBssid,
+    required int generation,
+    bool allowBssidFallback = true,
+    Duration? timeout,
   }) async {
+    if (_isConnectCancelled(generation)) {
+      return const WifiBindResult(bound: false);
+    }
     final cleanBssid = SavedCameraProfile.normalizeWifiBssid(savedBssid);
     final firstResult = await _native.bindToCameraWifiDetailed(
       ssid: ssid,
       passphrase: passphrase,
       bssid: cleanBssid,
+      timeout: timeout,
     );
+    if (_isConnectCancelled(generation)) {
+      if (firstResult.bound) {
+        await _unbindCameraWifiSafely();
+      }
+      return const WifiBindResult(bound: false);
+    }
     if (firstResult.bound) {
       return firstResult;
     }
-    if (cleanBssid != null) {
-      await _savedCameras.clearWifiBssid(brand);
-      return _native.bindToCameraWifiDetailed(
+    if (allowBssidFallback && cleanBssid != null) {
+      final secondResult = await _native.bindToCameraWifiDetailed(
         ssid: ssid,
         passphrase: passphrase,
+        timeout: timeout,
       );
+      if (_isConnectCancelled(generation)) {
+        if (secondResult.bound) {
+          await _unbindCameraWifiSafely();
+        }
+        return const WifiBindResult(bound: false);
+      }
+      // Clear stale BSSID only after SSID-only connect actually succeeds
+      // without reporting a replacement BSSID (never wipe on failure/cancel).
+      if (secondResult.bound && secondResult.bssid == null) {
+        await _savedCameras.clearWifiBssid(brand);
+      }
+      return secondResult;
     }
     return firstResult;
   }
@@ -851,6 +1131,7 @@ class CameraSessionController extends ChangeNotifier {
       _autoSleepOnClose = true;
     }
     unawaited(_syncAutoSleepNativeConfig());
+    unawaited(cleanupOrphanShutterDropTempFiles());
     _nativeSub ??= _native.nativeEvents.listen(_onNativeEvent);
     await refreshUsbCameras();
     _localIpAddress = await _native.getLocalIpAddress();
@@ -883,6 +1164,11 @@ class CameraSessionController extends ChangeNotifier {
 
   Future<bool> _attachSession(CameraSession session) async {
     _session = session;
+    if (session is PtpCameraSession) {
+      session.preferredPartialChunkSize =
+          isConnectedWifi5Ghz ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
+    }
+    _syncKeepScreenOn();
     unawaited(_syncAutoSleepNativeConfig(brand: session.brand));
     _sessionSub = session.events.listen(_onSessionEvent);
     _storages = await session.listStorages();
@@ -909,6 +1195,8 @@ class CameraSessionController extends ChangeNotifier {
       } else {
         unawaited(reloadMedia());
       }
+    } else if (event is DisconnectedEvent) {
+      _safeNotify();
     }
   }
 
@@ -1020,6 +1308,7 @@ class CameraSessionController extends ChangeNotifier {
         return false;
       }
       if (currentBind.bound) {
+        _recordBoundWifiRadio(currentBind);
         final candidateHosts = <String>{
           if (cleanOverrideHost.isNotEmpty) cleanOverrideHost,
           if (currentBind.gatewayIp != null &&
@@ -1139,25 +1428,27 @@ class CameraSessionController extends ChangeNotifier {
             preferredPass = outcome.passphrase!;
           }
           if (bleWakeTriggered) {
-            _setSmartConnectStep('蓝牙已唤醒相机，等待热点启动…');
-            await Future<void>.delayed(
-              Duration(milliseconds: ble.isSimulatedBle ? 100 : 4200),
-            );
-            if (_isConnectCancelled(gen)) return false;
+            _setSmartConnectStep('蓝牙已唤醒相机，等待相机启动 Wi-Fi 热点…');
+            final settle = ble.isSimulatedBle
+                ? const Duration(milliseconds: 100)
+                : _postWakeupSettleDelay;
+            if (!await _delayCancellable(settle, gen)) return false;
           }
         }
       }
 
       // Level 3b: Bind remembered / user-entered camera SSID + BSSID fast join
-      // + 3-attempt PTP/IP retry (with VPN hijack fast short-circuit)
+      // (with post-BLE-wakeup AP boot retry) + PTP/IP retry
       if (knownSsid.isNotEmpty) {
         _wakeupPhase = WakeupPhase.bindingWifi;
-        _setSmartConnectStep('正在接入相机热点「$knownSsid」…');
-        final bindRes = await _bindCameraWifiWithBssidFallback(
+        final bindRes = await _bindCameraWifiWithWakeupRetry(
           brand: brand,
           ssid: knownSsid,
           passphrase: preferredPass,
           savedBssid: _matchingSavedBssid(saved, knownSsid),
+          bleWakeTriggered: bleWakeTriggered,
+          generation: gen,
+          isSimulatedBle: ble.isSimulatedBle,
         );
         if (_isConnectCancelled(gen)) {
           if (bindRes.bound) {
@@ -1166,6 +1457,7 @@ class CameraSessionController extends ChangeNotifier {
           return false;
         }
         if (bindRes.bound) {
+          _recordBoundWifiRadio(bindRes);
           _wakeupPhase = WakeupPhase.connectingHighSpeed;
           final hosts = <String>{
             if (cleanOverrideHost.isNotEmpty) cleanOverrideHost,
@@ -1182,17 +1474,16 @@ class CameraSessionController extends ChangeNotifier {
             hosts: hosts,
             port: targetPort,
             generation: gen,
-            attemptTimeout: const Duration(seconds: 6),
+            attemptTimeout: bleWakeTriggered
+                ? const Duration(seconds: 8)
+                : const Duration(seconds: 6),
             backoffs: bleWakeTriggered
-                ? const [
-                    Duration.zero,
-                    Duration(milliseconds: 1200),
-                    Duration(milliseconds: 2200),
-                  ]
+                ? _postWakeupWifiBackoffs
                 : const [
                     Duration.zero,
-                    Duration(milliseconds: 900),
-                    Duration(milliseconds: 1800),
+                    Duration(milliseconds: 1000),
+                    Duration(milliseconds: 1500),
+                    Duration(milliseconds: 2000),
                   ],
             stepPrefix: '热点已接入，正在建立高速通道…',
             wifiBound: true,
@@ -1235,9 +1526,10 @@ class CameraSessionController extends ChangeNotifier {
 
       if (_isConnectCancelled(gen)) return false;
 
-      // Level 4: Brand-prefix auto Wi-Fi picker (only when passphrase is known
-      // so WPA2 camera hotspots never cause a guaranteed 25-45s dead hang)
-      if (preferredPass.isNotEmpty) {
+      // Level 4: Brand-prefix auto Wi-Fi picker — skip when an exact known SSID
+      // already failed Level 3b so we never stack 3 extra 35s system Wi-Fi
+      // pickers on top of a failed wakeup.
+      if (preferredPass.isNotEmpty && knownSsid.isEmpty) {
         final prefixes = profile.wifiSsidPrefixes.isNotEmpty
             ? profile.wifiSsidPrefixes
             : <String>[brand.englishName];
@@ -1255,6 +1547,7 @@ class CameraSessionController extends ChangeNotifier {
             return false;
           }
           if (prefixBind.bound) {
+            _recordBoundWifiRadio(prefixBind);
             final hosts = <String>{
               if (cleanOverrideHost.isNotEmpty) cleanOverrideHost,
               if (prefixBind.gatewayIp != null &&
@@ -1516,6 +1809,7 @@ class CameraSessionController extends ChangeNotifier {
         ssid: ssid,
         passphrase: creds.passphrase,
         savedBssid: _matchingSavedBssid(savedForBrand, ssid),
+        generation: gen,
       );
       if (_isConnectCancelled(gen)) {
         if (bindRes.bound) {
@@ -1532,6 +1826,7 @@ class CameraSessionController extends ChangeNotifier {
         await disconnect();
         return false;
       }
+      _recordBoundWifiRadio(bindRes);
 
       final retryHosts = <String>{
         host,
@@ -1620,9 +1915,12 @@ class CameraSessionController extends ChangeNotifier {
     String passphrase = '',
     bool bindOsWifi = false,
   }) async {
+    final gen = ++_connectGeneration;
     _lastSleepNotice = null;
     await _ensureSavedCamerasLoaded();
+    if (_isConnectCancelled(gen)) return false;
     await disconnect();
+    if (_isConnectCancelled(gen)) return false;
     _isConnecting = true;
     _statusError = null;
     _vpnHijackDetected = false;
@@ -1639,10 +1937,18 @@ class CameraSessionController extends ChangeNotifier {
           ssid: ssid.trim(),
           passphrase: passphrase,
           savedBssid: _matchingSavedBssid(savedForBrand, ssid),
+          generation: gen,
         );
+        if (_isConnectCancelled(gen)) {
+          if (bindRes.bound) {
+            await _unbindCameraWifiSafely();
+          }
+          return false;
+        }
         if (!bindRes.bound) {
           throw StateError('无法绑定到相机 Wi-Fi "$ssid"');
         }
+        _recordBoundWifiRadio(bindRes);
         wifiBound = true;
         capturedBssid = bindRes.bssid;
         if (resolvedHost.isEmpty &&
@@ -1825,9 +2131,12 @@ class CameraSessionController extends ChangeNotifier {
     String passphrase = '',
     bool simulated = false,
   }) async {
+    final gen = ++_connectGeneration;
     _lastSleepNotice = null;
     await _ensureSavedCamerasLoaded();
+    if (_isConnectCancelled(gen)) return false;
     await disconnect();
+    if (_isConnectCancelled(gen)) return false;
     _isConnecting = true;
     _statusError = null;
     _vpnHijackDetected = false;
@@ -1844,16 +2153,22 @@ class CameraSessionController extends ChangeNotifier {
 
       if (simulated) {
         await ble.connectSimulatedBle();
+        if (_isConnectCancelled(gen)) return false;
         await ble.wakeupCameraWifi(
           brand: brand,
           savedCameras: _savedCameras,
         );
+        if (_isConnectCancelled(gen)) return false;
         _wakeupPhase = WakeupPhase.connectingHighSpeed;
         _wakeupStatusMessage =
             'BLE 唤醒成功，已切换至 ${profile.highSpeedProtocolLabel} 高速直传…';
         notifyListeners();
 
         final session = await _simulatorStarter(brand);
+        if (_isConnectCancelled(gen)) {
+          await session.disconnect();
+          return false;
+        }
         final ok = await _attachSession(session);
         if (ok) {
           _isPowerOffSession = true;
@@ -1873,7 +2188,6 @@ class CameraSessionController extends ChangeNotifier {
           : (saved != null && saved.lastGatewayHost.trim().isNotEmpty
               ? saved.lastGatewayHost.trim()
               : profile.defaultGatewayHost);
-      final gen = ++_connectGeneration;
       _lastWifiProbeError = null;
 
       // Step 1 & 2: Reconnect saved BLE camera if needed and run brand-verified BLE Wi-Fi wakeup (1 fast Nikon retry on pre-auth drop).
@@ -1918,10 +2232,13 @@ class CameraSessionController extends ChangeNotifier {
       }
 
       if (bleWakeSucceeded) {
-        // Allow realistic camera Wi-Fi AP bring-up time (3.5-6.5s).
+        // Allow realistic camera Wi-Fi AP bring-up time after BLE wakeup.
         _wakeupStatusMessage = '蓝牙已唤醒相机，等待相机 Wi-Fi 热点启动…';
         notifyListeners();
-        await Future<void>.delayed(const Duration(milliseconds: 4200));
+        final settle = ble.isSimulatedBle
+            ? const Duration(milliseconds: 100)
+            : _postWakeupSettleDelay;
+        if (!await _delayCancellable(settle, gen)) return false;
       } else if (targetSsid.isEmpty && host.trim().isEmpty) {
         // Check if phone is already on camera Wi-Fi before giving up.
         final currentBind = await _native.bindToCurrentCameraWifi();
@@ -1947,7 +2264,14 @@ class CameraSessionController extends ChangeNotifier {
 
       // Probe current Wi-Fi first before binding to avoid redundant Android prompts.
       final currentBind = await _native.bindToCurrentCameraWifi();
+      if (_isConnectCancelled(gen)) {
+        if (currentBind.bound) {
+          await _unbindCameraWifiSafely();
+        }
+        return false;
+      }
       if (currentBind.bound) {
+        _recordBoundWifiRadio(currentBind);
         final currentHosts = <String>{
           resolvedGatewayHost,
           if (currentBind.gatewayIp != null &&
@@ -1997,12 +2321,21 @@ class CameraSessionController extends ChangeNotifier {
         _wakeupPhase = WakeupPhase.bindingWifi;
         _wakeupStatusMessage = '正在连接相机热点 "$targetSsid"…';
         notifyListeners();
-        final bindRes = await _bindCameraWifiWithBssidFallback(
+        final bindRes = await _bindCameraWifiWithWakeupRetry(
           brand: brand,
           ssid: targetSsid,
           passphrase: targetPass,
           savedBssid: _matchingSavedBssid(saved, targetSsid),
+          bleWakeTriggered: bleWakeSucceeded,
+          generation: gen,
+          isSimulatedBle: ble.isSimulatedBle,
         );
+        if (_isConnectCancelled(gen)) {
+          if (bindRes.bound) {
+            await _unbindCameraWifiSafely();
+          }
+          return false;
+        }
         if (!bindRes.bound) {
           _wakeupPhase = WakeupPhase.idle;
           _wakeupStatusMessage = null;
@@ -2011,6 +2344,7 @@ class CameraSessionController extends ChangeNotifier {
           await disconnect();
           return false;
         }
+        _recordBoundWifiRadio(bindRes);
         wifiBound = true;
         capturedBssid = bindRes.bssid;
         if (bindRes.gatewayIp != null &&
@@ -2027,7 +2361,14 @@ class CameraSessionController extends ChangeNotifier {
           ssidPrefix: profile.wifiSsidPrefixes.first,
           passphrase: targetPass,
         );
+        if (_isConnectCancelled(gen)) {
+          if (prefixBind.bound) {
+            await _unbindCameraWifiSafely();
+          }
+          return false;
+        }
         if (prefixBind.bound) {
+          _recordBoundWifiRadio(prefixBind);
           wifiBound = true;
           capturedBssid = prefixBind.bssid;
           if (prefixBind.gatewayIp != null &&
@@ -2037,6 +2378,8 @@ class CameraSessionController extends ChangeNotifier {
           }
         }
       }
+
+      if (_isConnectCancelled(gen)) return false;
 
       _wakeupPhase = WakeupPhase.connectingHighSpeed;
       _wakeupStatusMessage = '正在建立 ${profile.highSpeedProtocolLabel} 高速通道…';
@@ -2051,20 +2394,24 @@ class CameraSessionController extends ChangeNotifier {
         hosts: hosts,
         port: targetPort,
         generation: gen,
-        attemptTimeout: const Duration(seconds: 6),
+        attemptTimeout: bleWakeSucceeded
+            ? const Duration(seconds: 8)
+            : const Duration(seconds: 6),
         backoffs: bleWakeSucceeded
-            ? const [
-                Duration.zero,
-                Duration(milliseconds: 1200),
-                Duration(milliseconds: 2200),
-              ]
+            ? _postWakeupWifiBackoffs
             : const [
                 Duration.zero,
-                Duration(milliseconds: 900),
-                Duration(milliseconds: 1800),
+                Duration(milliseconds: 1000),
+                Duration(milliseconds: 1500),
+                Duration(milliseconds: 2000),
               ],
         wifiBound: wifiBound,
       );
+      if (_isConnectCancelled(gen)) {
+        await connected?.session.disconnect();
+        await _unbindCameraWifiSafely();
+        return false;
+      }
       if (connected == null || !await _attachSession(connected.session)) {
         _wakeupPhase = WakeupPhase.idle;
         _wakeupStatusMessage = null;
@@ -2096,14 +2443,17 @@ class CameraSessionController extends ChangeNotifier {
       );
       return true;
     } catch (e) {
+      if (_isConnectCancelled(gen)) return false;
       _wakeupPhase = WakeupPhase.idle;
       _wakeupStatusMessage = null;
       _statusError = '关机 BLE 唤醒连接失败: $e';
       await disconnect();
       return false;
     } finally {
-      _isConnecting = false;
-      notifyListeners();
+      if (!_disposed && gen == _connectGeneration) {
+        _isConnecting = false;
+        _safeNotify();
+      }
     }
   }
 
@@ -2116,10 +2466,12 @@ class CameraSessionController extends ChangeNotifier {
     SavedCameraProfile? saved,
     required String serviceUuid,
     required int generation,
-    Duration scanTimeout = const Duration(seconds: 4),
-    Duration connectTimeout = const Duration(seconds: 12),
+    Duration? scanTimeout,
+    Duration? connectTimeout,
     Duration retryDelay = const Duration(milliseconds: 450),
   }) async {
+    final effectiveScanTimeout = scanTimeout ?? _bleWakeupScanTimeout;
+    final effectiveConnectTimeout = connectTimeout ?? _bleWakeupConnectTimeout;
     var usedRetry = false;
     var connectedId = ble.connectedDeviceId?.trim();
     var connectedName = ble.connectedDeviceName;
@@ -2130,8 +2482,8 @@ class CameraSessionController extends ChangeNotifier {
         ble: ble,
         saved: saved,
         serviceUuid: serviceUuid,
-        scanTimeout: scanTimeout,
-        connectTimeout: connectTimeout,
+        scanTimeout: effectiveScanTimeout,
+        connectTimeout: effectiveConnectTimeout,
         generation: generation,
       );
       if (_isConnectCancelled(generation)) return null;
@@ -2157,7 +2509,7 @@ class CameraSessionController extends ChangeNotifier {
                     deviceName: connectedName,
                     serviceUuid: serviceUuid,
                   )
-                  .timeout(connectTimeout);
+                  .timeout(effectiveConnectTimeout);
             } catch (e, st) {
               debugPrint(
                 'CameraSessionController._wakeupSavedCameraWithSingleRetry(discoveryRetry, $brand, $connectedId) failed: $e\n$st',
@@ -2170,8 +2522,8 @@ class CameraSessionController extends ChangeNotifier {
               ble: ble,
               saved: saved,
               serviceUuid: serviceUuid,
-              scanTimeout: scanTimeout,
-              connectTimeout: connectTimeout,
+              scanTimeout: effectiveScanTimeout,
+              connectTimeout: effectiveConnectTimeout,
               generation: generation,
             );
           }
@@ -2210,7 +2562,7 @@ class CameraSessionController extends ChangeNotifier {
                   deviceName: connectedName,
                   serviceUuid: serviceUuid,
                 )
-                .timeout(connectTimeout);
+                .timeout(effectiveConnectTimeout);
           } catch (e, st) {
             debugPrint(
               'CameraSessionController._wakeupSavedCameraWithSingleRetry($brand, $connectedId) failed: $e\n$st',
@@ -2223,8 +2575,8 @@ class CameraSessionController extends ChangeNotifier {
             ble: ble,
             saved: saved,
             serviceUuid: serviceUuid,
-            scanTimeout: scanTimeout,
-            connectTimeout: connectTimeout,
+            scanTimeout: effectiveScanTimeout,
+            connectTimeout: effectiveConnectTimeout,
             generation: generation,
           );
           reconnected = rec.connected;
@@ -2363,6 +2715,7 @@ class CameraSessionController extends ChangeNotifier {
     _thumbCache.clear();
     _thumbInFlight.clear();
     _thumbFailedIds.clear();
+    _deferredThumbIds.clear();
     _hasMoreMedia = false;
     _isLoadingMoreMedia = false;
     _largePreviewCache.clear();
@@ -2370,6 +2723,11 @@ class CameraSessionController extends ChangeNotifier {
     _selectedStorageId = null;
     _isPowerOffSession = false;
     _wakeupPhase = WakeupPhase.idle;
+    _connectedWifiFrequencyMhz = null;
+    _connectedWifiLinkSpeedMbps = null;
+    _lastWifiProtocol = null;
+    _lastWifiHost = null;
+    _lastWifiPort = null;
 
     final sub = _sessionSub;
     _sessionSub = null;
@@ -2379,12 +2737,25 @@ class CameraSessionController extends ChangeNotifier {
 
     final current = _session;
     _session = null;
+    _syncKeepScreenOn();
     // Always unbind camera Wi-Fi unconditionally so a failed protocol
     // handshake after Wi-Fi bind never traps the process on a no-internet AP.
     await _unbindCameraWifiSafely();
     if (current != null) {
       await current.disconnect();
     }
+    final activeTempPaths = _tasks
+        .where(
+          (t) =>
+              t.localFilePath != null &&
+              (t.status == TransferStatus.queued ||
+                  t.status == TransferStatus.downloading),
+        )
+        .map((t) => t.localFilePath!)
+        .toSet();
+    unawaited(
+      cleanupOrphanShutterDropTempFiles(activePaths: activeTempPaths),
+    );
     _safeNotify();
   }
 
@@ -2498,6 +2869,13 @@ class CameraSessionController extends ChangeNotifier {
     final session = _session;
     if (session == null || !session.isConnected) return Future.value(null);
 
+    // Yield the single PTP/IP command socket to active full-file transfers so
+    // background gallery thumbnails never steal bandwidth during imports.
+    if (_processingQueue) {
+      _deferredThumbIds.add(id);
+      return Future.value(null);
+    }
+
     _thumbInFlight.add(id);
     final completer = Completer<Uint8List?>();
     _thumbQueue = _thumbQueue.catchError((_) {}).then((_) async {
@@ -2507,13 +2885,18 @@ class CameraSessionController extends ChangeNotifier {
             _session == session &&
             session.isConnected &&
             !_thumbCache.containsKey(id)) {
-          final data = await session.getThumbnail(id);
-          if (data != null && data.isNotEmpty) {
-            _thumbCache[id] = data;
-            result = data;
-            _safeNotify();
+          if (_processingQueue) {
+            _deferredThumbIds.add(id);
+            result = null;
           } else {
-            _thumbFailedIds.add(id);
+            final data = await session.getThumbnail(id);
+            if (data != null && data.isNotEmpty) {
+              _thumbCache[id] = data;
+              result = data;
+              _safeNotify();
+            } else {
+              _thumbFailedIds.add(id);
+            }
           }
         } else {
           result = _thumbCache[id];
@@ -2529,12 +2912,22 @@ class CameraSessionController extends ChangeNotifier {
       }
       if (_thumbnailPacing > Duration.zero &&
           !_disposed &&
+          !_processingQueue &&
           _session == session &&
           session.isConnected) {
         await Future<void>.delayed(_thumbnailPacing);
       }
     });
     return completer.future;
+  }
+
+  void _resumeDeferredThumbnails() {
+    if (_deferredThumbIds.isEmpty || _disposed || _processingQueue) return;
+    final pending = _deferredThumbIds.toList(growable: false);
+    _deferredThumbIds.clear();
+    for (final id in pending) {
+      unawaited(ensureThumbnail(id));
+    }
   }
 
   Future<InstantPreviewData?> fetchInstantPreview(CameraMediaItem item) async {
@@ -2544,15 +2937,21 @@ class CameraSessionController extends ChangeNotifier {
     if (session == null) return null;
 
     try {
-      final raw = await session.getLargePreview(item.id) ??
-          await session.getThumbnail(item.id);
+      final isVideo = item.mediaKind == MediaKind.video;
+      // Skip Nikon 0x90C4 large thumb and 128 KB EXIF header probe for video
+      // handles — cameras reject or stall on still-only preview opcodes.
+      final raw = isVideo
+          ? await session.getThumbnail(item.id)
+          : (await session.getLargePreview(item.id) ??
+              await session.getThumbnail(item.id));
       if (raw == null || raw.isEmpty) return null;
       final extracted = RawPreviewExtractor.extract(
         raw,
         filename: item.filename,
       );
       var exif = ExifParser.merge(extracted?.exif, item.exif);
-      if ((exif == null || !exif.hasExposureInfo) &&
+      if (!isVideo &&
+          (exif == null || !exif.hasExposureInfo) &&
           session is CameraExifHeaderProvider) {
         try {
           final headerExif = await (session as CameraExifHeaderProvider)
@@ -2704,12 +3103,13 @@ class CameraSessionController extends ChangeNotifier {
       }
       final target = await openDiskStreamTarget(outName);
       if (target != null) {
-        target.addChunk(outBytes);
+        await target.addChunk(outBytes);
         await target.finish();
         final savedLocation = await publishFileToGallery(
           filePath: target.path,
           filename: outName,
           mimeType: outputIsJpeg ? 'image/jpeg' : 'image/png',
+          capturedAtMillis: item.captureDate?.millisecondsSinceEpoch,
         );
         _lastShareFeedback = '已存入 $savedLocation ($outName)';
         return _lastShareFeedback!;
@@ -2758,16 +3158,78 @@ class CameraSessionController extends ChangeNotifier {
     enqueueItems(items);
   }
 
+  /// Re-sorts all remaining `queued` tasks in oldest-first chronological order
+  /// (so mid-batch additions still import oldest-first) and assigns strictly
+  /// monotonic `effectiveCapturedAtMillis` (+1 ms tie-breaker for same-second
+  /// high-speed bursts so SQLite `DATE_TAKEN` ordering is deterministic).
+  void _reorderQueuedTasksChronologically() {
+    final queued = _tasks
+        .where((t) => t.status == TransferStatus.queued)
+        .toList(growable: false);
+    if (queued.isEmpty) return;
+
+    final sortedItems = sortItemsForChronologicalImport(
+      queued.map((t) => t.item).toList(growable: false),
+      galleryOrder: _allMedia,
+    );
+    final taskById = <String, TransferTaskItem>{
+      for (final t in queued) t.item.id: t,
+    };
+    final orderedTasks = <TransferTaskItem>[
+      for (final item in sortedItems)
+        if (taskById.containsKey(item.id)) taskById[item.id]!,
+    ];
+
+    // Establish floor timestamp from already-dispatched tasks in the current batch
+    // so same-second burst items stay strictly monotonic even across appends.
+    int? prevMs = _lastAssignedCaptureMillis;
+    for (final task in orderedTasks) {
+      var ms = task.item.captureDate?.millisecondsSinceEpoch;
+      if (ms != null && ms > 0) {
+        if (prevMs != null && ms <= prevMs) {
+          ms = prevMs + 1;
+        }
+        prevMs = ms;
+        task.effectiveCapturedAtMillis = ms;
+      } else {
+        task.effectiveCapturedAtMillis = null;
+      }
+    }
+
+    for (final t in orderedTasks) {
+      _tasks.remove(t);
+    }
+    // Insert oldest -> newest at index 0 so `_drainQueue`'s `.lastOrNull`
+    // always pops the oldest queued task first.
+    for (final t in orderedTasks) {
+      _tasks.insert(0, t);
+    }
+
+    final queuedSet = orderedTasks.toSet();
+    final batchNonQueued = _batchTasks
+        .where((t) => !queuedSet.contains(t))
+        .toList(growable: false);
+    _batchTasks
+      ..clear()
+      ..addAll(batchNonQueued)
+      ..addAll(orderedTasks);
+  }
+
   void enqueueItems(List<CameraMediaItem> items) {
     if (items.isEmpty) return;
+    final orderedItems = sortItemsForChronologicalImport(
+      items,
+      galleryOrder: _allMedia,
+    );
     final startingFreshBatch = activeTransferCount == 0;
     if (startingFreshBatch) {
       _batchTasks.clear();
       _batchId++;
       _batchStartedAt = DateTime.now();
       _batchEndedAt = null;
+      _lastAssignedCaptureMillis = null;
     }
-    for (final item in items) {
+    for (final item in orderedItems) {
       final alreadyQueued = _tasks.any(
         (t) =>
             t.item.id == item.id &&
@@ -2780,6 +3242,7 @@ class CameraSessionController extends ChangeNotifier {
         _batchTasks.add(task);
       }
     }
+    _reorderQueuedTasksChronologically();
     notifyListeners();
     if (!_processingQueue) {
       unawaited(_drainQueue());
@@ -2788,46 +3251,208 @@ class CameraSessionController extends ChangeNotifier {
 
   Future<void> _drainQueue() async {
     _processingQueue = true;
+    _syncKeepScreenOn();
     try {
-      while (true) {
-        final next = _tasks
-            .where((t) => t.status == TransferStatus.queued)
-            .toList()
-            .lastOrNull;
-        if (next == null) break;
-        await _executeTask(next);
-      }
+      do {
+        while (true) {
+          final next = _tasks
+              .where((t) => t.status == TransferStatus.queued)
+              .toList()
+              .lastOrNull;
+          if (next == null) break;
+          // True sliding window (cap 2): wait only for the earliest in-flight
+          // publish (2 -> 1) instead of draining to 0 so Wi-Fi stays saturated.
+          while (_inFlightPublishes.length >= 2) {
+            await _inFlightPublishes.first;
+          }
+          await _executeTask(next);
+        }
+        // Wait for all pipelined background gallery publishes to commit cleanly,
+        // then re-check in case new/retried items arrived during the final flush.
+        await _publishChain;
+      } while (!_disposed &&
+          _tasks.any((t) => t.status == TransferStatus.queued));
     } finally {
+      _activeDownloadTask = null;
       _processingQueue = false;
       _currentSpeedBytesPerSec = 0;
       if (_batchTasks.isNotEmpty && activeTransferCount == 0) {
         _batchEndedAt = DateTime.now();
       }
-      notifyListeners();
+      _syncKeepScreenOn();
+      _safeNotify();
+      _resumeDeferredThumbnails();
+      unawaited(
+        cleanupOrphanShutterDropTempFiles(
+          activePaths: _tasks
+              .where((t) => t.localFilePath != null)
+              .take(4)
+              .map((t) => t.localFilePath!)
+              .toSet(),
+        ),
+      );
+    }
+  }
+
+  /// Schedules MediaStore publication on a strict sequential FIFO chain so
+  /// chronological gallery order is preserved while the next camera file
+  /// downloads over Wi-Fi concurrently without idle gaps.
+  void _enqueueBackgroundPublish({
+    required TransferTaskItem task,
+    String? tempPath,
+    DirectGalleryStreamTarget? directTarget,
+    required int? capturedAtMillis,
+    required bool isVideo,
+  }) {
+    task.isPublishingToGallery = true;
+    if (identical(_activeDownloadTask, task)) {
+      _activeDownloadTask = null;
+    }
+    final deleteTempAfterSave = isVideo;
+    late final Future<void> itemFuture;
+    itemFuture = _publishChain = _publishChain.then((_) async {
+      try {
+        if (task.cancelToken.isCancelled || _disposed) {
+          await directTarget?.abort();
+          if (tempPath != null) {
+            await deleteTempFileSafely(tempPath);
+          }
+          task.isPublishingToGallery = false;
+          task.status = TransferStatus.cancelled;
+          return;
+        }
+        if (directTarget != null) {
+          task.savedLocation = await directTarget.commitToGallery(
+            capturedAtMillis: capturedAtMillis,
+          );
+          task.localFilePath = null;
+        } else if (tempPath != null) {
+          task.savedLocation = await publishFileToGallery(
+            filePath: tempPath,
+            filename: task.item.filename,
+            mimeType: task.item.mimeType,
+            capturedAtMillis: capturedAtMillis,
+            deleteSourceOnSuccess: deleteTempAfterSave,
+          );
+          task.localFilePath = deleteTempAfterSave ? null : tempPath;
+        }
+        task.isPublishingToGallery = false;
+        task.status = TransferStatus.completed;
+        _totalTransferredBytes += task.item.sizeBytes;
+        await _ledger.markTransferred(task.item.dedupKey);
+      } catch (e, st) {
+        debugPrint(
+          'CameraSessionController._publish(${task.item.filename}) failed: $e\n$st',
+        );
+        await directTarget?.abort();
+        task.isPublishingToGallery = false;
+        if (task.cancelToken.isCancelled) {
+          task.status = TransferStatus.cancelled;
+        } else {
+          task.status = TransferStatus.failed;
+          task.errorMessage = _formatTransferError(
+            e,
+            receivedBytes: task.bytesReceived,
+          );
+        }
+      } finally {
+        _safeNotify();
+      }
+    });
+    _inFlightPublishes.addLast(itemFuture);
+    unawaited(
+      itemFuture.whenComplete(() {
+        _inFlightPublishes.remove(itemFuture);
+      }),
+    );
+  }
+
+  /// Attempts one fast (3s) PTP/IP TCP reconnect if the camera Wi-Fi link is
+  /// still bound after a transient socket drop mid-batch.
+  Future<CameraSession?> _tryFastReconnectDuringTransfer() async {
+    final protocol = _lastWifiProtocol;
+    final host = _lastWifiHost;
+    final port = _lastWifiPort;
+    if (protocol == null || host == null || port == null || _disposed) {
+      return null;
+    }
+    try {
+      final stillBound = await _native.isCameraWifiBound();
+      if (!stillBound) return null;
+    } catch (_) {
+      return null;
+    }
+    final reconnected = await _tryConnectWifiProtocol(
+      protocol: protocol,
+      host: host,
+      port: port,
+      timeout: const Duration(seconds: 3),
+    );
+    if (reconnected == null || !reconnected.isConnected) {
+      return null;
+    }
+    final oldSub = _sessionSub;
+    _sessionSub = null;
+    if (oldSub != null) unawaited(oldSub.cancel());
+    _session = reconnected;
+    if (reconnected is PtpCameraSession) {
+      reconnected.preferredPartialChunkSize =
+          isConnectedWifi5Ghz ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
+    }
+    _sessionSub = reconnected.events.listen(_onSessionEvent);
+    _syncKeepScreenOn();
+    _safeNotify();
+    return reconnected;
+  }
+
+  void _failRemainingQueuedOnDisconnect() {
+    for (final queued in _tasks) {
+      if (queued.status == TransferStatus.queued) {
+        queued.status = TransferStatus.failed;
+        queued.errorMessage = '因连接断开未开始（重连后可一键继续）';
+      }
     }
   }
 
   Future<void> _executeTask(TransferTaskItem task) async {
     if (task.cancelToken.isCancelled) {
       task.status = TransferStatus.cancelled;
-      notifyListeners();
+      _safeNotify();
       return;
     }
-    final session = _session;
-    if (session == null) {
+    var session = _session;
+    if (session == null || !session.isConnected) {
+      session = await _tryFastReconnectDuringTransfer();
+    }
+    if (session == null || !session.isConnected) {
+      await _unbindCameraWifiSafely();
       task.status = TransferStatus.failed;
-      task.errorMessage = '相机未连接';
-      notifyListeners();
+      task.errorMessage = '相机连接已断开，请重新连接后再重试';
+      _failRemainingQueuedOnDisconnect();
+      _safeNotify();
       return;
     }
 
     task.status = TransferStatus.downloading;
+    task.isPublishingToGallery = false;
     task.errorMessage = null;
-    notifyListeners();
+    _activeDownloadTask = task;
+    _safeNotify();
 
+    var trackedBytes = 0;
+    final uniqueTempName =
+        '${task.item.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}_${task.item.filename}';
     try {
+      final capturedAtMillis = task.effectiveCapturedAtMillis ??
+          task.item.captureDate?.millisecondsSinceEpoch;
+      if (capturedAtMillis != null &&
+          capturedAtMillis > (_lastAssignedCaptureMillis ?? 0)) {
+        _lastAssignedCaptureMillis = capturedAtMillis;
+      }
+      final isVideo = task.item.mediaKind == MediaKind.video;
+
       if (session is NativeUsbCameraSession) {
-        final targetPath = await resolveTempFilePath(task.item.filename);
+        final targetPath = await resolveTempFilePath(uniqueTempName);
         if (targetPath == null) {
           throw StateError('无法分配本地临时文件');
         }
@@ -2840,48 +3465,89 @@ class CameraSessionController extends ChangeNotifier {
           throw StateError('USB 读取原文件失败');
         }
         final elapsed = sw.elapsedMicroseconds / 1e6;
+        trackedBytes = task.item.sizeBytes;
         task.bytesReceived = task.item.sizeBytes;
         task.speedBytesPerSec =
             elapsed > 0 ? task.item.sizeBytes / elapsed : 0.0;
-        task.localFilePath = targetPath;
-        task.savedLocation = await publishFileToGallery(
-          filePath: targetPath,
-          filename: task.item.filename,
-          mimeType: task.item.mimeType,
+        _enqueueBackgroundPublish(
+          task: task,
+          tempPath: targetPath,
+          capturedAtMillis: capturedAtMillis,
+          isVideo: isVideo,
         );
+        return;
       } else {
-        // Stream chunks directly to disk on IO so 200MB .3FR never sits in RAM.
-        final diskTarget = await openDiskStreamTarget(task.item.filename);
+        // For videos on Android Q+, stream directly into an IS_PENDING=1
+        // MediaStore fd so multi-hundred-MB .MOV/.MP4 files skip the cacheDir
+        // copy entirely. RAWs keep a bounded cache copy (capped at 256 MB) so
+        // immediate "分享原格式 RAW" in TransferSheet still works seamlessly.
+        DirectGalleryStreamTarget? directTarget;
+        if (isVideo) {
+          directTarget = await openDirectGalleryStreamTarget(
+            filename: task.item.filename,
+            mimeType: task.item.mimeType,
+            capturedAtMillis: capturedAtMillis,
+          );
+        }
+        final diskTarget = directTarget == null
+            ? await openDiskStreamTarget(uniqueTempName)
+            : null;
         var receivedBytes = 0;
+        final progressThrottleSw = Stopwatch()..start();
+        var lastNotifyMs = -1000;
         try {
           await session.downloadMedia(
             task.item.id,
             cancelToken: task.cancelToken,
-            onChunk: (chunk) {
+            onChunk: (chunk) async {
               receivedBytes += chunk.length;
-              diskTarget?.addChunk(chunk);
+              trackedBytes = receivedBytes;
+              if (directTarget != null) {
+                await directTarget.addChunk(chunk);
+              } else if (diskTarget != null) {
+                await diskTarget.addChunk(chunk);
+              }
             },
             onProgress: (p) {
+              trackedBytes =
+                  p.bytesReceived > trackedBytes ? p.bytesReceived : trackedBytes;
               task.bytesReceived = p.bytesReceived;
               task.speedBytesPerSec = p.bytesPerSecond;
               _currentSpeedBytesPerSec = p.bytesPerSecond;
-              notifyListeners();
+              final nowMs = progressThrottleSw.elapsedMilliseconds;
+              final reachedEnd =
+                  p.totalBytes > 0 && p.bytesReceived >= p.totalBytes;
+              if (reachedEnd || nowMs - lastNotifyMs >= 160) {
+                lastNotifyMs = nowMs;
+                _safeNotify();
+              }
             },
           );
-          if (diskTarget != null) {
-            await diskTarget.finish();
-            task.localFilePath = diskTarget.path;
-            task.savedLocation = await publishFileToGallery(
-              filePath: diskTarget.path,
-              filename: task.item.filename,
-              mimeType: task.item.mimeType,
+          task.bytesReceived = receivedBytes;
+          if (directTarget != null) {
+            await directTarget.finish();
+            _enqueueBackgroundPublish(
+              task: task,
+              directTarget: directTarget,
+              capturedAtMillis: capturedAtMillis,
+              isVideo: isVideo,
             );
+            return;
+          } else if (diskTarget != null) {
+            await diskTarget.finish();
+            _enqueueBackgroundPublish(
+              task: task,
+              tempPath: diskTarget.path,
+              capturedAtMillis: capturedAtMillis,
+              isVideo: isVideo,
+            );
+            return;
           } else {
             task.savedLocation = '内存校验通过 ($receivedBytes B)';
           }
-          task.bytesReceived = receivedBytes;
         } catch (e) {
-          await diskTarget?.finish();
+          await directTarget?.abort();
+          await diskTarget?.abort();
           rethrow;
         }
       }
@@ -2889,21 +3555,33 @@ class CameraSessionController extends ChangeNotifier {
       task.status = TransferStatus.completed;
       _totalTransferredBytes += task.item.sizeBytes;
       await _ledger.markTransferred(task.item.dedupKey);
-    } catch (e) {
+    } catch (e, st) {
+      debugPrint(
+        'CameraSessionController._executeTask(${task.item.filename}) failed: $e\n$st',
+      );
       if (task.cancelToken.isCancelled) {
         task.status = TransferStatus.cancelled;
       } else {
         task.status = TransferStatus.failed;
-        task.errorMessage = e.toString();
+        task.errorMessage = _formatTransferError(
+          e,
+          receivedBytes: trackedBytes,
+        );
+        if (_session?.isConnected != true) {
+          await _unbindCameraWifiSafely();
+          _failRemainingQueuedOnDisconnect();
+        }
       }
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   void cancelTask(TransferTaskItem task) {
     task.cancelToken.cancel();
     if (task.status == TransferStatus.queued) {
       task.status = TransferStatus.cancelled;
+      notifyListeners();
+    } else if (task.status == TransferStatus.downloading) {
       notifyListeners();
     }
   }
@@ -2931,7 +3609,10 @@ class CameraSessionController extends ChangeNotifier {
         .where((t) => t.status == TransferStatus.failed)
         .toList(growable: false);
     if (failed.isEmpty) return;
-    final retryItems = failed.map((t) => t.item).toList(growable: false);
+    final retryItems = sortItemsForChronologicalImport(
+      failed.map((t) => t.item).toList(growable: false),
+      galleryOrder: _allMedia,
+    );
     for (final t in failed) {
       _tasks.remove(t);
       _batchTasks.remove(t);
@@ -2939,6 +3620,7 @@ class CameraSessionController extends ChangeNotifier {
     if (_batchTasks.isEmpty) {
       _batchId++;
       _batchStartedAt = DateTime.now();
+      _lastAssignedCaptureMillis = null;
     }
     _batchEndedAt = null;
     for (final item in retryItems) {
@@ -2946,6 +3628,7 @@ class CameraSessionController extends ChangeNotifier {
       _tasks.insert(0, task);
       _batchTasks.add(task);
     }
+    _reorderQueuedTasksChronologically();
     notifyListeners();
     if (!_processingQueue) {
       unawaited(_drainQueue());
@@ -2975,6 +3658,10 @@ class CameraSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    if (_keepScreenOnHeld) {
+      _keepScreenOnHeld = false;
+      unawaited(_native.setKeepScreenOn(false));
+    }
     _savedCameras.removeListener(_safeNotify);
     if (_ownsSavedCameras) {
       _savedCameras.dispose();

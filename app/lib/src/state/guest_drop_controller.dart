@@ -1049,7 +1049,7 @@ class GuestDropController extends ChangeNotifier {
         } else {
           final target = await openDiskStreamTarget(p.filename);
           if (target != null) {
-            target.addChunk(p.bytes);
+            await target.addChunk(p.bytes);
             await target.finish();
             diskPaths.add(target.path);
           }

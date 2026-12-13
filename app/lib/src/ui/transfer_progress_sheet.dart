@@ -135,6 +135,22 @@ class _TransferSheetState extends State<TransferSheet> {
     setState(() => _expanded = next);
   }
 
+  void _handleRetryFailed(BuildContext context) {
+    if (!widget.controller.isConnected) {
+      showWildlightSnackBar(context, '相机已断开，请先回到「相机」页重新连接后再重试');
+      return;
+    }
+    widget.controller.retryFailedTransfers();
+  }
+
+  void _handleRetrySingle(BuildContext context, TransferTaskItem task) {
+    if (!widget.controller.isConnected) {
+      showWildlightSnackBar(context, '相机已断开，请先回到「相机」页重新连接后再重试');
+      return;
+    }
+    widget.controller.retryTask(task);
+  }
+
   Future<void> _confirmCancel(
     BuildContext context,
     TransferBatchSnapshot batch,
@@ -214,22 +230,34 @@ class _TransferSheetState extends State<TransferSheet> {
           controller.activeBrand,
         );
 
-        final activeTasks = tasks
+        final activeDownloading = tasks
             .where(
               (t) =>
-                  t.status == TransferStatus.downloading ||
-                  t.status == TransferStatus.queued,
+                  t.status == TransferStatus.downloading &&
+                  !t.isPublishingToGallery,
             )
             .toList(growable: false);
+        final activePublishing = tasks
+            .where(
+              (t) =>
+                  t.status == TransferStatus.downloading &&
+                  t.isPublishingToGallery,
+            )
+            .toList(growable: false);
+        final activeQueued = tasks.reversed
+            .where((t) => t.status == TransferStatus.queued)
+            .toList(growable: false);
+        final activeTasks = <TransferTaskItem>[
+          ...activeDownloading,
+          ...activePublishing,
+          ...activeQueued,
+        ];
         final failedTasks = tasks
             .where((t) => t.status == TransferStatus.failed)
             .toList(growable: false);
         final completedTasks = tasks
             .where((t) => t.status == TransferStatus.completed)
             .toList(growable: false);
-
-        final showExpandedList =
-            _expanded || widget.scrollController != null && tasks.isNotEmpty;
 
         return Container(
           key: const Key('sheet_transfer_progress'),
@@ -315,7 +343,7 @@ class _TransferSheetState extends State<TransferSheet> {
                   ),
                 ],
 
-                if (showExpandedList && _expanded && tasks.isNotEmpty) ...[
+                if (_expanded && tasks.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Divider(height: 1, color: c.border),
                   const SizedBox(height: 12),
@@ -335,7 +363,7 @@ class _TransferSheetState extends State<TransferSheet> {
                       title: '失败 (${failedTasks.length})',
                       actionLabel: '全部重试',
                       actionColor: c.danger,
-                      onAction: controller.retryFailedTransfers,
+                      onAction: () => _handleRetryFailed(context),
                     ),
                     const SizedBox(height: 8),
                     for (final task in failedTasks)
@@ -655,6 +683,34 @@ class _TransferSheetState extends State<TransferSheet> {
             fontFeatures: const [FontFeature.tabularFigures()],
           ),
         ),
+        if (batch.isActive &&
+            widget.controller.isConnectedWifi24Ghz &&
+            batch.totalBytes >= 100 * 1024 * 1024) ...[
+          const SizedBox(height: 8),
+          Row(
+            key: const Key('hint_transfer_wifi_24ghz'),
+            children: [
+              Icon(
+                Icons.speed_rounded,
+                size: 13,
+                color: c.textMuted,
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  '当前为 2.4G Wi-Fi，在相机 Wi-Fi 设置切换 5G 频段可提速约 4 倍',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    height: 1.3,
+                    color: c.textMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
         if (batch.hasPartialFailure) ...[
           const SizedBox(height: 12),
           Container(
@@ -730,7 +786,7 @@ class _TransferSheetState extends State<TransferSheet> {
                   tone: c.isDark
                       ? WildlightButtonTone.ember
                       : WildlightButtonTone.amber,
-                  onPressed: widget.controller.retryFailedTransfers,
+                  onPressed: () => _handleRetryFailed(context),
                 ),
               ),
             ],
@@ -1007,7 +1063,7 @@ class _TransferSheetState extends State<TransferSheet> {
                                   task.savedLocation!.isNotEmpty
                               ? '${task.savedLocation} · 轻点预览'
                               : '已存入相册 · 轻点预览'),
-                      maxLines: 1,
+                      maxLines: isFailed ? 2 : 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 11,
@@ -1021,7 +1077,7 @@ class _TransferSheetState extends State<TransferSheet> {
               IconButton(
                 tooltip: '重试',
                 visualDensity: VisualDensity.compact,
-                onPressed: () => widget.controller.retryTask(task),
+                onPressed: () => _handleRetrySingle(context, task),
                 icon: Icon(Icons.refresh_rounded, size: 18, color: c.accent),
               )
             else if (isActive)

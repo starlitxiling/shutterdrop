@@ -295,7 +295,9 @@ class ForegroundServiceCoordinator {
       case 'open_gallery':
         onOpenGallery();
       case 'resume_transfer':
-        cameraController.retryFailedTransfers();
+        if (cameraController.isConnected) {
+          cameraController.retryFailedTransfers();
+        }
         onOpenTransferProgress();
       case 'open_guest_drop':
         onOpenGuestDrop();

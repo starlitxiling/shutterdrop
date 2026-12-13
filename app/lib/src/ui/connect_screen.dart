@@ -1025,16 +1025,20 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
     final skippedBle = !_sawBleWakeup && activeIdx >= 1;
 
-    const slowHints = [
-      '请确认相机电量充足，已开启蓝牙连接',
-      '系统弹出「连接到相机网络」时请点允许',
-      '照片较多，首次读取稍慢',
+    final slowHints = [
+      '相机从关机状态启动热点通常需要 8–20 秒，请确认电量充足并稍候',
+      _sawBleWakeup
+          ? '相机刚从关机唤醒，热点启动与分配地址可能需要 10–25 秒；若弹出系统提示请点允许'
+          : '系统弹出「连接到相机网络」时请点允许；若热点刚启动会自动重试',
+      '照片较多，首次读取目录稍慢',
     ];
     final stepTitles = [
       skippedBle ? '已开机' : '唤醒相机',
       '连接相机 Wi-Fi',
       '读取照片',
     ];
+    final liveDetail =
+        (cam.smartConnectStepMessage ?? cam.wakeupStatusMessage)?.trim();
 
     _ConnectStepState stateFor(int index) {
       if (hasError) {
@@ -1069,8 +1073,13 @@ class _ConnectScreenState extends State<ConnectScreen> {
               state: stateFor(i),
               title: stepTitles[i],
               elapsedSec: _stepElapsedSeconds[i],
+              liveDetail: (stateFor(i) == _ConnectStepState.active &&
+                      liveDetail != null &&
+                      liveDetail.isNotEmpty)
+                  ? liveDetail
+                  : null,
               slowHint: (stateFor(i) == _ConnectStepState.active &&
-                      _stepElapsedSeconds[i] >= 15)
+                      _stepElapsedSeconds[i] >= (i == 0 ? 10 : 15))
                   ? slowHints[i]
                   : null,
               titleColor: titleColor,
@@ -1087,6 +1096,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
     required _ConnectStepState state,
     required String title,
     required int elapsedSec,
+    String? liveDetail,
     required String? slowHint,
     required Color titleColor,
     required Color subColor,
@@ -1158,6 +1168,22 @@ class _ConnectScreenState extends State<ConnectScreen> {
               ),
           ],
         ),
+        if (liveDetail != null) ...[
+          const SizedBox(height: 3),
+          Padding(
+            padding: const EdgeInsets.only(left: 28),
+            child: Text(
+              liveDetail,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                color: subColor,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
         if (slowHint != null) ...[
           const SizedBox(height: 4),
           Padding(
