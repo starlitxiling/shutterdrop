@@ -698,7 +698,7 @@ class _TransferSheetState extends State<TransferSheet> {
               const SizedBox(width: 5),
               Expanded(
                 child: Text(
-                  '当前为 2.4G Wi-Fi，在相机 Wi-Fi 设置切换 5G 频段可提速约 4 倍',
+                  '当前为 2.4G Wi-Fi 传输；大视频或大批量导入可靠近机身，或用 USB-C 数据线直连提速',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
