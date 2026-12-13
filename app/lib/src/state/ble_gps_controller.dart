@@ -98,6 +98,13 @@ class BleGpsController extends ChangeNotifier {
   String? _lastError;
 
   String? _nikonAuthenticatedDeviceId;
+  ({
+    Uint8List key1,
+    Uint8List key2,
+    int saltIndex,
+    Uint8List stage1Frame,
+    Uint8List stage2Frame,
+  })? _nikonAuthSession;
   String? _preferredSortName;
   int? _preferredNikonClientDeviceId;
 
@@ -317,14 +324,31 @@ class BleGpsController extends ChangeNotifier {
     required String operation,
     required String rawMessage,
   }) {
+    if (status == -2) {
+      return '相机蓝牙尚未完成唤醒初始化（缺少 LSS 服务，status=-2），正在重试…';
+    }
+    if (status == -1 && rawMessage.contains('手机蓝牙未开启')) {
+      return '手机蓝牙未开启，请先打开系统蓝牙后重试';
+    }
+    if (status == -1 && rawMessage.contains('缺少蓝牙')) {
+      return '缺少「附近设备 / 蓝牙」权限，请在系统设置授权后重试';
+    }
     if (status == 5) {
       return '蓝牙鉴权被相机拒绝（GATT status=5）：首次配对请在相机菜单进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，或关闭尼康官方 SnapBridge 后台占线后重试';
+    }
+    if (status == 8 || rawMessage.contains('GATT_CONN_TIMEOUT(8)')) {
+      return '相机蓝牙链路超时（GATT status=8）：请确认相机靠近手机后重试';
     }
     if (status == 15) {
       return '蓝牙通道需要加密配对（GATT status=15）：请先在相机「连接到智能设备 → 配对(蓝牙) → 开始配对」与系统蓝牙完成配对，并关闭 SnapBridge 后台占线后重试';
     }
-    if (status == 19 || rawMessage.contains('GATT_STATUS(19)')) {
+    if (status == 19 ||
+        rawMessage.contains('GATT_STATUS(19)') ||
+        rawMessage.contains('GATT_REMOTE_USER_TERMINATED(19)')) {
       return '相机主动断开蓝牙连接（GATT status=19）：每台手机独立配对，但相机同一时间仅能连接 1 台手机。请先关闭 SnapBridge 或其他已连手机的蓝牙，并在相机「连接到智能设备 → 选择智能设备」切换到本机（首次配对请进入「配对(蓝牙) → 开始配对」）后重试';
+    }
+    if (status == 129 || rawMessage.contains('GATT_INTERNAL_ERROR(129)')) {
+      return '相机蓝牙服务正在从休眠初始化（GATT status=129），正在重试…';
     }
     if (status == 133) {
       return '蓝牙底层连接异常（GATT_ERROR 133）：请关闭再开启手机蓝牙或重启相机后重试';
@@ -590,6 +614,7 @@ class BleGpsController extends ChangeNotifier {
       _connectedDeviceId = null;
       _connectedDeviceName = null;
       _nikonAuthenticatedDeviceId = null;
+      _nikonAuthSession = null;
       _failPendingCharWaiters('蓝牙连接已断开');
       notifyListeners();
     }
@@ -969,6 +994,14 @@ class BleGpsController extends ChangeNotifier {
 
     final stage4Frame = await stage4Future;
     final stage4 = NikonBleAuthHandshake.parseStage4Frame(stage4Frame);
+    final key2 = Uint8List.fromList(Uint8List.sublistView(stage1, 9, 17));
+    _nikonAuthSession = (
+      key1: Uint8List.fromList(stage4.key1),
+      key2: key2,
+      saltIndex: stage3.saltIndex,
+      stage1Frame: Uint8List.fromList(stage1),
+      stage2Frame: Uint8List.fromList(stage2Frame),
+    );
 
     final effectiveClientName = await _resolveClientName(
       override: clientName,
@@ -1110,13 +1143,15 @@ class BleGpsController extends ChangeNotifier {
           await Future<void>.delayed(const Duration(milliseconds: 80));
           if (_disposed) return false;
         }
-        if (_lastError?.contains('status=19') ?? false) {
+        if (_lastError?.contains('status=19') == true ||
+            _lastError?.contains('status=-2') == true ||
+            _lastError?.contains('status=129') == true) {
           usedReconnectRetry = true;
           _appendLog(
             direction: 'INFO',
             uuid: NikonBleUuids.pairCharacteristic,
             payload: Uint8List(0),
-            note: 'Nikon cold BLE discovery dropped (status=19); retrying once',
+            note: 'Nikon cold BLE discovery/init failed ($_lastError); retrying once',
           );
           if (_reconnectRetryDelay > Duration.zero) {
             await Future<void>.delayed(_reconnectRetryDelay);
@@ -1141,6 +1176,7 @@ class BleGpsController extends ChangeNotifier {
         _connectedDeviceId = device.deviceId;
         _connectedDeviceName = device.name;
         _nikonAuthenticatedDeviceId = null;
+        _nikonAuthSession = null;
 
         final existingSavedName =
             _savedCameras?.forBrand(inferredBrand)?.bleDeviceName;
@@ -1652,6 +1688,41 @@ class BleGpsController extends ChangeNotifier {
     }
   }
 
+  /// Sends Nikon SnapBridge's two-step deep-sleep wake pulse:
+  /// dials a brief GATT ACL connection (`deepSleepWakePulse: true`), holds 50ms
+  /// WITHOUT service discovery, and gracefully disconnects so a powered-off
+  /// Nikon Z body's EXPEED CPU boots from deep sleep.
+  Future<bool> connectDeepSleepWakePulse(
+    String deviceId, {
+    String? serviceUuid,
+  }) async {
+    final trimmed = deviceId.trim();
+    if (trimmed.isEmpty) return false;
+    if (_simulatedBle) return true;
+    _lastError = null;
+    _appendLog(
+      direction: 'INFO',
+      uuid: serviceUuid ?? NikonBleUuids.smartDeviceService,
+      payload: Uint8List(0),
+      note: 'Sending deep-sleep BLE wake pulse to $trimmed',
+    );
+    final ok = await _native.bleConnect(
+      trimmed,
+      serviceUuid: serviceUuid,
+      deepSleepWakePulse: true,
+    );
+    _appendLog(
+      direction: ok ? 'INFO' : 'ERR',
+      uuid: serviceUuid ?? NikonBleUuids.smartDeviceService,
+      payload: Uint8List(0),
+      note: ok
+          ? 'Deep-sleep BLE wake pulse completed for $trimmed'
+          : 'Deep-sleep BLE wake pulse failed for $trimmed',
+    );
+    notifyListeners();
+    return ok;
+  }
+
   /// Reconnects to a previously remembered BLE camera companion device ID.
   Future<bool> connectByDeviceId(
     String deviceId, {
@@ -1676,6 +1747,7 @@ class BleGpsController extends ChangeNotifier {
       _connected = true;
       _connectedDeviceId = trimmed;
       _nikonAuthenticatedDeviceId = null;
+      _nikonAuthSession = null;
       final inferredBrand = _inferBrandForDevice(
         deviceId: trimmed,
         deviceName: deviceName,
@@ -1710,6 +1782,7 @@ class BleGpsController extends ChangeNotifier {
     _connectedDeviceId = null;
     _connectedDeviceName = null;
     _nikonAuthenticatedDeviceId = null;
+    _nikonAuthSession = null;
     _failPendingCharWaiters('蓝牙连接已断开');
     notifyListeners();
   }
@@ -1910,6 +1983,29 @@ class BleGpsController extends ChangeNotifier {
             );
           }
 
+          // Match SnapBridge CameraConnectByWiFiUseCase (j.smali:1469): read
+          // 00002001 POWER_CONTROL right before writing 00002005=[0x01].
+          try {
+            final raw2001 = await _native.bleReadCharacteristic(
+              serviceUuid: NikonBleUuids.smartDeviceService,
+              characteristicUuid: NikonBleUuids.powerControlCharacteristic,
+            );
+            final powerState = NikonPowerControlState.tryDecode(raw2001);
+            _appendLog(
+              direction: 'RX',
+              uuid: NikonBleUuids.powerControlCharacteristic,
+              payload: raw2001 ?? Uint8List(0),
+              note: 'Nikon 0x2001 POWER_CONTROL = ${powerState.label}',
+            );
+          } catch (e) {
+            _appendLog(
+              direction: 'ERR',
+              uuid: NikonBleUuids.powerControlCharacteristic,
+              payload: Uint8List(0),
+              note: 'Best-effort 0x2001 POWER_CONTROL read error: $e',
+            );
+          }
+
           final wakeBytes = Uint8List.fromList(const <int>[0x01]);
           final ok = await _native.bleWriteCharacteristic(
             serviceUuid: NikonBleUuids.smartDeviceService,
@@ -1928,8 +2024,58 @@ class BleGpsController extends ChangeNotifier {
           if (!ok) {
             _lastError ??= '写入尼康 00002005 Wi-Fi 唤醒指令失败';
           } else {
+            // Match SnapBridge CameraConnectByWiFiUseCase (j.smali:2073): read
+            // 00002004 CONNECTION_CONFIGURATION after 00002005=[0x01] (gives
+            // firmware a clean GATT round-trip & refreshes encrypted Wi-Fi creds).
+            final authCtx = _nikonAuthSession;
+            if (authCtx != null) {
+              try {
+                final postWake2004 = await _native.bleReadCharacteristic(
+                  serviceUuid: NikonBleUuids.smartDeviceService,
+                  characteristicUuid: NikonBleUuids.connectionConfigCharacteristic,
+                );
+                if (postWake2004 != null && postWake2004.length >= 98) {
+                  final refreshed =
+                      NikonBleAuthHandshake.tryDecryptConnectionConfig(
+                    encrypted2004: postWake2004,
+                    key1: authCtx.key1,
+                    key2: authCtx.key2,
+                    saltIndex: authCtx.saltIndex,
+                    stage1Frame: authCtx.stage1Frame,
+                    stage2Frame: authCtx.stage2Frame,
+                  );
+                  if (refreshed != null) {
+                    config = refreshed;
+                    final effectiveStore = savedCameras ?? _savedCameras;
+                    final effectiveClientId = clientDeviceId ??
+                        effectiveStore?.forBrand(CameraBrand.nikon)?.bleClientDeviceId;
+                    final effectiveNonce = clientNonce ??
+                        effectiveStore?.forBrand(CameraBrand.nikon)?.bleClientNonce;
+                    if (effectiveStore != null &&
+                        effectiveClientId != null &&
+                        effectiveNonce != null) {
+                      _savedCameras = effectiveStore;
+                      await _persistNikonIdentity(
+                        clientDeviceId: effectiveClientId,
+                        clientNonce: effectiveNonce,
+                        cameraSerial: cameraSerial,
+                        wifiSsid: refreshed.ssid,
+                        wifiPassphrase: refreshed.passphrase,
+                      );
+                    }
+                  }
+                }
+              } catch (e) {
+                _appendLog(
+                  direction: 'ERR',
+                  uuid: NikonBleUuids.connectionConfigCharacteristic,
+                  payload: Uint8List(0),
+                  note: 'Best-effort post-0x2005 0x2004 read error: $e',
+                );
+              }
+            }
             // Nikon Z bodies keep Wi-Fi AP down until the active BLE GATT link
-            // is released after 00002005=[0x01] (verified in SnapBridge j.smali).
+            // is gracefully released after 00002005=[0x01] (verified in SnapBridge j.smali).
             try {
               await _native.bleSetGpsSyncEnabled(false);
               await _native.bleDisconnect();
@@ -1946,6 +2092,7 @@ class BleGpsController extends ChangeNotifier {
             _connectedDeviceId = null;
             _connectedDeviceName = null;
             _nikonAuthenticatedDeviceId = null;
+            _nikonAuthSession = null;
             _failPendingCharWaiters('尼康蓝牙唤醒已发送，释放 BLE 链路以启动相机 Wi-Fi 热点');
           }
           notifyListeners();

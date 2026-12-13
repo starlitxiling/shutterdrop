@@ -167,6 +167,9 @@ class CameraSessionController extends ChangeNotifier {
     int postWakeupBindMaxAttempts = 2,
     Duration bleWakeupScanTimeout = const Duration(seconds: 8),
     Duration bleWakeupConnectTimeout = const Duration(seconds: 15),
+    Duration bleDeepSleepWakeDelay = const Duration(milliseconds: 1200),
+    Duration bleWakeupRetryDelay = const Duration(milliseconds: 1000),
+    int nikonWakeupMaxAttempts = 5,
     List<Duration>? postWakeupWifiBackoffs,
   })  : _ledger = ledger ?? TransferLedger(native: native),
         _native = native ?? ShutterDropNative.instance,
@@ -183,6 +186,9 @@ class CameraSessionController extends ChangeNotifier {
         _postWakeupBindMaxAttempts = postWakeupBindMaxAttempts.clamp(1, 5),
         _bleWakeupScanTimeout = bleWakeupScanTimeout,
         _bleWakeupConnectTimeout = bleWakeupConnectTimeout,
+        _bleDeepSleepWakeDelay = bleDeepSleepWakeDelay,
+        _bleWakeupRetryDelay = bleWakeupRetryDelay,
+        _nikonWakeupMaxAttempts = nikonWakeupMaxAttempts.clamp(1, 8),
         _postWakeupWifiBackoffs = postWakeupWifiBackoffs ??
             const <Duration>[
               Duration.zero,
@@ -215,6 +221,9 @@ class CameraSessionController extends ChangeNotifier {
   final int _postWakeupBindMaxAttempts;
   final Duration _bleWakeupScanTimeout;
   final Duration _bleWakeupConnectTimeout;
+  final Duration _bleDeepSleepWakeDelay;
+  final Duration _bleWakeupRetryDelay;
+  final int _nikonWakeupMaxAttempts;
   final List<Duration> _postWakeupWifiBackoffs;
 
   Future<CameraSession> _openWifiProtocolSession({
@@ -1423,12 +1432,13 @@ class CameraSessionController extends ChangeNotifier {
 
       // Level 3a: Optional BLE wakeup (when BLE is paired/connected)
       var bleWakeTriggered = false;
+      String? bleFailureDiagnostic;
       if (ble.isConnected || (saved?.hasBleDevice ?? false)) {
-        _setSmartConnectStep('正在通过蓝牙唤醒$brandLabel相机…');
+        _setWakeupProgressStep('正在通过蓝牙唤醒$brandLabel相机…');
         _wakeupPhase = WakeupPhase.bleWaking;
         _safeNotify();
 
-        final outcome = await _wakeupSavedCameraWithSingleRetry(
+        final wakeRes = await _wakeupSavedCamera(
           brand: brand,
           ble: ble,
           saved: saved,
@@ -1437,6 +1447,7 @@ class CameraSessionController extends ChangeNotifier {
         );
         if (_isConnectCancelled(gen)) return false;
 
+        final outcome = wakeRes.outcome;
         if (outcome != null) {
           bleWakeTriggered = outcome.succeeded;
           if (cleanOverrideSsid.isEmpty &&
@@ -1450,12 +1461,15 @@ class CameraSessionController extends ChangeNotifier {
             preferredPass = outcome.passphrase!;
           }
           if (bleWakeTriggered) {
-            _setSmartConnectStep('蓝牙已唤醒相机，等待相机启动 Wi-Fi 热点…');
+            _setWakeupProgressStep('蓝牙已唤醒相机，等待相机启动 Wi-Fi 热点…');
             final settle = ble.isSimulatedBle
                 ? const Duration(milliseconds: 100)
                 : _postWakeupSettleDelay;
             if (!await _delayCancellable(settle, gen)) return false;
           }
+        }
+        if (!bleWakeTriggered) {
+          bleFailureDiagnostic = wakeRes.diagnosticNote?.trim();
         }
       }
 
@@ -1666,11 +1680,17 @@ class CameraSessionController extends ChangeNotifier {
       final probeReason = _lastWifiProbeError != null
           ? '（原因：$_lastWifiProbeError）'
           : '';
+      final blePrefix = (bleFailureDiagnostic != null &&
+              bleFailureDiagnostic.isNotEmpty)
+          ? '$bleFailureDiagnostic '
+          : '';
       _statusError = usbAttemptFailed
           ? '数据线授权未完成，且未发现$brandLabel相机热点$probeReason。请重新插拔数据线并点“允许”，或先点击「添加相机」完成蓝牙配对。'
-          : skippedPrefixDueToEmptyPass
-              ? '未检测到已连接的$brandLabel相机热点$probeReason。请先点击「添加相机」完成蓝牙一次配对，或在手机系统设置 → WLAN 手动连上相机 Wi-Fi 后重试。'
-              : '未自动发现$brandLabel相机$probeReason。请点击「添加相机」蓝牙配对唤醒，或确认手机系统 WLAN 已连上相机热点。';
+          : blePrefix.isNotEmpty
+              ? '$blePrefix未能接入$brandLabel相机热点$probeReason。'
+              : skippedPrefixDueToEmptyPass
+                  ? '未检测到已连接的$brandLabel相机热点$probeReason。请先点击「添加相机」完成蓝牙一次配对，或在手机系统设置 → WLAN 手动连上相机 Wi-Fi 后重试。'
+                  : '未自动发现$brandLabel相机$probeReason。请点击「添加相机」蓝牙配对唤醒，或确认手机系统 WLAN 已连上相机热点。';
       await disconnect();
       return false;
     } catch (e) {
@@ -2221,15 +2241,16 @@ class CameraSessionController extends ChangeNotifier {
               : profile.defaultGatewayHost);
       _lastWifiProbeError = null;
 
-      // Step 1 & 2: Reconnect saved BLE camera if needed and run brand-verified BLE Wi-Fi wakeup (1 fast Nikon retry on pre-auth drop).
+      // Step 1 & 2: Reconnect saved BLE camera if needed and run brand-verified BLE Wi-Fi wakeup
+      // (including Nikon SnapBridge two-step deep-sleep wake pulse & multi-attempt reconnect).
       if (!ble.isConnected && saved != null && saved.hasBleDevice) {
-        _wakeupStatusMessage =
-            '正在重连已保存的蓝牙相机（${saved.bleDeviceName ?? saved.bleDeviceId}）…';
-        notifyListeners();
+        _setWakeupProgressStep(
+          '正在重连已保存的蓝牙相机（${saved.bleDeviceName ?? saved.bleDeviceId}）…',
+        );
       }
       var bleWakeSucceeded = false;
       String? bleDiagnosticNote;
-      final outcome = await _wakeupSavedCameraWithSingleRetry(
+      final wakeRes = await _wakeupSavedCamera(
         brand: brand,
         ble: ble,
         saved: saved,
@@ -2238,6 +2259,7 @@ class CameraSessionController extends ChangeNotifier {
       );
       if (_isConnectCancelled(gen)) return false;
 
+      final outcome = wakeRes.outcome;
       if (outcome != null) {
         bleWakeSucceeded = outcome.succeeded;
         if (ssid.trim().isEmpty &&
@@ -2251,15 +2273,22 @@ class CameraSessionController extends ChangeNotifier {
           targetPass = outcome.passphrase!;
         }
         if (!bleWakeSucceeded) {
-          final bleErr = (outcome.diagnosticNote ?? ble.lastError)?.trim();
+          final bleErr =
+              (wakeRes.diagnosticNote ?? outcome.diagnosticNote ?? ble.lastError)
+                  ?.trim();
           bleDiagnosticNote = (bleErr != null && bleErr.isNotEmpty)
               ? '$bleErr '
               : '${_shortBrandLabel(brand)} BLE 唤醒未获相机确认。';
         }
       } else {
-        bleDiagnosticNote = brand == CameraBrand.nikon
-            ? '当前未连上相机蓝牙（尼康 Z 系列固件 BLE 关机唤醒还要求 SnapBridge 00002000 Blowfish 鉴权）。'
-            : '当前未连上${_shortBrandLabel(brand)}相机蓝牙。';
+        final diag = wakeRes.diagnosticNote?.trim();
+        if (diag != null && diag.isNotEmpty) {
+          bleDiagnosticNote = '$diag ';
+        } else {
+          bleDiagnosticNote = brand == CameraBrand.nikon
+              ? '当前未连上相机蓝牙（尼康 Z 系列关机唤醒要求机身「连接到智能设备 → 关机时发送」已开启，并完成 SnapBridge 00002000 Blowfish 鉴权）。'
+              : '当前未连上${_shortBrandLabel(brand)}相机蓝牙。';
+        }
       }
 
       if (bleWakeSucceeded) {
@@ -2488,10 +2517,45 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
-  /// Cuts the Wi-Fi link after finishing a transfer; sends a real BLE sleep
-  /// signal only when BLE is connected and verified for the brand, otherwise
-  /// honestly reports that Wi-Fi is disconnected and the camera will auto-sleep.
-  Future<BleWakeupOutcome?> _wakeupSavedCameraWithSingleRetry({
+  void _setWakeupProgressStep(String message) {
+    _smartConnectStepMessage = message;
+    _wakeupStatusMessage = message;
+    _safeNotify();
+  }
+
+  String? _resolveConcreteDeviceName(
+    String? rawFreshName,
+    String? fallbackName,
+  ) {
+    final trimmedFresh = rawFreshName?.trim();
+    final trimmedFallback = fallbackName?.trim();
+    if (trimmedFresh != null &&
+        trimmedFresh.isNotEmpty &&
+        !BleGpsController.isGenericCameraLabel(trimmedFresh)) {
+      return trimmedFresh;
+    }
+    if (trimmedFallback != null && trimmedFallback.isNotEmpty) {
+      return trimmedFallback;
+    }
+    return trimmedFresh;
+  }
+
+  static bool _isFatalLocalBluetoothError(String? error) {
+    if (error == null || error.isEmpty) return false;
+    return error.contains('手机蓝牙未开启') || error.contains('附近设备 / 蓝牙');
+  }
+
+  /// Wakes a saved camera over BLE, implementing Nikon SnapBridge's verified
+  /// two-step deep-sleep wake pulse (`isDeepSleep && !hasQuickWakeUp` -> brief
+  /// GATT ACL connect + 50ms + graceful disconnect -> wait -> fresh re-scan ->
+  /// multi-attempt reconnect + Blowfish auth + `00002005=[0x01]`).
+  Future<
+      ({
+        BleWakeupOutcome? outcome,
+        String? diagnosticNote,
+        bool deepSleepPulseSent,
+        bool sawLiveAdvertisement,
+      })> _wakeupSavedCamera({
     required CameraBrand brand,
     required BleGpsController ble,
     SavedCameraProfile? saved,
@@ -2499,129 +2563,404 @@ class CameraSessionController extends ChangeNotifier {
     required int generation,
     Duration? scanTimeout,
     Duration? connectTimeout,
-    Duration retryDelay = const Duration(milliseconds: 450),
   }) async {
     final effectiveScanTimeout = scanTimeout ?? _bleWakeupScanTimeout;
     final effectiveConnectTimeout = connectTimeout ?? _bleWakeupConnectTimeout;
-    var usedRetry = false;
     var connectedId = ble.connectedDeviceId?.trim();
     var connectedName = ble.connectedDeviceName;
 
-    if (!ble.isConnected && saved != null && saved.hasBleDevice) {
-      final rec = await _reconnectSavedBle(
+    // Fast path: BLE is already connected (e.g., simulated BLE or user already connected).
+    if (ble.isConnected) {
+      final immediateOutcome = await ble.wakeupCameraWifi(
         brand: brand,
-        ble: ble,
-        saved: saved,
-        serviceUuid: serviceUuid,
-        scanTimeout: effectiveScanTimeout,
-        connectTimeout: effectiveConnectTimeout,
-        generation: generation,
+        savedCameras: _savedCameras,
       );
-      if (_isConnectCancelled(generation)) return null;
-      connectedId = rec.deviceId?.trim() ?? connectedId;
-      connectedName = rec.deviceName ?? connectedName;
-
-      if (!rec.connected && brand == CameraBrand.nikon) {
-        if (ble.lastError == null) {
-          await Future<void>.delayed(const Duration(milliseconds: 80));
-          if (_isConnectCancelled(generation)) return null;
-        }
-        if (ble.lastError?.contains('status=19') ?? false) {
-          usedRetry = true;
-          if (retryDelay > Duration.zero) {
-            await Future<void>.delayed(retryDelay);
-            if (_isConnectCancelled(generation)) return null;
-          }
-          if (connectedId != null && connectedId.isNotEmpty) {
-            try {
-              await ble
-                  .connectByDeviceId(
-                    connectedId,
-                    deviceName: connectedName,
-                    serviceUuid: serviceUuid,
-                  )
-                  .timeout(effectiveConnectTimeout);
-            } catch (e, st) {
-              debugPrint(
-                'CameraSessionController._wakeupSavedCameraWithSingleRetry(discoveryRetry, $brand, $connectedId) failed: $e\n$st',
-              );
-              unawaited(ble.disconnect());
-            }
-          } else {
-            await _reconnectSavedBle(
-              brand: brand,
-              ble: ble,
-              saved: saved,
-              serviceUuid: serviceUuid,
-              scanTimeout: effectiveScanTimeout,
-              connectTimeout: effectiveConnectTimeout,
-              generation: generation,
-            );
-          }
-          if (_isConnectCancelled(generation)) return null;
-        }
+      if (_isConnectCancelled(generation)) {
+        return (
+          outcome: null,
+          diagnosticNote: null,
+          deepSleepPulseSent: false,
+          sawLiveAdvertisement: false,
+        );
+      }
+      if (immediateOutcome.succeeded ||
+          brand != CameraBrand.nikon ||
+          ble.isSimulatedBle) {
+        return (
+          outcome: immediateOutcome,
+          diagnosticNote: immediateOutcome.succeeded
+              ? null
+              : (immediateOutcome.diagnosticNote ?? ble.lastError),
+          deepSleepPulseSent: false,
+          sawLiveAdvertisement: false,
+        );
+      }
+      // Nikon BLE was connected but auth/wakeup failed (e.g., stale pre-sleep
+      // GATT cache); disconnect cleanly and fall through into the Nikon retry loop.
+      await ble.disconnect();
+      if (_isConnectCancelled(generation)) {
+        return (
+          outcome: null,
+          diagnosticNote: null,
+          deepSleepPulseSent: false,
+          sawLiveAdvertisement: false,
+        );
       }
     }
-    if (!ble.isConnected) return null;
 
-    connectedId = ble.connectedDeviceId?.trim() ?? connectedId;
-    connectedName = ble.connectedDeviceName ?? connectedName;
-    var outcome = await ble.wakeupCameraWifi(
-      brand: brand,
-      savedCameras: _savedCameras,
-    );
-    if (_isConnectCancelled(generation)) return null;
-
-    if (!usedRetry && !outcome.succeeded && brand == CameraBrand.nikon) {
-      if (ble.isConnected) {
-        // Allow EventChannel ble_state=disconnected to settle before checking
-        // !ble.isConnected for the 1-time Nikon retry.
-        await Future<void>.delayed(const Duration(milliseconds: 80));
-        if (_isConnectCancelled(generation)) return null;
+    // Non-Nikon brands keep the single reconnect + wakeup path.
+    if (brand != CameraBrand.nikon) {
+      if (saved != null && saved.hasBleDevice) {
+        await _reconnectSavedBle(
+          brand: brand,
+          ble: ble,
+          saved: saved,
+          serviceUuid: serviceUuid,
+          scanTimeout: effectiveScanTimeout,
+          connectTimeout: effectiveConnectTimeout,
+          generation: generation,
+        );
+        if (_isConnectCancelled(generation)) {
+          return (
+            outcome: null,
+            diagnosticNote: null,
+            deepSleepPulseSent: false,
+            sawLiveAdvertisement: false,
+          );
+        }
       }
       if (!ble.isConnected) {
-        if (retryDelay > Duration.zero) {
-          await Future<void>.delayed(retryDelay);
-          if (_isConnectCancelled(generation)) return null;
+        return (
+          outcome: null,
+          diagnosticNote: ble.lastError,
+          deepSleepPulseSent: false,
+          sawLiveAdvertisement: false,
+        );
+      }
+      final outcome = await ble.wakeupCameraWifi(
+        brand: brand,
+        savedCameras: _savedCameras,
+      );
+      return (
+        outcome: outcome,
+        diagnosticNote: outcome.succeeded
+            ? null
+            : (outcome.diagnosticNote ?? ble.lastError),
+        deepSleepPulseSent: false,
+        sawLiveAdvertisement: true,
+      );
+    }
+
+    // Nikon deep-sleep & multi-attempt wakeup state machine.
+    final fallbackDeviceId = saved?.bleDeviceId?.trim() ?? connectedId;
+    if (fallbackDeviceId == null || fallbackDeviceId.isEmpty) {
+      return (
+        outcome: null,
+        diagnosticNote: ble.lastError,
+        deepSleepPulseSent: false,
+        sawLiveAdvertisement: false,
+      );
+    }
+
+    const maxLiveScans = 4; // Stay safely under Android's 5-scans/30s quota.
+    const maxDeepSleepPulses = 1; // Match SnapBridge: 1 wake pulse, then normal connect retries.
+    var scanCount = 0;
+    var deepSleepPulsesSent = 0;
+    var sawLiveAdv = false;
+    var sawClientIdMismatch = false;
+    int? mismatchedAdvClientId;
+    var targetDeviceId = fallbackDeviceId;
+    var targetDeviceName = _resolveConcreteDeviceName(
+      connectedName,
+      saved?.bleDeviceName,
+    );
+    String? lastDiagnostic;
+    BleWakeupOutcome? lastOutcome;
+
+    Future<NativeBleDevice?> runLiveScan() async {
+      if (scanCount >= maxLiveScans || saved == null) return null;
+      scanCount++;
+      ble.clearError();
+      final fresh = await ble.scanForSavedCamera(
+        brand: brand,
+        saved: saved,
+        timeout: effectiveScanTimeout,
+      );
+      if (fresh != null) {
+        sawLiveAdv = true;
+        targetDeviceId = fresh.deviceId;
+        targetDeviceName = _resolveConcreteDeviceName(
+          fresh.name,
+          targetDeviceName ?? saved.bleDeviceName,
+        );
+        final adv = BleGpsController.parseNikonAdv(fresh);
+        if (adv != null &&
+            saved.bleClientDeviceId != null &&
+            adv.deviceId != saved.bleClientDeviceId) {
+          sawClientIdMismatch = true;
+          mismatchedAdvClientId = adv.deviceId;
         }
-        var reconnected = false;
-        if (connectedId != null && connectedId.isNotEmpty) {
-          try {
-            reconnected = await ble
-                .connectByDeviceId(
-                  connectedId,
-                  deviceName: connectedName,
-                  serviceUuid: serviceUuid,
-                )
-                .timeout(effectiveConnectTimeout);
-          } catch (e, st) {
-            debugPrint(
-              'CameraSessionController._wakeupSavedCameraWithSingleRetry($brand, $connectedId) failed: $e\n$st',
-            );
-            unawaited(ble.disconnect());
-          }
-        } else if (saved != null && saved.hasBleDevice) {
-          final rec = await _reconnectSavedBle(
-            brand: brand,
-            ble: ble,
-            saved: saved,
-            serviceUuid: serviceUuid,
-            scanTimeout: effectiveScanTimeout,
-            connectTimeout: effectiveConnectTimeout,
-            generation: generation,
+      } else if (_isFatalLocalBluetoothError(ble.lastError)) {
+        lastDiagnostic = ble.lastError;
+      }
+      return fresh;
+    }
+
+    Future<bool> sendWakePulseIfDeepSleep(NativeBleDevice? device) async {
+      if (device == null || deepSleepPulsesSent >= maxDeepSleepPulses) {
+        return false;
+      }
+      final adv = BleGpsController.parseNikonAdv(device);
+      if (adv == null || !adv.requiresDeepSleepWakePulse) {
+        return false;
+      }
+      deepSleepPulsesSent++;
+      _setWakeupProgressStep('检测到相机处于关机休眠，正在发送唤醒脉冲…');
+      var pulsed = false;
+      try {
+        pulsed = await ble
+            .connectDeepSleepWakePulse(
+              device.deviceId,
+              serviceUuid: serviceUuid,
+            )
+            .timeout(effectiveConnectTimeout);
+      } catch (e, st) {
+        debugPrint(
+          'CameraSessionController._wakeupSavedCamera(deepSleepPulse, ${device.deviceId}) failed: $e\n$st',
+        );
+        await ble.disconnect();
+      }
+      if (_isConnectCancelled(generation)) return true;
+      if (!pulsed && _isFatalLocalBluetoothError(ble.lastError)) {
+        lastDiagnostic = ble.lastError;
+        return true;
+      }
+      _setWakeupProgressStep('已触发相机关机唤醒，等待机身蓝牙系统启动…');
+      if (_bleDeepSleepWakeDelay > Duration.zero) {
+        await _delayCancellable(_bleDeepSleepWakeDelay, generation);
+      }
+      return true;
+    }
+
+    // Phase A: Initial live scan to resolve RPA MAC and inspect 0x0399 deep-sleep bit.
+    if (saved != null) {
+      _setWakeupProgressStep('正在搜索已配对的尼康相机蓝牙信号…');
+      final initialDevice = await runLiveScan();
+      if (_isConnectCancelled(generation)) {
+        return (
+          outcome: null,
+          diagnosticNote: null,
+          deepSleepPulseSent: false,
+          sawLiveAdvertisement: sawLiveAdv,
+        );
+      }
+      if (_isFatalLocalBluetoothError(lastDiagnostic)) {
+        return (
+          outcome: null,
+          diagnosticNote: lastDiagnostic,
+          deepSleepPulseSent: false,
+          sawLiveAdvertisement: sawLiveAdv,
+        );
+      }
+
+      if (await sendWakePulseIfDeepSleep(initialDevice)) {
+        if (_isConnectCancelled(generation)) {
+          return (
+            outcome: null,
+            diagnosticNote: null,
+            deepSleepPulseSent: true,
+            sawLiveAdvertisement: sawLiveAdv,
           );
-          reconnected = rec.connected;
         }
-        if (_isConnectCancelled(generation)) return null;
-        if (reconnected && ble.isConnected) {
-          outcome = await ble.wakeupCameraWifi(
-            brand: brand,
-            savedCameras: _savedCameras,
+        if (_isFatalLocalBluetoothError(lastDiagnostic)) {
+          return (
+            outcome: null,
+            diagnosticNote: lastDiagnostic,
+            deepSleepPulseSent: true,
+            sawLiveAdvertisement: sawLiveAdv,
+          );
+        }
+        // Re-scan after wake pulse to capture awake ADV & rotated RPA MAC,
+        // then proceed directly to normal connect retries (matching SnapBridge a$1.smali).
+        _setWakeupProgressStep('相机正在启动，正在重新捕捉蓝牙信号…');
+        await runLiveScan();
+        if (_isConnectCancelled(generation)) {
+          return (
+            outcome: null,
+            diagnosticNote: null,
+            deepSleepPulseSent: true,
+            sawLiveAdvertisement: sawLiveAdv,
           );
         }
       }
     }
-    return outcome;
+
+    // Phase B: Multi-attempt connect + Blowfish auth + 00002005=[0x01] loop.
+    // When Phase A's full live scan heard zero Nikon advertisements, try the
+    // cached MAC at most once so users quickly receive the actionable diagnostic
+    // (e.g. confirm Z 5「关机时发送」is ON) instead of stalling for 45+ seconds.
+    final maxAttempts =
+        (sawLiveAdv || deepSleepPulsesSent > 0) ? _nikonWakeupMaxAttempts : 1;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      if (_isConnectCancelled(generation)) {
+        return (
+          outcome: null,
+          diagnosticNote: null,
+          deepSleepPulseSent: deepSleepPulsesSent > 0,
+          sawLiveAdvertisement: sawLiveAdv,
+        );
+      }
+
+      if (attempt > 0) {
+        _setWakeupProgressStep(
+          deepSleepPulsesSent > 0
+              ? '相机正在从关机启动，等待蓝牙服务就绪（第 ${attempt + 1}/$maxAttempts 次）…'
+              : '正在重连尼康相机蓝牙（第 ${attempt + 1}/$maxAttempts 次）…',
+        );
+        // Fast retry on immediate awake drop (attempt 1 without deep-sleep pulse);
+        // full retry delay when waiting for EXPEED deep-sleep boot or later attempts.
+        final delay = (deepSleepPulsesSent == 0 && attempt == 1)
+            ? (_bleWakeupRetryDelay < const Duration(milliseconds: 450)
+                ? _bleWakeupRetryDelay
+                : const Duration(milliseconds: 450))
+            : _bleWakeupRetryDelay;
+        if (delay > Duration.zero && !await _delayCancellable(delay, generation)) {
+          return (
+            outcome: null,
+            diagnosticNote: null,
+            deepSleepPulseSent: deepSleepPulsesSent > 0,
+            sawLiveAdvertisement: sawLiveAdv,
+          );
+        }
+
+        final shouldRescan = saved != null &&
+            scanCount < maxLiveScans &&
+            (deepSleepPulsesSent > 0 || attempt >= 2 || !sawLiveAdv);
+        if (shouldRescan) {
+          final rescanned = await runLiveScan();
+          if (_isConnectCancelled(generation)) {
+            return (
+              outcome: null,
+              diagnosticNote: null,
+              deepSleepPulseSent: deepSleepPulsesSent > 0,
+              sawLiveAdvertisement: sawLiveAdv,
+            );
+          }
+          if (_isFatalLocalBluetoothError(lastDiagnostic)) {
+            break;
+          }
+          if (await sendWakePulseIfDeepSleep(rescanned)) {
+            if (_isConnectCancelled(generation)) {
+              return (
+                outcome: null,
+                diagnosticNote: null,
+                deepSleepPulseSent: deepSleepPulsesSent > 0,
+                sawLiveAdvertisement: sawLiveAdv,
+              );
+            }
+            if (scanCount < maxLiveScans) {
+              await runLiveScan();
+            }
+          }
+        }
+      }
+
+      var connected = false;
+      try {
+        connected = await ble
+            .connectByDeviceId(
+              targetDeviceId,
+              deviceName: targetDeviceName,
+              serviceUuid: serviceUuid,
+            )
+            .timeout(effectiveConnectTimeout);
+      } catch (e, st) {
+        debugPrint(
+          'CameraSessionController._wakeupSavedCamera(connect attempt=${attempt + 1}, $targetDeviceId) failed: $e\n$st',
+        );
+        lastDiagnostic = ble.lastError ?? '蓝牙连接超时';
+        await ble.disconnect();
+      }
+      if (_isConnectCancelled(generation)) {
+        return (
+          outcome: null,
+          diagnosticNote: null,
+          deepSleepPulseSent: deepSleepPulsesSent > 0,
+          sawLiveAdvertisement: sawLiveAdv,
+        );
+      }
+
+      if (!connected || !ble.isConnected) {
+        if (ble.lastError == null) {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+        }
+        lastDiagnostic = ble.lastError ?? lastDiagnostic;
+        if (_isFatalLocalBluetoothError(lastDiagnostic)) {
+          break;
+        }
+        await ble.disconnect();
+        continue;
+      }
+
+      final outcome = await ble.wakeupCameraWifi(
+        brand: brand,
+        savedCameras: _savedCameras,
+      );
+      if (_isConnectCancelled(generation)) {
+        return (
+          outcome: null,
+          diagnosticNote: null,
+          deepSleepPulseSent: deepSleepPulsesSent > 0,
+          sawLiveAdvertisement: sawLiveAdv,
+        );
+      }
+      lastOutcome = outcome;
+      if (outcome.succeeded) {
+        return (
+          outcome: outcome,
+          diagnosticNote: null,
+          deepSleepPulseSent: deepSleepPulsesSent > 0,
+          sawLiveAdvertisement: sawLiveAdv,
+        );
+      }
+
+      lastDiagnostic = outcome.diagnosticNote ?? ble.lastError ?? lastDiagnostic;
+      if (_isFatalLocalBluetoothError(lastDiagnostic)) {
+        await ble.disconnect();
+        break;
+      }
+      // Always release the GATT handle cleanly (even when ble.isConnected is
+      // still true after a stale cache / auth error) before the next attempt.
+      await ble.disconnect();
+    }
+
+    // Phase C: Surface concrete, actionable diagnostic explaining why BLE wakeup failed.
+    final String finalDiagnostic;
+    if (_isFatalLocalBluetoothError(lastDiagnostic)) {
+      finalDiagnostic = lastDiagnostic!;
+    } else if (!sawLiveAdv) {
+      finalDiagnostic =
+          '未搜索到尼康相机蓝牙广播：若相机已关机，请确认机身「连接到智能设备 → 关机时发送」已开启且未开启飞行模式。';
+    } else if (sawClientIdMismatch && mismatchedAdvClientId != null) {
+      final advHex =
+          mismatchedAdvClientId!.toRadixString(16).padLeft(8, '0').toUpperCase();
+      finalDiagnostic =
+          '相机当前广播的配对设备 ID（$advHex）与本机不一致，请在相机「连接到智能设备 → 选择智能设备」切回本手机，或重新配对。';
+    } else if (lastDiagnostic != null && lastDiagnostic!.trim().isNotEmpty) {
+      finalDiagnostic = deepSleepPulsesSent > 0
+          ? '已发送关机唤醒脉冲，但蓝牙鉴权/唤醒未完成：$lastDiagnostic'
+          : lastDiagnostic!;
+    } else {
+      finalDiagnostic =
+          '未能通过蓝牙唤醒尼康相机 Wi-Fi，请确认相机靠近手机且未被 SnapBridge 占线。';
+    }
+
+    return (
+      outcome: lastOutcome,
+      diagnosticNote: finalDiagnostic,
+      deepSleepPulseSent: deepSleepPulsesSent > 0,
+      sawLiveAdvertisement: sawLiveAdv,
+    );
   }
 
   Future<({bool connected, String? deviceId, String? deviceName})>
