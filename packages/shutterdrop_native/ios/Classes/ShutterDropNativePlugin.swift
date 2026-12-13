@@ -159,7 +159,13 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
         case "bleConnect":
             let deviceId = args["deviceId"] as? String ?? ""
             let serviceUuid = args["serviceUuid"] as? String
-            bleManager.connect(deviceId: deviceId, serviceUuid: serviceUuid, completion: result)
+            let deepSleepWakePulse = args["deepSleepWakePulse"] as? Bool ?? false
+            bleManager.connect(
+                deviceId: deviceId,
+                serviceUuid: serviceUuid,
+                deepSleepWakePulse: deepSleepWakePulse,
+                completion: result
+            )
 
         case "bleDisconnect":
             bleManager.disconnect()

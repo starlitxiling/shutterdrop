@@ -24,7 +24,9 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -49,6 +51,7 @@ class BleGattManager(
             val characteristic: BluetoothGattCharacteristic,
             val enableValue: ByteArray,
             val onComplete: (Boolean) -> Unit,
+            var retryCount: Int = 0,
         ) : GattOp()
 
         class ReadCharacteristic(
@@ -65,6 +68,12 @@ class BleGattManager(
         ) : GattOp()
     }
 
+    private class ClosingGattEntry(
+        val gatt: BluetoothGatt,
+        val timeoutRunnable: Runnable,
+        val callbacks: MutableList<() -> Unit>,
+    )
+
     private val bluetoothManager =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val adapter: BluetoothAdapter? get() = bluetoothManager?.adapter
@@ -72,17 +81,27 @@ class BleGattManager(
         context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gattLock = Any()
+    private val scanLock = Any()
     private val classicLock = Any()
 
     private val discovered = ConcurrentHashMap<String, BluetoothDevice>()
     private val characteristics = ConcurrentHashMap<String, BluetoothGattCharacteristic>()
     private val gattOpQueue = ArrayDeque<GattOp>()
+    private val closingGatts = IdentityHashMap<BluetoothGatt, ClosingGattEntry>()
+    private val scanStartTimestampsMs = ArrayDeque<Long>()
 
     private var activeGatt: BluetoothGatt? = null
     private var connectCallback: ((Boolean) -> Unit)? = null
     private var connectInProgress = false
+    private var activeConnectRequiredServiceUuid: String? = null
+    private var activeConnectDeepSleepWakePulse = false
+    private var deepSleepPulseConnected = false
+    private var deepSleepPulseRunnable: Runnable? = null
     private var inFlightOp: GattOp? = null
     private var pendingOpTimeout: Runnable? = null
+    private var pendingCccdRetryRunnable: Runnable? = null
+    private var isScanning = false
+    private var pendingDelayedScanRunnable: Runnable? = null
 
     @Volatile
     private var gpsEnabled = false
@@ -186,23 +205,87 @@ class BleGattManager(
         }
 
         override fun onScanFailed(errorCode: Int) {
+            synchronized(scanLock) {
+                isScanning = false
+            }
             emitBleError(
                 status = errorCode,
                 operation = "bleStartScan",
-                detail = "BLE LE scanner reported errorCode=$errorCode",
+                detail = "BLE LE scanner reported ${describeScanError(errorCode)}",
             )
         }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            val isClosing = synchronized(gattLock) { closingGatts.containsKey(gatt) }
+            if (isClosing) {
+                if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                    finishGracefulClose(gatt)
+                }
+                return
+            }
+
+            val isActiveOrPending = synchronized(gattLock) {
+                if (activeGatt === gatt) {
+                    true
+                } else if (activeGatt == null && connectInProgress && connectCallback != null) {
+                    activeGatt = gatt
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!isActiveOrPending) {
+                if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    closeGattSafely(gatt)
+                }
+                return
+            }
+
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                val isDeepSleepPulse: Boolean
                 synchronized(gattLock) {
                     activeGatt = gatt
                     connectInProgress = true
+                    isDeepSleepPulse = activeConnectDeepSleepWakePulse
+                    if (isDeepSleepPulse) {
+                        deepSleepPulseConnected = true
+                    }
                 }
-                startDiscoverServicesOrDisconnect(gatt)
+                if (isDeepSleepPulse) {
+                    scheduleDeepSleepWakePulseDisconnect(gatt)
+                } else {
+                    startDiscoverServicesOrDisconnect(gatt)
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                val completedPulseCallback: ((Boolean) -> Unit)?
+                synchronized(gattLock) {
+                    if (activeGatt === gatt && activeConnectDeepSleepWakePulse && deepSleepPulseConnected) {
+                        cancelDeepSleepPulseRunnableLocked()
+                        activeGatt = null
+                        characteristics.clear()
+                        connectInProgress = false
+                        activeConnectDeepSleepWakePulse = false
+                        deepSleepPulseConnected = false
+                        activeConnectRequiredServiceUuid = null
+                        completedPulseCallback = connectCallback
+                        connectCallback = null
+                    } else {
+                        completedPulseCallback = null
+                    }
+                }
+                if (completedPulseCallback != null) {
+                    emitGattLog(
+                        "INFO",
+                        "",
+                        ByteArray(0),
+                        "Deep-sleep wake pulse link released (status=$status)",
+                    )
+                    closeGattSafely(gatt)
+                    completedPulseCallback.invoke(true)
+                    return
+                }
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     emitBleError(
                         status = status,
@@ -238,6 +321,7 @@ class BleGattManager(
             val callback: ((Boolean) -> Unit)?
             val succeeded = status == BluetoothGatt.GATT_SUCCESS
             var serviceSummary = ""
+            var requiredServiceMissing: String? = null
             synchronized(gattLock) {
                 if (activeGatt !== gatt) {
                     return
@@ -246,21 +330,29 @@ class BleGattManager(
                 if (succeeded) {
                     characteristics.clear()
                     val serviceParts = ArrayList<String>()
+                    val discoveredServiceCharCounts = HashMap<String, Int>()
                     for (service in gatt.services) {
+                        val lowerServiceUuid = service.uuid.toString().lowercase()
                         val charShorts = ArrayList<String>()
                         for (ch in service.characteristics) {
                             val lowerUuid = ch.uuid.toString().lowercase()
                             characteristics[lowerUuid] = ch
                             charShorts.add(shortUuid(lowerUuid))
                         }
-                        serviceParts.add("${shortUuid(service.uuid.toString())}[${charShorts.joinToString(",")}]")
+                        discoveredServiceCharCounts[lowerServiceUuid] = service.characteristics.size
+                        serviceParts.add("${shortUuid(lowerServiceUuid)}[${charShorts.joinToString(",")}]")
                     }
                     serviceSummary = serviceParts.joinToString(" ")
+                    val requiredService = activeConnectRequiredServiceUuid
+                    if (!hasRequiredService(requiredService, discoveredServiceCharCounts)) {
+                        requiredServiceMissing = requiredService
+                    }
                 }
                 callback = connectCallback
                 connectCallback = null
+                activeConnectRequiredServiceUuid = null
             }
-            if (succeeded) {
+            if (succeeded && requiredServiceMissing == null) {
                 emitGattLog(
                     "INFO",
                     "",
@@ -275,7 +367,18 @@ class BleGattManager(
                     }
                 }
             } else {
-                emitBleError(status = status, operation = "discoverServices")
+                val missingUuid = requiredServiceMissing
+                if (missingUuid != null) {
+                    val refreshed = refreshGattCache(gatt)
+                    emitBleError(
+                        status = GATT_REQUIRED_SERVICE_MISSING_STATUS,
+                        operation = "discoverServices",
+                        uuid = missingUuid,
+                        detail = "Required service $missingUuid not found ($serviceSummary; cacheRefreshed=$refreshed)",
+                    )
+                } else {
+                    emitBleError(status = status, operation = "discoverServices")
+                }
                 val cancelledOps: List<GattOp>
                 synchronized(gattLock) {
                     if (activeGatt === gatt) {
@@ -284,13 +387,13 @@ class BleGattManager(
                     }
                     cancelledOps = drainPendingOpsLocked()
                 }
-                disconnectGattSafely(gatt)
-                closeGattSafely(gatt)
-                callback?.invoke(false)
+                gracefulDisconnectAndClose(gatt) {
+                    callback?.invoke(false)
+                }
                 failOps(cancelledOps)
                 return
             }
-            callback?.invoke(succeeded)
+            callback?.invoke(true)
             drainGattOpQueue()
         }
 
@@ -301,16 +404,72 @@ class BleGattManager(
         ) {
             val ok = status == BluetoothGatt.GATT_SUCCESS
             val charUuid = descriptor.characteristic?.uuid?.toString() ?: ""
+            var retryOp: GattOp.EnableSubscription? = null
             val finished: GattOp.EnableSubscription?
             synchronized(gattLock) {
                 val current = inFlightOp
                 if (current is GattOp.EnableSubscription) {
-                    finished = current
-                    inFlightOp = null
-                    cancelOpTimeoutLocked()
+                    if (!ok && activeGatt === gatt && shouldRetryCccdStatus(status, current.retryCount)) {
+                        current.retryCount += 1
+                        cancelOpTimeoutLocked()
+                        retryOp = current
+                        finished = null
+                    } else {
+                        finished = current
+                        inFlightOp = null
+                        cancelOpTimeoutLocked()
+                    }
                 } else {
                     finished = null
                 }
+            }
+            val opToRetry = retryOp
+            if (opToRetry != null) {
+                emitGattLog(
+                    "INFO",
+                    charUuid,
+                    opToRetry.enableValue,
+                    "CCCD write returned ${describeGattStatus(status)}; retrying (${opToRetry.retryCount}/$MAX_CCCD_INTERNAL_ERROR_RETRIES) in ${CCCD_RETRY_DELAY_MS}ms",
+                )
+                val retryRunnable = Runnable {
+                    val shouldDispatch: Boolean
+                    synchronized(gattLock) {
+                        pendingCccdRetryRunnable = null
+                        shouldDispatch = activeGatt === gatt && inFlightOp === opToRetry
+                        if (shouldDispatch) {
+                            scheduleOpTimeoutLocked(opToRetry)
+                        }
+                    }
+                    if (!shouldDispatch) return@Runnable
+                    val started = writeCccdDescriptor(gatt, opToRetry.characteristic, opToRetry.enableValue)
+                    if (!started) {
+                        val ownedByUs = synchronized(gattLock) {
+                            if (inFlightOp === opToRetry) {
+                                inFlightOp = null
+                                cancelOpTimeoutLocked()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (ownedByUs) {
+                            emitBleError(
+                                status = status,
+                                operation = "writeCccd",
+                                uuid = charUuid,
+                                detail = "retry ${opToRetry.retryCount}/$MAX_CCCD_INTERNAL_ERROR_RETRIES dispatch failed",
+                            )
+                            opToRetry.onComplete(false)
+                            drainGattOpQueue()
+                        }
+                    }
+                }
+                synchronized(gattLock) {
+                    cancelPendingCccdRetryLocked()
+                    pendingCccdRetryRunnable = retryRunnable
+                }
+                mainHandler.postDelayed(retryRunnable, CCCD_RETRY_DELAY_MS)
+                return
             }
             if (ok) {
                 emitGattLog(
@@ -452,7 +611,23 @@ class BleGattManager(
     }
 
     fun startScan(serviceUuid: String? = null) {
-        if (!hasBleScanPermission()) return
+        if (!hasBleScanPermission()) {
+            emitBleError(
+                status = -1,
+                operation = "bleStartScan",
+                detail = "缺少蓝牙扫描权限（附近设备 / 定位）",
+            )
+            return
+        }
+        val btAdapter = adapter
+        if (btAdapter == null || !isAdapterEnabled(btAdapter)) {
+            emitBleError(
+                status = -1,
+                operation = "bleStartScan",
+                detail = "手机蓝牙未开启",
+            )
+            return
+        }
         activeScanServiceUuid = serviceUuid?.trim()?.takeIf { it.isNotEmpty() }
 
         // Surface already-connected GATT and already-paired (bonded) camera devices
@@ -460,13 +635,93 @@ class BleGattManager(
         emitKnownDevices(activeScanServiceUuid)
 
         val scanner = try {
-            adapter?.bluetoothLeScanner
+            btAdapter.bluetoothLeScanner
         } catch (_: SecurityException) {
             null
         } catch (_: Exception) {
             null
-        } ?: return
+        }
+        if (scanner == null) {
+            emitBleError(
+                status = -1,
+                operation = "bleStartScan",
+                detail = "系统 BLE 扫描器不可用（请确认蓝牙已开启）",
+            )
+            return
+        }
 
+        val delayMs: Long
+        synchronized(scanLock) {
+            pendingDelayedScanRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingDelayedScanRunnable = null
+            if (isScanning) {
+                try {
+                    scanner.stopScan(scanCallback)
+                } catch (_: SecurityException) {
+                } catch (_: Exception) {
+                }
+                isScanning = false
+            }
+            val nowMs = SystemClock.elapsedRealtime()
+            pruneScanTimestampsLocked(nowMs)
+            delayMs = computeScanThrottleDelayMs(scanStartTimestampsMs.toList(), nowMs)
+            if (delayMs == 0L) {
+                startLeScanLocked(scanner, nowMs)
+                return
+            }
+        }
+
+        val boundedDelayMs = delayMs.coerceAtMost(MAX_SCAN_THROTTLE_WAIT_MS)
+        emitGattLog(
+            "INFO",
+            "",
+            ByteArray(0),
+            "BLE scan throttled (${boundedDelayMs}ms) to respect Android 5-scans/30s quota",
+        )
+        val delayedRunnable = Runnable {
+            val activeScanner = try {
+                adapter?.bluetoothLeScanner
+            } catch (_: SecurityException) {
+                null
+            } catch (_: Exception) {
+                null
+            } ?: return@Runnable
+            synchronized(scanLock) {
+                if (pendingDelayedScanRunnable == null) return@Runnable
+                pendingDelayedScanRunnable = null
+                val nowMs = SystemClock.elapsedRealtime()
+                pruneScanTimestampsLocked(nowMs)
+                startLeScanLocked(activeScanner, nowMs)
+            }
+        }
+        synchronized(scanLock) {
+            pendingDelayedScanRunnable = delayedRunnable
+        }
+        mainHandler.postDelayed(delayedRunnable, boundedDelayMs)
+    }
+
+    private fun isAdapterEnabled(btAdapter: BluetoothAdapter): Boolean {
+        return try {
+            btAdapter.isEnabled
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun pruneScanTimestampsLocked(nowMs: Long) {
+        while (scanStartTimestampsMs.isNotEmpty() &&
+            nowMs - scanStartTimestampsMs.first() >= SCAN_THROTTLE_WINDOW_MS
+        ) {
+            scanStartTimestampsMs.removeFirst()
+        }
+    }
+
+    private fun startLeScanLocked(
+        scanner: android.bluetooth.le.BluetoothLeScanner,
+        nowMs: Long,
+    ) {
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
@@ -474,8 +729,22 @@ class BleGattManager(
             // Use unfiltered scan so Nikon 0x0399 / Sony 0x012D / Canon 0x01A9
             // manufacturer advertisements and camera-named peripherals are never dropped.
             scanner.startScan(emptyList(), settings, scanCallback)
-        } catch (_: SecurityException) {
-        } catch (_: Exception) {
+            scanStartTimestampsMs.addLast(nowMs)
+            isScanning = true
+        } catch (e: SecurityException) {
+            isScanning = false
+            emitBleError(
+                status = -1,
+                operation = "bleStartScan",
+                detail = "BLE scan permission error: ${e.message ?: "SecurityException"}",
+            )
+        } catch (e: Exception) {
+            isScanning = false
+            emitBleError(
+                status = -1,
+                operation = "bleStartScan",
+                detail = "BLE scan start failed: ${e.message ?: e.javaClass.simpleName}",
+            )
         }
     }
 
@@ -562,7 +831,14 @@ class BleGattManager(
     }
 
     fun stopScan() {
-        if (!hasBleScanPermission()) return
+        val shouldStop: Boolean
+        synchronized(scanLock) {
+            pendingDelayedScanRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingDelayedScanRunnable = null
+            shouldStop = isScanning
+            isScanning = false
+        }
+        if (!shouldStop || !hasBleScanPermission()) return
         try {
             adapter?.bluetoothLeScanner?.stopScan(scanCallback)
         } catch (_: SecurityException) {
@@ -570,8 +846,28 @@ class BleGattManager(
         }
     }
 
-    fun connect(deviceId: String, onResult: (Boolean) -> Unit) {
+    fun connect(
+        deviceId: String,
+        requiredServiceUuid: String? = null,
+        deepSleepWakePulse: Boolean = false,
+        onResult: (Boolean) -> Unit,
+    ) {
         if (!hasBleConnectPermission()) {
+            emitBleError(
+                status = -1,
+                operation = "connectGatt",
+                detail = "缺少蓝牙连接权限",
+            )
+            onResult(false)
+            return
+        }
+        val btAdapter = adapter
+        if (btAdapter == null || !isAdapterEnabled(btAdapter)) {
+            emitBleError(
+                status = -1,
+                operation = "connectGatt",
+                detail = "手机蓝牙未开启",
+            )
             onResult(false)
             return
         }
@@ -583,7 +879,7 @@ class BleGattManager(
         val device = discovered[normalizedId]
             ?: discovered[normalizedId.uppercase()]
             ?: try {
-                adapter?.getRemoteDevice(normalizedId.uppercase())
+                btAdapter.getRemoteDevice(normalizedId.uppercase())
             } catch (_: IllegalArgumentException) {
                 null
             } catch (_: SecurityException) {
@@ -599,10 +895,15 @@ class BleGattManager(
         val previousConnectCallback: ((Boolean) -> Unit)?
         val cancelledOps: List<GattOp>
         synchronized(gattLock) {
+            cancelDeepSleepPulseRunnableLocked()
             previousGatt = activeGatt
             activeGatt = null
             characteristics.clear()
             connectInProgress = true
+            activeConnectRequiredServiceUuid =
+                if (deepSleepWakePulse) null else requiredServiceUuid?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            activeConnectDeepSleepWakePulse = deepSleepWakePulse
+            deepSleepPulseConnected = false
             previousConnectCallback = connectCallback
             connectCallback = onResult
             cancelledOps = drainPendingOpsLocked()
@@ -610,8 +911,7 @@ class BleGattManager(
         previousConnectCallback?.invoke(false)
         failOps(cancelledOps)
         previousGatt?.let {
-            disconnectGattSafely(it)
-            closeGattSafely(it)
+            gracefulDisconnectAndClose(it)
         }
 
         val gatt = try {
@@ -628,6 +928,9 @@ class BleGattManager(
                 failedCallback = if (connectCallback === onResult) {
                     connectCallback = null
                     connectInProgress = false
+                    activeConnectRequiredServiceUuid = null
+                    activeConnectDeepSleepWakePulse = false
+                    deepSleepPulseConnected = false
                     onResult
                 } else {
                     null
@@ -636,7 +939,7 @@ class BleGattManager(
             failedCallback?.invoke(false)
         } else {
             synchronized(gattLock) {
-                if (activeGatt == null) {
+                if (activeGatt == null && connectCallback === onResult) {
                     activeGatt = gatt
                 }
             }
@@ -645,26 +948,31 @@ class BleGattManager(
 
     fun isGattConnected(): Boolean = synchronized(gattLock) { activeGatt != null }
 
-    fun disconnect() {
+    fun disconnect(onComplete: (() -> Unit)? = null) {
         cleanupClassicPairing()
         val gattToClose: BluetoothGatt?
         val pendingConnect: ((Boolean) -> Unit)?
         val cancelledOps: List<GattOp>
         synchronized(gattLock) {
+            cancelDeepSleepPulseRunnableLocked()
             gattToClose = activeGatt
             activeGatt = null
             characteristics.clear()
             connectInProgress = false
+            activeConnectRequiredServiceUuid = null
+            activeConnectDeepSleepWakePulse = false
+            deepSleepPulseConnected = false
             pendingConnect = connectCallback
             connectCallback = null
             cancelledOps = drainPendingOpsLocked()
         }
-        gattToClose?.let {
-            disconnectGattSafely(it)
-            closeGattSafely(it)
-        }
         pendingConnect?.invoke(false)
         failOps(cancelledOps)
+        if (gattToClose != null) {
+            gracefulDisconnectAndClose(gattToClose, onComplete)
+        } else {
+            onComplete?.invoke()
+        }
     }
 
     fun createBond(deviceId: String): Boolean {
@@ -1545,6 +1853,95 @@ class BleGattManager(
         return writeCharacteristic(targetUuid, payload, onResult)
     }
 
+    private fun scheduleDeepSleepWakePulseDisconnect(gatt: BluetoothGatt) {
+        emitGattLog(
+            "INFO",
+            "",
+            ByteArray(0),
+            "Deep-sleep wake pulse ACL connected; holding ${DEEP_SLEEP_PULSE_HOLD_MS}ms before graceful disconnect",
+        )
+        val pulseRunnable = Runnable {
+            val callbackToInvoke: ((Boolean) -> Unit)?
+            synchronized(gattLock) {
+                deepSleepPulseRunnable = null
+                if (activeGatt !== gatt || !activeConnectDeepSleepWakePulse) {
+                    return@Runnable
+                }
+                activeGatt = null
+                characteristics.clear()
+                connectInProgress = false
+                activeConnectDeepSleepWakePulse = false
+                deepSleepPulseConnected = false
+                activeConnectRequiredServiceUuid = null
+                callbackToInvoke = connectCallback
+                connectCallback = null
+            }
+            gracefulDisconnectAndClose(gatt) {
+                callbackToInvoke?.invoke(true)
+            }
+        }
+        synchronized(gattLock) {
+            cancelDeepSleepPulseRunnableLocked()
+            deepSleepPulseRunnable = pulseRunnable
+        }
+        mainHandler.postDelayed(pulseRunnable, DEEP_SLEEP_PULSE_HOLD_MS)
+    }
+
+    private fun cancelDeepSleepPulseRunnableLocked() {
+        deepSleepPulseRunnable?.let { mainHandler.removeCallbacks(it) }
+        deepSleepPulseRunnable = null
+    }
+
+    private fun gracefulDisconnectAndClose(
+        gatt: BluetoothGatt,
+        onClosed: (() -> Unit)? = null,
+    ) {
+        val timeoutRunnable = Runnable {
+            finishGracefulClose(gatt)
+        }
+        synchronized(gattLock) {
+            val existing = closingGatts[gatt]
+            if (existing != null) {
+                if (onClosed != null) {
+                    existing.callbacks.add(onClosed)
+                }
+                return
+            }
+            val callbacks = ArrayList<() -> Unit>()
+            if (onClosed != null) {
+                callbacks.add(onClosed)
+            }
+            closingGatts[gatt] = ClosingGattEntry(
+                gatt = gatt,
+                timeoutRunnable = timeoutRunnable,
+                callbacks = callbacks,
+            )
+        }
+        mainHandler.postDelayed(timeoutRunnable, GRACEFUL_DISCONNECT_TIMEOUT_MS)
+        val disconnectDispatched = disconnectGattSafely(gatt)
+        if (!disconnectDispatched) {
+            finishGracefulClose(gatt)
+        }
+    }
+
+    private fun finishGracefulClose(gatt: BluetoothGatt) {
+        val entry = synchronized(gattLock) { closingGatts.remove(gatt) } ?: return
+        mainHandler.removeCallbacks(entry.timeoutRunnable)
+        closeGattSafely(gatt)
+        for (cb in entry.callbacks) {
+            cb.invoke()
+        }
+    }
+
+    private fun refreshGattCache(gatt: BluetoothGatt): Boolean {
+        return try {
+            val method = gatt.javaClass.getMethod("refresh")
+            (method.invoke(gatt) as? Boolean) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun startDiscoverServicesOrDisconnect(gatt: BluetoothGatt) {
         val discoveredStarted = if (hasBleConnectPermission()) {
             try {
@@ -1558,8 +1955,36 @@ class BleGattManager(
             false
         }
         if (!discoveredStarted) {
-            closeGattSafely(gatt)
-            handleDisconnected(gatt)
+            emitBleError(
+                status = -1,
+                operation = "discoverServices",
+                detail = "gatt.discoverServices() returned false",
+            )
+            val pendingConnect: ((Boolean) -> Unit)?
+            val cancelledOps: List<GattOp>
+            var shouldEmitDisconnected = false
+            synchronized(gattLock) {
+                if (activeGatt === gatt) {
+                    activeGatt = null
+                    characteristics.clear()
+                    connectInProgress = false
+                    activeConnectRequiredServiceUuid = null
+                    pendingConnect = connectCallback
+                    connectCallback = null
+                    cancelledOps = drainPendingOpsLocked()
+                    shouldEmitDisconnected = true
+                } else {
+                    pendingConnect = null
+                    cancelledOps = emptyList()
+                }
+            }
+            if (shouldEmitDisconnected) {
+                emitEvent(mapOf("type" to "ble_state", "state" to "disconnected"))
+            }
+            gracefulDisconnectAndClose(gatt) {
+                pendingConnect?.invoke(false)
+            }
+            failOps(cancelledOps)
         }
     }
 
@@ -1618,9 +2043,13 @@ class BleGattManager(
         var shouldEmitDisconnected = false
         synchronized(gattLock) {
             if (activeGatt === gatt) {
+                cancelDeepSleepPulseRunnableLocked()
                 activeGatt = null
                 characteristics.clear()
                 connectInProgress = false
+                activeConnectRequiredServiceUuid = null
+                activeConnectDeepSleepWakePulse = false
+                deepSleepPulseConnected = false
                 pendingConnect = connectCallback
                 connectCallback = null
                 cancelledOps = drainPendingOpsLocked()
@@ -1808,8 +2237,14 @@ class BleGattManager(
         pendingOpTimeout = null
     }
 
+    private fun cancelPendingCccdRetryLocked() {
+        pendingCccdRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingCccdRetryRunnable = null
+    }
+
     private fun drainPendingOpsLocked(): List<GattOp> {
         cancelOpTimeoutLocked()
+        cancelPendingCccdRetryLocked()
         val pending = ArrayList<GattOp>(gattOpQueue.size + 1)
         inFlightOp?.let { pending.add(it) }
         inFlightOp = null
@@ -1832,12 +2267,15 @@ class BleGattManager(
         }
     }
 
-    private fun disconnectGattSafely(gatt: BluetoothGatt) {
-        if (!hasBleConnectPermission()) return
-        try {
+    private fun disconnectGattSafely(gatt: BluetoothGatt): Boolean {
+        if (!hasBleConnectPermission()) return false
+        return try {
             gatt.disconnect()
+            true
         } catch (_: SecurityException) {
+            false
         } catch (_: Exception) {
+            false
         }
     }
 
@@ -1907,10 +2345,55 @@ class BleGattManager(
         const val NIKON_MANUFACTURER_ID = 0x0399
         const val SONY_MANUFACTURER_ID = 0x012D
         const val CANON_MANUFACTURER_ID = 0x01A9
+        const val GATT_INTERNAL_ERROR_RETRY_STATUS = 0x81 // 129
+        const val GATT_REQUIRED_SERVICE_MISSING_STATUS = -2
+        const val MAX_CCCD_INTERNAL_ERROR_RETRIES = 35
+        const val CCCD_RETRY_DELAY_MS = 100L
+        const val DEEP_SLEEP_PULSE_HOLD_MS = 50L
+        const val GRACEFUL_DISCONNECT_TIMEOUT_MS = 1_500L
+        const val SCAN_THROTTLE_WINDOW_MS = 30_000L
+        const val MAX_SCANS_PER_WINDOW = 5
+        private const val MAX_SCAN_THROTTLE_WAIT_MS = 6_000L
         private const val PREFERRED_MTU = 185
         private const val GATT_OP_TIMEOUT_MS = 5_000L
         private val CCCD_ENABLE_INDICATION = byteArrayOf(0x02, 0x00)
         private val CCCD_ENABLE_NOTIFICATION = byteArrayOf(0x01, 0x00)
+
+        internal fun shouldRetryCccdStatus(status: Int, currentAttempt: Int): Boolean =
+            status == GATT_INTERNAL_ERROR_RETRY_STATUS &&
+                currentAttempt < MAX_CCCD_INTERNAL_ERROR_RETRIES
+
+        internal fun hasRequiredService(
+            requiredServiceUuid: String?,
+            discoveredServiceCharCounts: Map<String, Int>,
+        ): Boolean {
+            val normalized = requiredServiceUuid?.trim()?.lowercase()
+            if (normalized.isNullOrEmpty()) return true
+            return (discoveredServiceCharCounts[normalized] ?: 0) > 0
+        }
+
+        internal fun computeScanThrottleDelayMs(
+            recentStartTimestampsMs: List<Long>,
+            nowMs: Long,
+            maxScans: Int = MAX_SCANS_PER_WINDOW,
+            windowMs: Long = SCAN_THROTTLE_WINDOW_MS,
+        ): Long {
+            val active = recentStartTimestampsMs.filter { nowMs - it in 0 until windowMs }.sorted()
+            if (active.size < maxScans) return 0L
+            val oldestBlocking = active[active.size - maxScans]
+            return (oldestBlocking + windowMs - nowMs + 100L).coerceAtLeast(0L)
+        }
+
+        internal fun describeScanError(errorCode: Int): String = when (errorCode) {
+            ScanCallback.SCAN_FAILED_ALREADY_STARTED -> "SCAN_FAILED_ALREADY_STARTED(1)"
+            ScanCallback.SCAN_FAILED_APPLICATION_REGISTRATION_FAILED ->
+                "SCAN_FAILED_APPLICATION_REGISTRATION_FAILED(2)"
+            ScanCallback.SCAN_FAILED_INTERNAL_ERROR -> "SCAN_FAILED_INTERNAL_ERROR(3)"
+            ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED -> "SCAN_FAILED_FEATURE_UNSUPPORTED(4)"
+            5 -> "SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES(5)"
+            6 -> "SCAN_FAILED_SCANNING_TOO_FREQUENTLY(6)"
+            else -> "SCAN_FAILED($errorCode)"
+        }
 
         @JvmStatic
         fun resolveCccdEnableValue(properties: Int, preferIndication: Boolean): ByteArray {
@@ -1988,8 +2471,11 @@ class BleGattManager(
             BluetoothGatt.GATT_SUCCESS -> "GATT_SUCCESS(0)"
             BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ->
                 "GATT_INSUFFICIENT_AUTHENTICATION(5: auth required)"
+            8 -> "GATT_CONN_TIMEOUT(8)"
             BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ->
                 "GATT_INSUFFICIENT_ENCRYPTION(15: encryption required)"
+            19 -> "GATT_REMOTE_USER_TERMINATED(19)"
+            129 -> "GATT_INTERNAL_ERROR(129)"
             133 -> "GATT_ERROR(133)"
             147 -> "GATT_CONNECTION_TIMEOUT(147)"
             else -> "GATT_STATUS($status)"

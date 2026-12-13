@@ -948,12 +948,17 @@ class ShutterDropNativePlugin :
 
             "bleConnect" -> {
                 val deviceId = call.argument<String>("deviceId") ?: ""
-                bleManager.connect(deviceId) { ok -> replyMain(result, ok) }
+                val serviceUuid = call.argument<String>("serviceUuid")
+                val deepSleepWakePulse = call.argument<Boolean>("deepSleepWakePulse") ?: false
+                bleManager.connect(
+                    deviceId = deviceId,
+                    requiredServiceUuid = serviceUuid,
+                    deepSleepWakePulse = deepSleepWakePulse,
+                ) { ok -> replyMain(result, ok) }
             }
 
             "bleDisconnect" -> {
-                bleManager.disconnect()
-                result.success(null)
+                bleManager.disconnect { replyMain(result, null) }
             }
 
             "bleWriteCharacteristic" -> {

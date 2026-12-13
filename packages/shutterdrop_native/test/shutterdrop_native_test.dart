@@ -1091,5 +1091,41 @@ void main() {
       final args = Map<Object?, Object?>.from(calls[1].arguments as Map);
       expect(args['timeoutMs'], 20000);
     });
+
+    test('bleConnect forwards optional serviceUuid and deepSleepWakePulse flag', () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        calls.add(call);
+        if (call.method == 'bleConnect') return true;
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(cameraChannel, null);
+      });
+
+      expect(
+        await ShutterDropNative.instance.bleConnect(
+          'AA:BB:CC:DD:EE:FF',
+          serviceUuid: '0000de00-3dd4-4255-8d62-6dc7b9bd5561',
+          deepSleepWakePulse: true,
+        ),
+        isTrue,
+      );
+      expect(
+        await ShutterDropNative.instance.bleConnect('AA:BB:CC:DD:EE:FF'),
+        isTrue,
+      );
+      expect(calls.length, 2);
+      expect(calls[0].arguments, {
+        'deviceId': 'AA:BB:CC:DD:EE:FF',
+        'serviceUuid': '0000de00-3dd4-4255-8d62-6dc7b9bd5561',
+        'deepSleepWakePulse': true,
+      });
+      expect(calls[1].arguments, {
+        'deviceId': 'AA:BB:CC:DD:EE:FF',
+      });
+    });
   });
 }

@@ -14,6 +14,7 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     private struct PendingConnectRequest {
         let deviceId: String
         let serviceUuid: String?
+        let deepSleepWakePulse: Bool
         let completion: (Bool) -> Void
         let timer: DispatchWorkItem
     }
@@ -29,6 +30,9 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     private var characteristicsByUuid: [String: CBCharacteristic] = [:]
     private var pendingConnectRequest: PendingConnectRequest?
     private var pendingConnectCompletion: ((Bool) -> Void)?
+    private var pendingDeepSleepWakePulse = false
+    private var deepSleepPulseConnected = false
+    private var deepSleepPulseWorkItem: DispatchWorkItem?
     private var pendingServiceDiscoveryCount = 0
     private var serviceDiscoveryHadError = false
     private var pendingReadCompletions: [String: (completion: (Data?) -> Void, timer: DispatchWorkItem)] = [:]
@@ -63,7 +67,12 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
         }
     }
 
-    func connect(deviceId: String, serviceUuid: String?, completion: @escaping (Bool) -> Void) {
+    func connect(
+        deviceId: String,
+        serviceUuid: String?,
+        deepSleepWakePulse: Bool = false,
+        completion: @escaping (Bool) -> Void
+    ) {
         let state = central.state
         failAllPendingCallbacks()
         if state == .unknown || state == .resetting {
@@ -75,6 +84,7 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
             pendingConnectRequest = PendingConnectRequest(
                 deviceId: deviceId,
                 serviceUuid: serviceUuid,
+                deepSleepWakePulse: deepSleepWakePulse,
                 completion: completion,
                 timer: timeoutWork
             )
@@ -85,10 +95,20 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
             completion(false)
             return
         }
-        performConnect(deviceId: deviceId, serviceUuid: serviceUuid, completion: completion)
+        performConnect(
+            deviceId: deviceId,
+            serviceUuid: serviceUuid,
+            deepSleepWakePulse: deepSleepWakePulse,
+            completion: completion
+        )
     }
 
-    private func performConnect(deviceId: String, serviceUuid: String?, completion: @escaping (Bool) -> Void) {
+    private func performConnect(
+        deviceId: String,
+        serviceUuid: String?,
+        deepSleepWakePulse: Bool,
+        completion: @escaping (Bool) -> Void
+    ) {
         var resolvedPeripheral = discovered[deviceId]
         if resolvedPeripheral == nil, let uuid = UUID(uuidString: deviceId) {
             if let retrieved = central.retrievePeripherals(withIdentifiers: [uuid]).first {
@@ -100,6 +120,10 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
             completion(false)
             return
         }
+        deepSleepPulseWorkItem?.cancel()
+        deepSleepPulseWorkItem = nil
+        pendingDeepSleepWakePulse = deepSleepWakePulse
+        deepSleepPulseConnected = false
         targetServiceFilter = serviceUuid.flatMap { $0.isEmpty ? nil : CBUUID(string: $0) }
         pendingConnectCompletion = completion
         pendingServiceDiscoveryCount = 0
@@ -110,6 +134,10 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
     }
 
     func disconnect() {
+        deepSleepPulseWorkItem?.cancel()
+        deepSleepPulseWorkItem = nil
+        pendingDeepSleepWakePulse = false
+        deepSleepPulseConnected = false
         if let p = connectedPeripheral {
             central.cancelPeripheralConnection(p)
         }
@@ -259,6 +287,7 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
                 performConnect(
                     deviceId: req.deviceId,
                     serviceUuid: req.serviceUuid,
+                    deepSleepWakePulse: req.deepSleepWakePulse,
                     completion: req.completion
                 )
             }
@@ -337,12 +366,27 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         connectedPeripheral = peripheral
+        if pendingDeepSleepWakePulse {
+            deepSleepPulseConnected = true
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.deepSleepPulseWorkItem = nil
+                central.cancelPeripheralConnection(peripheral)
+            }
+            deepSleepPulseWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+            return
+        }
         // Discover all services so Canon dual services (00010000 handshake + 00020000 Wi-Fi)
         // and Nikon/Sony services are all available regardless of targetServiceFilter.
         peripheral.discoverServices(nil)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        deepSleepPulseWorkItem?.cancel()
+        deepSleepPulseWorkItem = nil
+        pendingDeepSleepWakePulse = false
+        deepSleepPulseConnected = false
         let cb = pendingConnectCompletion
         pendingConnectCompletion = nil
         cb?(false)
@@ -350,6 +394,18 @@ final class GenericCoreBluetoothManager: NSObject, CBCentralManagerDelegate, CBP
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         if connectedPeripheral?.identifier == peripheral.identifier {
+            if pendingDeepSleepWakePulse && deepSleepPulseConnected {
+                deepSleepPulseWorkItem?.cancel()
+                deepSleepPulseWorkItem = nil
+                pendingDeepSleepWakePulse = false
+                deepSleepPulseConnected = false
+                connectedPeripheral = nil
+                characteristicsByUuid.removeAll()
+                let cb = pendingConnectCompletion
+                pendingConnectCompletion = nil
+                cb?(true)
+                return
+            }
             connectedPeripheral = nil
             characteristicsByUuid.removeAll()
             pendingServiceDiscoveryCount = 0

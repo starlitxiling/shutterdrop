@@ -171,7 +171,78 @@ class BleGattManagerTest {
     }
 
     @Test
-    fun `describeGattStatus formats timeout 147 cleanly`() {
+    fun `describeGattStatus formats timeout 147 and deep-sleep error codes cleanly`() {
         assertEquals("GATT_CONNECTION_TIMEOUT(147)", BleGattManager.describeGattStatus(147))
+        assertEquals("GATT_INTERNAL_ERROR(129)", BleGattManager.describeGattStatus(129))
+        assertEquals("GATT_REMOTE_USER_TERMINATED(19)", BleGattManager.describeGattStatus(19))
+        assertEquals("GATT_CONN_TIMEOUT(8)", BleGattManager.describeGattStatus(8))
+        assertEquals(
+            "SCAN_FAILED_SCANNING_TOO_FREQUENTLY(6)",
+            BleGattManager.describeScanError(6),
+        )
+    }
+
+    @Test
+    fun `shouldRetryCccdStatus retries GATT 0x81 up to limit and skips other statuses`() {
+        assertTrue(BleGattManager.shouldRetryCccdStatus(0x81, 0))
+        assertTrue(
+            BleGattManager.shouldRetryCccdStatus(
+                129,
+                BleGattManager.MAX_CCCD_INTERNAL_ERROR_RETRIES - 1,
+            ),
+        )
+        assertFalse(
+            BleGattManager.shouldRetryCccdStatus(
+                129,
+                BleGattManager.MAX_CCCD_INTERNAL_ERROR_RETRIES,
+            ),
+        )
+        assertFalse(BleGattManager.shouldRetryCccdStatus(0, 0))
+        assertFalse(BleGattManager.shouldRetryCccdStatus(133, 0))
+        assertFalse(BleGattManager.shouldRetryCccdStatus(5, 0))
+    }
+
+    @Test
+    fun `hasRequiredService validates non-empty discovered service and rejects stale cache`() {
+        val lss = BleGattManager.NIKON_SMART_DEVICE_SERVICE_UUID
+        assertTrue(BleGattManager.hasRequiredService(null, emptyMap()))
+        assertTrue(BleGattManager.hasRequiredService(" ", emptyMap()))
+        assertTrue(BleGattManager.hasRequiredService(lss.uppercase(), mapOf(lss to 12)))
+        assertFalse(BleGattManager.hasRequiredService(lss, emptyMap()))
+        assertFalse(BleGattManager.hasRequiredService(lss, mapOf(lss to 0)))
+        assertFalse(
+            BleGattManager.hasRequiredService(
+                lss,
+                mapOf("00001800-0000-1000-8000-00805f9b34fb" to 3),
+            ),
+        )
+    }
+
+    @Test
+    fun `computeScanThrottleDelayMs enforces 5 scans per 30s sliding window`() {
+        assertEquals(0L, BleGattManager.computeScanThrottleDelayMs(emptyList(), nowMs = 50_000L))
+        assertEquals(
+            0L,
+            BleGattManager.computeScanThrottleDelayMs(
+                listOf(40_000L, 42_000L, 44_000L, 46_000L),
+                nowMs = 50_000L,
+            ),
+        )
+        // 5 active scans within 30s -> must wait until oldest (40_000) exits window (+100ms guard)
+        assertEquals(
+            20_100L,
+            BleGattManager.computeScanThrottleDelayMs(
+                listOf(40_000L, 42_000L, 44_000L, 46_000L, 48_000L),
+                nowMs = 50_000L,
+            ),
+        )
+        // Oldest scan >30s ago is ignored -> only 4 active scans -> no delay
+        assertEquals(
+            0L,
+            BleGattManager.computeScanThrottleDelayMs(
+                listOf(10_000L, 42_000L, 44_000L, 46_000L, 48_000L),
+                nowMs = 50_000L,
+            ),
+        )
     }
 }

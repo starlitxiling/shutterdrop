@@ -511,10 +511,15 @@ class ShutterDropNative {
     await _invokeSafe<void>('bleStopScan');
   }
 
-  Future<bool> bleConnect(String deviceId, {String? serviceUuid}) async {
+  Future<bool> bleConnect(
+    String deviceId, {
+    String? serviceUuid,
+    bool deepSleepWakePulse = false,
+  }) async {
     final ok = await _invokeSafe<bool>('bleConnect', {
       'deviceId': deviceId,
       if (serviceUuid != null) 'serviceUuid': serviceUuid,
+      if (deepSleepWakePulse) 'deepSleepWakePulse': true,
     });
     return ok == true;
   }
