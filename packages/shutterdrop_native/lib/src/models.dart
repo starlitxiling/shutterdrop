@@ -291,6 +291,8 @@ class WifiBindResult {
     this.localIp,
     this.ssid,
     this.bssid,
+    this.frequencyMhz,
+    this.linkSpeedMbps,
   });
 
   final bool bound;
@@ -298,8 +300,22 @@ class WifiBindResult {
   final String? localIp;
   final String? ssid;
   final String? bssid;
+  final int? frequencyMhz;
+  final int? linkSpeedMbps;
+
+  bool get is24Ghz =>
+      frequencyMhz != null && frequencyMhz! >= 2400 && frequencyMhz! < 3000;
+  bool get is5Ghz => frequencyMhz != null && frequencyMhz! >= 4900;
 
   static const WifiBindResult failed = WifiBindResult(bound: false);
+
+  static int? _positiveInt(Object? value) {
+    if (value is num) {
+      final v = value.toInt();
+      return v > 0 ? v : null;
+    }
+    return null;
+  }
 
   static String? _nonEmptyString(Object? value) {
     if (value is! String) return null;
@@ -324,6 +340,28 @@ class WifiBindResult {
       localIp: _nonEmptyString(map['localIp']),
       ssid: _nonEmptyString(map['ssid']),
       bssid: _normalizeBssid(map['bssid']),
+      frequencyMhz: _positiveInt(map['frequencyMhz']),
+      linkSpeedMbps: _positiveInt(map['linkSpeedMbps']),
+    );
+  }
+}
+
+class PendingMediaStoreWrite {
+  const PendingMediaStoreWrite({
+    required this.uri,
+    required this.fd,
+    this.isRaw = false,
+  });
+
+  final String uri;
+  final int fd;
+  final bool isRaw;
+
+  factory PendingMediaStoreWrite.fromMap(Map<Object?, Object?> map) {
+    return PendingMediaStoreWrite(
+      uri: (map['uri'] ?? '').toString(),
+      fd: (map['fd'] as num?)?.toInt() ?? -1,
+      isRaw: map['isRaw'] == true,
     );
   }
 }

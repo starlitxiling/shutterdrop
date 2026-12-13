@@ -1,5 +1,6 @@
 package dev.shutterdrop.native_bridge.wifi
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -141,5 +142,15 @@ class WifiNetworkBinderTest {
         )
 
         assertFalse(result)
+    }
+
+    @Test
+    fun `resolveRequestTimeoutMs uses defaults and clamps custom wakeup timeouts`() {
+        assertEquals(25_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = true, overrideTimeoutMs = null))
+        assertEquals(35_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = false, overrideTimeoutMs = null))
+        assertEquals(12_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = true, overrideTimeoutMs = 12_000L))
+        assertEquals(3_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = false, overrideTimeoutMs = 500L))
+        assertEquals(60_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = false, overrideTimeoutMs = 180_000L))
+        assertEquals(25_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = true, overrideTimeoutMs = 0L))
     }
 }

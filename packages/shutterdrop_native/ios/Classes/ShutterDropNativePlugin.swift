@@ -132,11 +132,13 @@ public final class ShutterDropNativePlugin: NSObject, FlutterPlugin, FlutterStre
             let filename = args["filename"] as? String ?? ""
             let mimeType = args["mimeType"] as? String ?? "application/octet-stream"
             let albumName = args["albumName"] as? String ?? "ShutterDrop"
+            let capturedAtMillis = (args["capturedAtMillis"] as? NSNumber)?.int64Value
             photoSaver.save(
                 filePath: filePath,
                 filename: filename,
                 mimeType: mimeType,
                 albumName: albumName,
+                capturedAtMillis: capturedAtMillis,
                 completion: result
             )
 

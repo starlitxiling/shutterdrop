@@ -99,4 +99,62 @@ class ShutterDropForegroundServiceTest {
         assertEquals(0, clampedLow.progress)
         assertEquals(1, clampedLow.maxProgress)
     }
+
+    @Test
+    fun transferWakeAndWifiLocksHoldOnlyDuringActiveTransferMode() {
+        assertTrue(
+            ShutterDropForegroundService.shouldHoldTransferLocks(
+                ShutterDropForegroundService.MODE_TRANSFERRING,
+            ),
+        )
+        assertFalse(
+            ShutterDropForegroundService.shouldHoldTransferLocks(
+                ShutterDropForegroundService.MODE_CONNECTED_IDLE,
+            ),
+        )
+        assertFalse(
+            ShutterDropForegroundService.shouldHoldTransferLocks(
+                ShutterDropForegroundService.MODE_COMPLETED,
+            ),
+        )
+        assertFalse(
+            ShutterDropForegroundService.shouldHoldTransferLocks(
+                ShutterDropForegroundService.MODE_INTERRUPTED,
+            ),
+        )
+        assertFalse(
+            ShutterDropForegroundService.shouldHoldTransferLocks(
+                ShutterDropForegroundService.MODE_GUEST_DROP,
+            ),
+        )
+    }
+
+    @Test
+    fun wifiLockHoldsDuringBothActiveTransferAndConnectedIdleBrowsing() {
+        assertTrue(
+            ShutterDropForegroundService.shouldHoldWifiLock(
+                ShutterDropForegroundService.MODE_TRANSFERRING,
+            ),
+        )
+        assertTrue(
+            ShutterDropForegroundService.shouldHoldWifiLock(
+                ShutterDropForegroundService.MODE_CONNECTED_IDLE,
+            ),
+        )
+        assertFalse(
+            ShutterDropForegroundService.shouldHoldWifiLock(
+                ShutterDropForegroundService.MODE_COMPLETED,
+            ),
+        )
+        assertFalse(
+            ShutterDropForegroundService.shouldHoldWifiLock(
+                ShutterDropForegroundService.MODE_INTERRUPTED,
+            ),
+        )
+        assertFalse(
+            ShutterDropForegroundService.shouldHoldWifiLock(
+                ShutterDropForegroundService.MODE_GUEST_DROP,
+            ),
+        )
+    }
 }

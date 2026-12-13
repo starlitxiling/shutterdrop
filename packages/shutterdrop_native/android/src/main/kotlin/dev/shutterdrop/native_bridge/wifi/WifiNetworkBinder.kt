@@ -28,9 +28,21 @@ import java.util.concurrent.atomic.AtomicReference
 
 class WifiNetworkBinder(private val context: Context) {
     companion object {
-        private const val REQUEST_TIMEOUT_MS = 25_000L
-        private const val BSSID_REQUEST_TIMEOUT_MS = 18_000L
+        private const val REQUEST_TIMEOUT_MS = 35_000L
+        private const val BSSID_REQUEST_TIMEOUT_MS = 25_000L
+        private const val MIN_CUSTOM_TIMEOUT_MS = 3_000L
+        private const val MAX_CUSTOM_TIMEOUT_MS = 60_000L
         private const val CELLULAR_REQUEST_TIMEOUT_MS = 6_000L
+
+        internal fun resolveRequestTimeoutMs(
+            hasBssid: Boolean,
+            overrideTimeoutMs: Long? = null,
+        ): Long {
+            val fallback = if (hasBssid) BSSID_REQUEST_TIMEOUT_MS else REQUEST_TIMEOUT_MS
+            val custom = overrideTimeoutMs ?: return fallback
+            if (custom <= 0L) return fallback
+            return custom.coerceIn(MIN_CUSTOM_TIMEOUT_MS, MAX_CUSTOM_TIMEOUT_MS)
+        }
         private const val LINK_PROPERTIES_WAIT_MS = 600L
         private const val EXACT_LINK_PROPERTIES_WAIT_MS = 1_200L
         private val BSSID_REGEX = Regex("^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
@@ -307,6 +319,7 @@ class WifiNetworkBinder(private val context: Context) {
         ssid: String,
         passphrase: String,
         bssid: String? = null,
+        timeoutMs: Long? = null,
         onResult: (Map<String, Any?>) -> Unit,
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || ssid.isBlank()) {
@@ -343,11 +356,10 @@ class WifiNetworkBinder(private val context: Context) {
         val includeLocationInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             hasFineLocationPermission() &&
             isLocationServiceEnabled()
-        val requestTimeoutMs = if (normalizedBssid != null) {
-            BSSID_REQUEST_TIMEOUT_MS
-        } else {
-            REQUEST_TIMEOUT_MS
-        }
+        val requestTimeoutMs = resolveRequestTimeoutMs(
+            hasBssid = normalizedBssid != null,
+            overrideTimeoutMs = timeoutMs,
+        )
 
         fun finish(payload: Map<String, Any?>) {
             if (completed.compareAndSet(false, true)) {
@@ -366,11 +378,15 @@ class WifiNetworkBinder(private val context: Context) {
         val latestCapabilities = AtomicReference<NetworkCapabilities?>(null)
         val capturedBssid = AtomicReference<String?>(null)
         val capturedSsid = AtomicReference<String?>(null)
+        val capturedFrequencyMhz = AtomicReference<Int?>(null)
+        val capturedLinkSpeedMbps = AtomicReference<Int?>(null)
 
         fun captureWifiIdentity(network: Network, capsOverride: NetworkCapabilities? = null) {
             val caps = capsOverride ?: connectivityManager.getNetworkCapabilities(network)
             extractSsid(network, caps)?.let { capturedSsid.set(it) }
             extractBssid(network, caps)?.let { capturedBssid.set(it) }
+            extractWifiFrequencyMhz(network, caps)?.let { capturedFrequencyMhz.set(it) }
+            extractWifiLinkSpeedMbps(network, caps)?.let { capturedLinkSpeedMbps.set(it) }
         }
 
         fun tryFinishIfReady(network: Network, linkProps: LinkProperties?, caps: NetworkCapabilities?) {
@@ -387,6 +403,8 @@ class WifiNetworkBinder(private val context: Context) {
                     localIp = ipInfo.localIp,
                     ssid = actualSsid ?: ssid,
                     bssid = actualBssid ?: normalizedBssid,
+                    frequencyMhz = capturedFrequencyMhz.get(),
+                    linkSpeedMbps = capturedLinkSpeedMbps.get(),
                 ),
             )
         }
@@ -413,6 +431,8 @@ class WifiNetworkBinder(private val context: Context) {
                             localIp = latestInfo.localIp,
                             ssid = capturedSsid.get() ?: ssid,
                             bssid = capturedBssid.get() ?: normalizedBssid,
+                            frequencyMhz = capturedFrequencyMhz.get(),
+                            linkSpeedMbps = capturedLinkSpeedMbps.get(),
                         ),
                     )
                 }
@@ -522,11 +542,15 @@ class WifiNetworkBinder(private val context: Context) {
         val latestCapabilities = AtomicReference<NetworkCapabilities?>(null)
         val capturedSsid = AtomicReference<String?>(null)
         val capturedBssid = AtomicReference<String?>(null)
+        val capturedFrequencyMhz = AtomicReference<Int?>(null)
+        val capturedLinkSpeedMbps = AtomicReference<Int?>(null)
 
         fun captureWifiIdentity(network: Network, capsOverride: NetworkCapabilities? = null) {
             val caps = capsOverride ?: connectivityManager.getNetworkCapabilities(network)
             extractSsid(network, caps)?.let { capturedSsid.set(it) }
             extractBssid(network, caps)?.let { capturedBssid.set(it) }
+            extractWifiFrequencyMhz(network, caps)?.let { capturedFrequencyMhz.set(it) }
+            extractWifiLinkSpeedMbps(network, caps)?.let { capturedLinkSpeedMbps.set(it) }
         }
 
         fun tryFinishIfReady(network: Network, linkProps: LinkProperties?, caps: NetworkCapabilities?) {
@@ -543,6 +567,8 @@ class WifiNetworkBinder(private val context: Context) {
                     localIp = ipInfo.localIp,
                     ssid = ssid,
                     bssid = bssid,
+                    frequencyMhz = capturedFrequencyMhz.get(),
+                    linkSpeedMbps = capturedLinkSpeedMbps.get(),
                 ),
             )
         }
@@ -569,6 +595,8 @@ class WifiNetworkBinder(private val context: Context) {
                             localIp = latestInfo.localIp,
                             ssid = capturedSsid.get(),
                             bssid = capturedBssid.get(),
+                            frequencyMhz = capturedFrequencyMhz.get(),
+                            linkSpeedMbps = capturedLinkSpeedMbps.get(),
                         ),
                     )
                 }
@@ -677,23 +705,62 @@ class WifiNetworkBinder(private val context: Context) {
             }
 
             val target = bestNetwork ?: return failedBindMap()
+            val previousCallback: ConnectivityManager.NetworkCallback?
+            synchronized(stateLock) {
+                previousCallback = cameraWifiCallback
+                cameraWifiCallback = null
+            }
+            previousCallback?.let {
+                try {
+                    connectivityManager.unregisterNetworkCallback(it)
+                } catch (_: Exception) {
+                }
+            }
+
             val bound = connectivityManager.bindProcessToNetwork(target)
             if (!bound) return failedBindMap()
 
+            // Register a non-internet Wi-Fi NetworkRequest lease so OEM Smart
+            // Wi-Fi / HyperOS WLAN Assistant does not tear down the unvalidated
+            // camera hotspot and switch back to dual 5G while browsing gallery,
+            // and track onLost to clear stale process routing cleanly.
+            val keepaliveCallback = object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    val wasBoundCamera = clearCameraWifiNetworkIfMatches(network)
+                    if (wasBoundCamera) {
+                        rebindAfterCameraLoss()
+                    }
+                }
+            }
             synchronized(stateLock) {
                 cameraWifiNetwork = target
+                cameraWifiCallback = keepaliveCallback
+            }
+            try {
+                val keepaliveRequest = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                connectivityManager.requestNetwork(keepaliveRequest, keepaliveCallback)
+            } catch (_: Exception) {
+                clearCameraWifiCallback(keepaliveCallback)
             }
 
-            val resolvedSsid = bestSsid ?: extractSsid(target)
+            val targetCaps = connectivityManager.getNetworkCapabilities(target)
+            val resolvedSsid = bestSsid ?: extractSsid(target, targetCaps)
             val resolvedBssid = bestBssid
-                ?: extractBssid(target)
+                ?: extractBssid(target, targetCaps)
                 ?: fallbackCurrentWifiBssid(resolvedSsid)
+            val frequencyMhz = extractWifiFrequencyMhz(target, targetCaps)
+            val linkSpeedMbps = extractWifiLinkSpeedMbps(target, targetCaps)
 
             boundMap(
                 gatewayIp = bestIpInfo.gatewayIp,
                 localIp = bestIpInfo.localIp,
                 ssid = resolvedSsid,
                 bssid = resolvedBssid,
+                frequencyMhz = frequencyMhz,
+                linkSpeedMbps = linkSpeedMbps,
             )
         } catch (_: Exception) {
             failedBindMap()
@@ -1168,17 +1235,69 @@ class WifiNetworkBinder(private val context: Context) {
         }
     }
 
+    private fun extractWifiFrequencyMhz(
+        network: Network,
+        capsOverride: NetworkCapabilities? = null,
+    ): Int? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val caps = capsOverride ?: connectivityManager.getNetworkCapabilities(network)
+                val wifiInfo = caps?.transportInfo as? WifiInfo
+                val freq = wifiInfo?.frequency ?: 0
+                if (freq > 0) return freq
+            } catch (_: Exception) {
+            }
+        }
+        @Suppress("DEPRECATION")
+        return try {
+            val wifiManager =
+                context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val freq = wifiManager?.connectionInfo?.frequency ?: 0
+            if (freq > 0) freq else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractWifiLinkSpeedMbps(
+        network: Network,
+        capsOverride: NetworkCapabilities? = null,
+    ): Int? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val caps = capsOverride ?: connectivityManager.getNetworkCapabilities(network)
+                val wifiInfo = caps?.transportInfo as? WifiInfo
+                val speed = wifiInfo?.linkSpeed ?: 0
+                if (speed > 0) return speed
+            } catch (_: Exception) {
+            }
+        }
+        @Suppress("DEPRECATION")
+        return try {
+            val wifiManager =
+                context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val speed = wifiManager?.connectionInfo?.linkSpeed ?: 0
+            if (speed > 0) speed else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun boundMap(
         gatewayIp: String?,
         localIp: String?,
         ssid: String?,
         bssid: String? = null,
+        frequencyMhz: Int? = null,
+        linkSpeedMbps: Int? = null,
     ): Map<String, Any?> = mapOf(
         "bound" to true,
         "gatewayIp" to gatewayIp,
         "localIp" to localIp,
         "ssid" to ssid,
         "bssid" to bssid,
+        "frequencyMhz" to frequencyMhz,
+        "linkSpeedMbps" to linkSpeedMbps,
     )
 
     private fun failedBindMap(): Map<String, Any?> = mapOf(

@@ -220,6 +220,7 @@ class ShutterDropNative {
     required String ssid,
     required String passphrase,
     String? bssid,
+    Duration? timeout,
   }) async {
     final normalizedBssid = bssid?.trim();
     final map = await _invokeSafe<Map<Object?, Object?>>(
@@ -229,6 +230,8 @@ class ShutterDropNative {
         'passphrase': passphrase,
         if (normalizedBssid != null && normalizedBssid.isNotEmpty)
           'bssid': normalizedBssid,
+        if (timeout != null && timeout.inMilliseconds > 0)
+          'timeoutMs': timeout.inMilliseconds,
       },
     );
     if (map == null) return WifiBindResult.failed;
@@ -309,19 +312,82 @@ class ShutterDropNative {
     return ok == true;
   }
 
+  /// Saves [filePath] into the OS photo gallery and distinguishes real native
+  /// failures (`false`) from missing native plugin / desktop test fallbacks
+  /// (`null`).
+  Future<bool?> saveToGalleryOrNull({
+    required String filePath,
+    required String filename,
+    required String mimeType,
+    String albumName = 'ShutterDrop',
+    int? capturedAtMillis,
+  }) {
+    return _invokeSafe<bool>('saveToGallery', {
+      'filePath': filePath,
+      'filename': filename,
+      'mimeType': mimeType,
+      'albumName': albumName,
+      if (capturedAtMillis != null && capturedAtMillis > 0)
+        'capturedAtMillis': capturedAtMillis,
+    });
+  }
+
   Future<bool> saveToGallery({
     required String filePath,
     required String filename,
     required String mimeType,
     String albumName = 'ShutterDrop',
+    int? capturedAtMillis,
   }) async {
-    final ok = await _invokeSafe<bool>('saveToGallery', {
-      'filePath': filePath,
-      'filename': filename,
-      'mimeType': mimeType,
-      'albumName': albumName,
+    final ok = await saveToGalleryOrNull(
+      filePath: filePath,
+      filename: filename,
+      mimeType: mimeType,
+      albumName: albumName,
+      capturedAtMillis: capturedAtMillis,
+    );
+    return ok == true;
+  }
+
+  Future<PendingMediaStoreWrite?> openPendingMediaStoreWrite({
+    required String filename,
+    required String mimeType,
+    String albumName = 'ShutterDrop',
+    int? capturedAtMillis,
+  }) async {
+    final map = await _invokeSafe<Map<Object?, Object?>>(
+      'openPendingMediaStoreWrite',
+      {
+        'filename': filename,
+        'mimeType': mimeType,
+        'albumName': albumName,
+        if (capturedAtMillis != null && capturedAtMillis > 0)
+          'capturedAtMillis': capturedAtMillis,
+      },
+    );
+    if (map == null) return null;
+    final handle = PendingMediaStoreWrite.fromMap(map);
+    if (handle.uri.isEmpty || handle.fd < 0) return null;
+    return handle;
+  }
+
+  Future<bool> commitPendingMediaStoreWrite({
+    required String uri,
+    int? capturedAtMillis,
+    bool isRaw = false,
+  }) async {
+    final ok = await _invokeSafe<bool>('commitPendingMediaStoreWrite', {
+      'uri': uri,
+      if (capturedAtMillis != null && capturedAtMillis > 0)
+        'capturedAtMillis': capturedAtMillis,
+      'isRaw': isRaw,
     });
     return ok == true;
+  }
+
+  Future<void> abortPendingMediaStoreWrite({required String uri}) async {
+    if (uri.isEmpty) return;
+    await _invokeSafe<void>('abortPendingMediaStoreWrite', {'uri': uri});
   }
 
   Future<bool> shareFile({

@@ -34,6 +34,8 @@
 	<string>ShutterDrop reads your GPS coordinates to geotag photos on compatible cameras.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>ShutterDrop periodically sends GPS coordinates over BLE to geotag photos in the background.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>ShutterDrop organizes imported photos and videos into your ShutterDrop Photos album.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>ShutterDrop saves imported JPEG, RAW, watermark composites, and video files into your ShutterDrop Photos album.</string>
 	<key>UIBackgroundModes</key>

@@ -989,5 +989,77 @@ void main() {
       );
       expect(calls.length, 1);
     });
+
+    test('WifiBindResult parses radio frequency band and bindToCameraWifiDetailed forwards timeoutMs', () async {
+      final band24 = WifiBindResult.fromMap({
+        'bound': true,
+        'ssid': 'Z_5_8002847',
+        'frequencyMhz': 2437,
+        'linkSpeedMbps': 72,
+      });
+      expect(band24.frequencyMhz, 2437);
+      expect(band24.linkSpeedMbps, 72);
+      expect(band24.is24Ghz, isTrue);
+      expect(band24.is5Ghz, isFalse);
+
+      final band5 = WifiBindResult.fromMap({
+        'bound': true,
+        'ssid': 'Z_5_8002847',
+        'frequencyMhz': 5180,
+        'linkSpeedMbps': 433,
+      });
+      expect(band5.is5Ghz, isTrue);
+      expect(band5.is24Ghz, isFalse);
+
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        calls.add(call);
+        if (call.method == 'bindToCameraWifiDetailed') {
+          return <String, Object?>{'bound': true, 'frequencyMhz': 5220};
+        }
+        if (call.method == 'saveToGallery') {
+          return false;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(cameraChannel, null);
+      });
+
+      final bind = await ShutterDropNative.instance.bindToCameraWifiDetailed(
+        ssid: 'Z_5_8002847',
+        passphrase: 'pass',
+        bssid: 'aa:bb:cc:dd:ee:ff',
+        timeout: const Duration(seconds: 12),
+      );
+      expect(bind.bound, isTrue);
+      expect(bind.is5Ghz, isTrue);
+      final bindArgs = Map<Object?, Object?>.from(calls.first.arguments as Map);
+      expect(bindArgs['timeoutMs'], 12000);
+
+      // saveToGalleryOrNull preserves explicit native `false` failure.
+      expect(
+        await ShutterDropNative.instance.saveToGalleryOrNull(
+          filePath: '/tmp/a.jpg',
+          filename: 'a.jpg',
+          mimeType: 'image/jpeg',
+        ),
+        isFalse,
+      );
+
+      // When no plugin handler is registered, saveToGalleryOrNull returns null.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, null);
+      expect(
+        await ShutterDropNative.instance.saveToGalleryOrNull(
+          filePath: '/tmp/a.jpg',
+          filename: 'a.jpg',
+          mimeType: 'image/jpeg',
+        ),
+        isNull,
+      );
+    });
   });
 }

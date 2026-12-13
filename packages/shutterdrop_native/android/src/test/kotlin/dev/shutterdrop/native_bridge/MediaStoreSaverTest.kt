@@ -151,4 +151,31 @@ class MediaStoreSaverTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `resolveDateTakenMillis preserves timestamps for images and videos but omits Downloads RAW`() {
+        val sampleTs = 1765546500000L
+        assertEquals(sampleTs, MediaStoreSaver.resolveDateTakenMillis(sampleTs, isRaw = false))
+        assertNull(MediaStoreSaver.resolveDateTakenMillis(sampleTs, isRaw = true))
+        assertNull(MediaStoreSaver.resolveDateTakenMillis(null, isRaw = false))
+        assertNull(MediaStoreSaver.resolveDateTakenMillis(0L, isRaw = false))
+        assertNull(MediaStoreSaver.resolveDateTakenMillis(-100L, isRaw = false))
+    }
+
+    @Test
+    fun `buildPostScanTimestampColumns locks DATE_TAKEN and DATE_MODIFIED after IS_PENDING commit`() {
+        val sampleTs = 1765546500123L
+        val expectedSec = sampleTs / 1000L
+
+        val mediaCols = MediaStoreSaver.buildPostScanTimestampColumns(sampleTs, isRaw = false)
+        assertEquals(sampleTs, mediaCols["datetaken"])
+        assertEquals(expectedSec, mediaCols["date_modified"])
+
+        val rawCols = MediaStoreSaver.buildPostScanTimestampColumns(sampleTs, isRaw = true)
+        assertFalse(rawCols.containsKey("datetaken"))
+        assertEquals(expectedSec, rawCols["date_modified"])
+
+        assertTrue(MediaStoreSaver.buildPostScanTimestampColumns(null, isRaw = false).isEmpty())
+        assertTrue(MediaStoreSaver.buildPostScanTimestampColumns(0L, isRaw = false).isEmpty())
+    }
 }

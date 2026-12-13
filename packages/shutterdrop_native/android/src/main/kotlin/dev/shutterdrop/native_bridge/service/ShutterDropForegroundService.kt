@@ -10,10 +10,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -51,6 +53,8 @@ data class TaskRemovedContext(
 class ShutterDropForegroundService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var transferWakeLock: PowerManager.WakeLock? = null
+    private var transferWifiLock: WifiManager.WifiLock? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
@@ -66,6 +70,7 @@ class ShutterDropForegroundService : Service() {
 
         if (intent.action == ACTION_STOP_SERVICE) {
             val cancelAlerts = intent.getBooleanExtra(EXTRA_CANCEL_ALERTS, false)
+            releaseTransferLocks()
             clearActiveState()
             stopForegroundCompat()
             if (cancelAlerts) {
@@ -122,6 +127,7 @@ class ShutterDropForegroundService : Service() {
         )
 
         if (!spec.ongoing) {
+            releaseTransferLocks()
             clearActiveState()
             stopForegroundCompat()
             postDismissibleNotification(this, spec)
@@ -130,6 +136,16 @@ class ShutterDropForegroundService : Service() {
         }
 
         activeMode = mode
+        if (shouldHoldTransferLocks(mode)) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
+        if (shouldHoldWifiLock(mode)) {
+            acquireWifiLock()
+        } else {
+            releaseWifiLock()
+        }
         val notification = buildNotification(this, spec)
         startForegroundSafely(notification)
         return START_NOT_STICKY
@@ -166,6 +182,7 @@ class ShutterDropForegroundService : Service() {
             false
         }
 
+        releaseTransferLocks()
         clearActiveState()
         stopForegroundCompat()
         if (dispatchedSleep) {
@@ -179,8 +196,78 @@ class ShutterDropForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        releaseTransferLocks()
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null) {
+                val wl = transferWakeLock ?: pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "ShutterDrop:TransferWakeLock",
+                ).apply {
+                    setReferenceCounted(false)
+                    transferWakeLock = this
+                }
+                wl.acquire(TRANSFER_LOCK_TIMEOUT_MS)
+            }
+        } catch (_: Exception) {
+            // Best-effort wake lock; transfer still proceeds if OEM restricts it.
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null) {
+                val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val wifiLock = transferWifiLock ?: wm.createWifiLock(
+                    lockMode,
+                    "ShutterDrop:TransferWifiLock",
+                ).apply {
+                    setReferenceCounted(false)
+                    transferWifiLock = this
+                }
+                if (!wifiLock.isHeld) {
+                    wifiLock.acquire()
+                }
+            }
+        } catch (_: Exception) {
+            // Best-effort Wi-Fi lock.
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            transferWakeLock?.let { wl ->
+                if (wl.isHeld) wl.release()
+            }
+        } catch (_: Exception) {
+        }
+        transferWakeLock = null
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            transferWifiLock?.let { wl ->
+                if (wl.isHeld) wl.release()
+            }
+        } catch (_: Exception) {
+        }
+        transferWifiLock = null
+    }
+
+    private fun releaseTransferLocks() {
+        releaseWakeLock()
+        releaseWifiLock()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -281,6 +368,15 @@ class ShutterDropForegroundService : Service() {
 
         private const val PREFS_NAME = "shutterdrop_prefs"
         const val PREF_AUTO_SLEEP_ON_CLOSE = "auto_sleep_on_close"
+        private const val TRANSFER_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
+
+        internal fun shouldHoldTransferLocks(mode: String): Boolean {
+            return mode == MODE_TRANSFERRING
+        }
+
+        internal fun shouldHoldWifiLock(mode: String): Boolean {
+            return mode == MODE_TRANSFERRING || mode == MODE_CONNECTED_IDLE
+        }
 
         @Volatile
         var actionListener: ((String) -> Unit)? = null
@@ -655,13 +751,19 @@ class ShutterDropForegroundService : Service() {
             }
 
             return try {
-                if (activeMode != null) {
-                    context.startService(intent)
-                } else {
-                    ContextCompat.startForegroundService(context, intent)
-                }
+                // Always prefer startForegroundService so Android 12+/HyperOS
+                // background mode transitions (e.g. connected_idle -> transferring)
+                // still enter onStartCommand and acquire WakeLock/WifiLock cleanly.
+                ContextCompat.startForegroundService(context, intent)
                 true
             } catch (_: Exception) {
+                try {
+                    if (activeMode != null) {
+                        context.startService(intent)
+                        return true
+                    }
+                } catch (_: Exception) {
+                }
                 // Background start restriction on Android 12+: degrade gracefully to
                 // posting the status notification without throwing.
                 activeMode = mode

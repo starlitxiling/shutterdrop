@@ -640,7 +640,8 @@ class ShutterDropNativePlugin :
                 val ssid = call.argument<String>("ssid") ?: ""
                 val passphrase = call.argument<String>("passphrase") ?: ""
                 val bssid = call.argument<String>("bssid")
-                wifiBinder.bindToCameraWifiDetailed(ssid, passphrase, bssid) { payload ->
+                val timeoutMs = call.argument<Number>("timeoutMs")?.toLong()
+                wifiBinder.bindToCameraWifiDetailed(ssid, passphrase, bssid, timeoutMs) { payload ->
                     replyMain(result, payload)
                 }
             }
@@ -861,9 +862,54 @@ class ShutterDropNativePlugin :
                 val filename = call.argument<String>("filename") ?: ""
                 val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
                 val albumName = call.argument<String>("albumName") ?: "ShutterDrop"
+                val capturedAtMillis = (call.argument<Number>("capturedAtMillis"))?.toLong()
                 ioExecutor.execute {
-                    val ok = mediaSaver.save(filePath, filename, mimeType, albumName)
+                    val ok = mediaSaver.save(
+                        filePath = filePath,
+                        filename = filename,
+                        mimeType = mimeType,
+                        albumName = albumName,
+                        capturedAtMillis = capturedAtMillis,
+                    )
                     replyMain(result, ok)
+                }
+            }
+
+            "openPendingMediaStoreWrite" -> {
+                val filename = call.argument<String>("filename") ?: ""
+                val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                val albumName = call.argument<String>("albumName") ?: "ShutterDrop"
+                val capturedAtMillis = (call.argument<Number>("capturedAtMillis"))?.toLong()
+                ioExecutor.execute {
+                    val payload = mediaSaver.openPendingWriteFd(
+                        filename = filename,
+                        mimeType = mimeType,
+                        albumName = albumName,
+                        capturedAtMillis = capturedAtMillis,
+                    )
+                    replyMain(result, payload)
+                }
+            }
+
+            "commitPendingMediaStoreWrite" -> {
+                val uri = call.argument<String>("uri") ?: ""
+                val capturedAtMillis = (call.argument<Number>("capturedAtMillis"))?.toLong()
+                val isRaw = call.argument<Boolean>("isRaw") ?: false
+                ioExecutor.execute {
+                    val ok = mediaSaver.commitPendingWrite(
+                        uriString = uri,
+                        capturedAtMillis = capturedAtMillis,
+                        isRaw = isRaw,
+                    )
+                    replyMain(result, ok)
+                }
+            }
+
+            "abortPendingMediaStoreWrite" -> {
+                val uri = call.argument<String>("uri") ?: ""
+                ioExecutor.execute {
+                    mediaSaver.abortPendingWrite(uri)
+                    replyMain(result, null)
                 }
             }
 
