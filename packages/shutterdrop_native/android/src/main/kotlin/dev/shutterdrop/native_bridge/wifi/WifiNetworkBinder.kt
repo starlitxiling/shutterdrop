@@ -2,8 +2,10 @@ package dev.shutterdrop.native_bridge.wifi
 
 import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.net.ConnectivityManager
@@ -28,8 +30,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 class WifiNetworkBinder(private val context: Context) {
     companion object {
-        private const val REQUEST_TIMEOUT_MS = 35_000L
-        private const val BSSID_REQUEST_TIMEOUT_MS = 25_000L
+        private const val REQUEST_TIMEOUT_MS = 30_000L
+        private const val BSSID_REQUEST_TIMEOUT_MS = 18_000L
         private const val MIN_CUSTOM_TIMEOUT_MS = 3_000L
         private const val MAX_CUSTOM_TIMEOUT_MS = 60_000L
         private const val CELLULAR_REQUEST_TIMEOUT_MS = 6_000L
@@ -65,6 +67,28 @@ class WifiNetworkBinder(private val context: Context) {
             return KNOWN_CAMERA_SSID_PREFIXES.any { prefix ->
                 trimmed.startsWith(prefix, ignoreCase = true)
             }
+        }
+
+        /**
+         * Scores an already-connected Wi-Fi network as a candidate camera AP.
+         * Returns `0` for regular home/office router Wi-Fi (even when
+         * `isValidated == false` behind a proxy or captive portal) so the
+         * app switches cleanly to the camera hotspot instead of falsely
+         * binding to the user's home Wi-Fi.
+         */
+        internal fun scoreExistingWifiCandidate(
+            ssid: String?,
+            hasInternet: Boolean,
+            isValidated: Boolean,
+        ): Int {
+            val isCameraSsid = isKnownCameraSsid(ssid)
+            if (isCameraSsid) {
+                return if (!isValidated) 5 else 4
+            }
+            if (hasInternet) {
+                return 0
+            }
+            return if (!isValidated) 3 else 2
         }
 
         internal fun normalizeBssid(raw: String?): String? {
@@ -397,6 +421,10 @@ class WifiNetworkBinder(private val context: Context) {
             val actualSsid = capturedSsid.get()
             val actualBssid = capturedBssid.get()
             if (includeLocationInfo && actualBssid == null) return
+            try {
+                connectivityManager.bindProcessToNetwork(network)
+            } catch (_: Exception) {
+            }
             finish(
                 boundMap(
                     gatewayIp = ipInfo.gatewayIp,
@@ -678,21 +706,16 @@ class WifiNetworkBinder(private val context: Context) {
 
                 val ssid = extractSsid(network, caps)
                 val bssid = extractBssid(network, caps)
-                val isCameraSsid = isKnownCameraSsid(ssid)
                 val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (hasInternet && isValidated && !isCameraSsid) continue
+                val score = scoreExistingWifiCandidate(
+                    ssid = ssid,
+                    hasInternet = hasInternet,
+                    isValidated = isValidated,
+                )
+                if (score <= 0) continue
 
                 val ipInfo = extractLinkIpInfo(connectivityManager.getLinkProperties(network))
-                val score = when {
-                    isCameraSsid && !isValidated -> 5
-                    isCameraSsid -> 4
-                    !hasInternet && !isValidated -> 3
-                    !hasInternet -> 2
-                    !isValidated -> 1
-                    else -> 0
-                }
-                if (score <= 0) continue
 
                 val hasBetterGateway = ipInfo.gatewayIp != null && bestIpInfo.gatewayIp == null
                 if (score > bestScore || (score == bestScore && hasBetterGateway)) {
@@ -720,11 +743,11 @@ class WifiNetworkBinder(private val context: Context) {
             val bound = connectivityManager.bindProcessToNetwork(target)
             if (!bound) return failedBindMap()
 
-            // Register a non-internet Wi-Fi NetworkRequest lease so OEM Smart
-            // Wi-Fi / HyperOS WLAN Assistant does not tear down the unvalidated
-            // camera hotspot and switch back to dual 5G while browsing gallery,
-            // and track onLost to clear stale process routing cleanly.
-            val keepaliveCallback = object : ConnectivityManager.NetworkCallback() {
+            // Passively monitor the bound camera Wi-Fi via registerNetworkCallback
+            // (never requestNetwork without a WifiNetworkSpecifier, which can
+            // trigger Android/HyperOS Wi-Fi re-selection and drop a manually
+            // joined camera AP).
+            val monitorCallback = object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
                     val wasBoundCamera = clearCameraWifiNetworkIfMatches(network)
                     if (wasBoundCamera) {
@@ -734,16 +757,16 @@ class WifiNetworkBinder(private val context: Context) {
             }
             synchronized(stateLock) {
                 cameraWifiNetwork = target
-                cameraWifiCallback = keepaliveCallback
+                cameraWifiCallback = monitorCallback
             }
             try {
-                val keepaliveRequest = NetworkRequest.Builder()
+                val monitorRequest = NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build()
-                connectivityManager.requestNetwork(keepaliveRequest, keepaliveCallback)
+                connectivityManager.registerNetworkCallback(monitorRequest, monitorCallback)
             } catch (_: Exception) {
-                clearCameraWifiCallback(keepaliveCallback)
+                clearCameraWifiCallback(monitorCallback)
             }
 
             val targetCaps = connectivityManager.getNetworkCapabilities(target)
@@ -941,19 +964,153 @@ class WifiNetworkBinder(private val context: Context) {
         abort?.invoke()
     }
 
+    fun isWifiEnabled(): Boolean {
+        return try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.isWifiEnabled ?: true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    /**
+     * Ensures phone Wi-Fi radio is enabled before attempting to switch to the
+     * camera hotspot. On Android < 10 enables Wi-Fi programmatically; on
+     * Android 10+ launches the floating `Settings.Panel.ACTION_WIFI` toggle
+     * sheet over the app and waits seamlessly until Wi-Fi turns ON (or is
+     * cancelled / times out).
+     */
+    fun ensureWifiEnabled(
+        activity: Activity?,
+        timeoutMs: Long = 25_000L,
+        onResult: (Boolean) -> Unit,
+    ) {
+        if (isWifiEnabled()) {
+            onResult(true)
+            return
+        }
+
+        val completed = AtomicBoolean(false)
+        val token = Any()
+        val receiverRef = AtomicReference<BroadcastReceiver?>(null)
+        val pollRef = AtomicReference<Runnable?>(null)
+        val timeoutRef = AtomicReference<Runnable?>(null)
+        val settleRef = AtomicReference<Runnable?>(null)
+        val appContext = context.applicationContext
+
+        fun finish(enabled: Boolean) {
+            if (!completed.compareAndSet(false, true)) return
+            pollRef.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
+            timeoutRef.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
+            settleRef.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
+            receiverRef.getAndSet(null)?.let { receiver ->
+                try {
+                    appContext.unregisterReceiver(receiver)
+                } catch (_: Exception) {
+                }
+            }
+            synchronized(stateLock) {
+                if (pendingAbortToken === token) {
+                    pendingAbortToken = null
+                    pendingAbort = null
+                }
+            }
+            onResult(enabled)
+        }
+
+        fun scheduleEnabledFinish() {
+            if (completed.get() || settleRef.get() != null) return
+            val settle = Runnable { finish(true) }
+            if (settleRef.compareAndSet(null, settle)) {
+                // Brief settle so Android WifiService finishes radio bring-up
+                // before requestNetwork(WifiNetworkSpecifier) starts scanning.
+                mainHandler.postDelayed(settle, 600L)
+            }
+        }
+
+        synchronized(stateLock) {
+            pendingAbort?.invoke()
+            pendingAbortToken = token
+            pendingAbort = { finish(false) }
+        }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val state = intent?.getIntExtra(
+                    WifiManager.EXTRA_WIFI_STATE,
+                    WifiManager.WIFI_STATE_UNKNOWN,
+                )
+                if (state == WifiManager.WIFI_STATE_ENABLED || isWifiEnabled()) {
+                    scheduleEnabledFinish()
+                }
+            }
+        }
+        receiverRef.set(receiver)
+        try {
+            ContextCompat.registerReceiver(
+                appContext,
+                receiver,
+                IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+        } catch (_: Exception) {
+            receiverRef.set(null)
+        }
+
+        val pollRunnable = object : Runnable {
+            override fun run() {
+                if (completed.get()) return
+                if (isWifiEnabled()) {
+                    scheduleEnabledFinish()
+                } else {
+                    mainHandler.postDelayed(this, 450L)
+                }
+            }
+        }
+        pollRef.set(pollRunnable)
+        mainHandler.postDelayed(pollRunnable, 450L)
+
+        val effectiveTimeout = timeoutMs.coerceIn(MIN_CUSTOM_TIMEOUT_MS, MAX_CUSTOM_TIMEOUT_MS)
+        val timeoutRunnable = Runnable { finish(isWifiEnabled()) }
+        timeoutRef.set(timeoutRunnable)
+        mainHandler.postDelayed(timeoutRunnable, effectiveTimeout)
+
+        var triggered = false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            try {
+                val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                triggered = wm?.setWifiEnabled(true) == true
+            } catch (_: Exception) {
+            }
+        }
+        if (!triggered) {
+            triggered = openWifiSettingsPanel(activity)
+        }
+        if (!triggered && !isWifiEnabled()) {
+            finish(false)
+        }
+    }
+
     fun openWifiSettingsPanel(activity: Activity?): Boolean {
         val launcher: Context = activity ?: context
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val panelIntent = Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY).apply {
-                    if (activity == null) {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val panelActions = listOf(
+                Settings.Panel.ACTION_WIFI,
+                Settings.Panel.ACTION_INTERNET_CONNECTIVITY,
+            )
+            for (action in panelActions) {
+                try {
+                    val panelIntent = Intent(action).apply {
+                        if (activity == null) {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
                     }
+                    launcher.startActivity(panelIntent)
+                    return true
+                } catch (_: Exception) {
+                    // Try next Android Settings Panel action.
                 }
-                launcher.startActivity(panelIntent)
-                return true
-            } catch (_: Exception) {
-                // Fall back to standard Wi-Fi settings below.
             }
         }
         return try {

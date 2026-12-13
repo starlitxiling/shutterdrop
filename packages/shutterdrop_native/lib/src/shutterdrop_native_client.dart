@@ -285,6 +285,21 @@ class ShutterDropNative {
     return ok == true;
   }
 
+  Future<bool> isWifiEnabled() async {
+    final enabled = await _invokeSafe<bool>('isWifiEnabled');
+    // Default true when plugin is absent (web/desktop/unit tests).
+    return enabled ?? true;
+  }
+
+  Future<bool> ensureWifiEnabled({
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    final enabled = await _invokeSafe<bool>('ensureWifiEnabled', {
+      'timeoutMs': timeout.inMilliseconds,
+    });
+    return enabled ?? true;
+  }
+
   Future<void> cancelWifiBind() async {
     await _invokeSafe<void>('cancelWifiBind');
   }

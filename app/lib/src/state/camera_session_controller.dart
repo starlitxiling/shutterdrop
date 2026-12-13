@@ -162,9 +162,9 @@ class CameraSessionController extends ChangeNotifier {
       required int port,
     })? wifiConnector,
     Duration thumbnailPacing = const Duration(milliseconds: 25),
-    Duration postWakeupSettleDelay = const Duration(milliseconds: 5000),
+    Duration postWakeupSettleDelay = const Duration(milliseconds: 4500),
     Duration postWakeupBindRetryDelay = const Duration(milliseconds: 2500),
-    int postWakeupBindMaxAttempts = 3,
+    int postWakeupBindMaxAttempts = 2,
     Duration bleWakeupScanTimeout = const Duration(seconds: 8),
     Duration bleWakeupConnectTimeout = const Duration(seconds: 15),
     List<Duration>? postWakeupWifiBackoffs,
@@ -787,6 +787,26 @@ class CameraSessionController extends ChangeNotifier {
     return !_isConnectCancelled(generation);
   }
 
+  Future<bool> _ensurePhoneWifiReadyForConnect(int generation) async {
+    if (_isConnectCancelled(generation)) return false;
+    final alreadyOn = await _native.isWifiEnabled();
+    if (_isConnectCancelled(generation)) return false;
+    if (alreadyOn) return true;
+
+    _setSmartConnectStep('手机 Wi-Fi 未开启，请在弹出面板中打开 Wi-Fi…');
+    final turnedOn = await _native.ensureWifiEnabled(
+      timeout: const Duration(seconds: 25),
+    );
+    if (_isConnectCancelled(generation)) return false;
+    if (!turnedOn) {
+      _wakeupPhase = WakeupPhase.idle;
+      _statusError = '手机 Wi-Fi 未开启，请先打开手机 WLAN 后重试。';
+      return false;
+    }
+    _setSmartConnectStep('Wi-Fi 已开启，正在连接相机热点…');
+    return true;
+  }
+
   Future<WifiBindResult> _bindCameraWifiWithWakeupRetry({
     required CameraBrand brand,
     required String ssid,
@@ -805,7 +825,7 @@ class CameraSessionController extends ChangeNotifier {
       }
       if (attempt > 0) {
         _setSmartConnectStep(
-          '相机热点仍在启动，正在重新接入「$ssid」（第 ${attempt + 1}/$maxAttempts 次）…',
+          '相机热点仍在启动，正在重新切换至「$ssid」（第 ${attempt + 1}/$maxAttempts 次）…',
         );
         final wait = isSimulatedBle
             ? const Duration(milliseconds: 50)
@@ -814,25 +834,20 @@ class CameraSessionController extends ChangeNotifier {
           return const WifiBindResult(bound: false);
         }
       } else {
-        _setSmartConnectStep('正在接入相机热点「$ssid」…');
+        _setSmartConnectStep('正在切换至相机热点「$ssid」（如弹出系统提示请点允许）…');
       }
-      // During cold BLE wakeup retries, keep saved BSSID on early attempts so
-      // Android scans silently without flashing system Wi-Fi popups while the
-      // camera AP boots. Drop BSSID only on the final fallback attempt, and
-      // never wipe the stored BSSID on timeout or cancellation.
-      final isFinalAttempt = attempt == maxAttempts - 1;
-      final useBssid = (!bleWakeTriggered || !isFinalAttempt || maxAttempts == 1)
-          ? cleanSavedBssid
-          : null;
-      final allowInlineFallback = !bleWakeTriggered;
+      // On attempt 0, try saved BSSID (18s default timeout) and immediately
+      // fall back to full 30s SSID-only if the BSSID changed (e.g. after
+      // switching Z5 from 2.4 GHz to 5 GHz). Never pass a short 12s timeout to
+      // SSID-only WifiNetworkSpecifier dialogs, which need 15-25s on HyperOS
+      // for scan + user tap + WPA2 + DHCP.
       lastResult = await _bindCameraWifiWithBssidFallback(
         brand: brand,
         ssid: ssid,
         passphrase: passphrase,
-        savedBssid: useBssid,
+        savedBssid: attempt == 0 ? cleanSavedBssid : null,
         generation: generation,
-        allowBssidFallback: allowInlineFallback,
-        timeout: bleWakeTriggered ? const Duration(seconds: 12) : null,
+        allowBssidFallback: true,
       );
       if (_isConnectCancelled(generation)) {
         if (lastResult.bound) {
@@ -1297,6 +1312,13 @@ class CameraSessionController extends ChangeNotifier {
 
       if (_isConnectCancelled(gen)) return false;
 
+      // Ensure phone Wi-Fi radio is ON before attempting any Wi-Fi probe or
+      // camera hotspot switch (if OFF, opens Android Wi-Fi quick toggle panel
+      // and waits seamlessly for the user to flip it ON).
+      if (!await _ensurePhoneWifiReadyForConnect(gen)) {
+        return false;
+      }
+
       // Level 2: Already on camera Wi-Fi or already directly reachable (fixes
       // phones already joined to camera AP AND MuMu emulator TCP forwarding)
       _setSmartConnectStep('正在检测当前相机 Wi-Fi…');
@@ -1717,6 +1739,9 @@ class CameraSessionController extends ChangeNotifier {
     _setSmartConnectStep('正在检测是否已连上相机热点「$ssid」…');
 
     try {
+      if (!await _ensurePhoneWifiReadyForConnect(gen)) {
+        return false;
+      }
       final savedForBrand = _savedCameras.forBrand(brand);
       // 1) Probe if camera is already reachable via current camera Wi-Fi or
       // direct TCP (fixes phones already on camera AP AND MuMu emulator).
@@ -1931,6 +1956,9 @@ class CameraSessionController extends ChangeNotifier {
       var resolvedHost = host.trim();
       var wifiBound = false;
       if (bindOsWifi && ssid.trim().isNotEmpty) {
+        if (!await _ensurePhoneWifiReadyForConnect(gen)) {
+          return false;
+        }
         final savedForBrand = _savedCameras.forBrand(protocol.brand);
         final bindRes = await _bindCameraWifiWithBssidFallback(
           brand: protocol.brand,
@@ -2179,6 +2207,9 @@ class CameraSessionController extends ChangeNotifier {
       }
 
       final saved = _savedCameras.forBrand(brand);
+      if (!await _ensurePhoneWifiReadyForConnect(gen)) {
+        return false;
+      }
       var targetSsid =
           ssid.trim().isNotEmpty ? ssid.trim() : (saved?.wifiSsid.trim() ?? '');
       var targetPass =

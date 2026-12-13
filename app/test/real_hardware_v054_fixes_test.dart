@@ -400,7 +400,7 @@ void main() {
       expect(cam.transferBatch.failureSummary, '相机连接已断开');
     });
 
-    test('smartDownloadConnect retries post-BLE-wakeup Wi-Fi bind up to 3 times preserving saved BSSID on early attempts', () async {
+    test('smartDownloadConnect retries post-BLE-wakeup Wi-Fi bind with full SSID fallback timeouts until AP boots', () async {
       var bindAttempts = 0;
       final bindBssids = <String?>[];
       final bindTimeouts = <int?>[];
@@ -425,7 +425,7 @@ void main() {
             final args = Map<Object?, Object?>.from(call.arguments as Map);
             bindBssids.add(args['bssid'] as String?);
             bindTimeouts.add(args['timeoutMs'] as int?);
-            // Attempts 1 & 2 (silent saved BSSID) fail while AP boots; Attempt 3 (SSID fallback) succeeds!
+            // Attempt 1 (BSSID -> SSID fallback) fails while AP boots; Attempt 2 (SSID-only) succeeds!
             if (bindAttempts < 3) {
               return const <String, Object?>{'bound': false};
             }
@@ -473,7 +473,7 @@ void main() {
         savedCameras: store,
         postWakeupSettleDelay: const Duration(milliseconds: 20),
         postWakeupBindRetryDelay: const Duration(milliseconds: 20),
-        postWakeupBindMaxAttempts: 3,
+        postWakeupBindMaxAttempts: 2,
         postWakeupWifiBackoffs: const [
           Duration.zero,
           Duration(milliseconds: 10),
@@ -499,10 +499,11 @@ void main() {
         ble: ble,
       );
       expect(connected, isTrue);
-      // Attempts 1 & 2 preserve saved BSSID (0 system popups, 12s timeout); Attempt 3 falls back to SSID-only.
+      // Attempt 1 tries saved BSSID then immediately falls back to SSID-only with default full timeout;
+      // Attempt 2 retries SSID-only with default full timeout (never shortened to 12s).
       expect(bindAttempts, 3);
-      expect(bindBssids, ['12:34:56:78:9a:bc', '12:34:56:78:9a:bc', null]);
-      expect(bindTimeouts, [12000, 12000, 12000]);
+      expect(bindBssids, ['12:34:56:78:9a:bc', null, null]);
+      expect(bindTimeouts, [null, null, null]);
       expect(wifiConnectCalls, 3);
       expect(cam.isPowerOffSession, isTrue);
       expect(cam.isConnectedWifi5Ghz, isTrue);
@@ -985,7 +986,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
 
       expect(find.byKey(const Key('hint_transfer_wifi_24ghz')), findsOneWidget);
-      expect(find.textContaining('切换 5G 频段'), findsOneWidget);
+      expect(find.textContaining('USB-C 数据线直连'), findsOneWidget);
 
       // Expand task list and verify the actively downloading item (DSC_3064.MOV) appears ABOVE queued DSC_3076.MOV.
       await tester.tap(find.byKey(const Key('btn_transfer_expand_handle')));
@@ -998,6 +999,101 @@ void main() {
       cam.cancelActiveTransfers();
       if (!gate.isCompleted) gate.complete();
       await tester.pump(const Duration(milliseconds: 50));
+    });
+
+    test('smartDownloadConnect auto-prompts to enable Wi-Fi when OFF and seamlessly continues once enabled', () async {
+      var wifiEnabled = false;
+      var ensureCalls = 0;
+      var bindCalls = 0;
+
+      nativeHandler = (call) async {
+        switch (call.method) {
+          case 'listUsbCameras':
+            return const <Object?>[];
+          case 'isWifiEnabled':
+            return wifiEnabled;
+          case 'ensureWifiEnabled':
+            ensureCalls++;
+            wifiEnabled = true;
+            return true;
+          case 'bindToCurrentCameraWifi':
+            return const <String, Object?>{'bound': false};
+          case 'bindToCameraWifiDetailed':
+            bindCalls++;
+            return const <String, Object?>{
+              'bound': true,
+              'gatewayIp': '192.168.1.1',
+              'ssid': 'Z_5_8002847',
+            };
+          case 'getStringList':
+            return const <String>[];
+          default:
+            return null;
+        }
+      };
+
+      final store = SavedCameraStore();
+      await store.load();
+      await store.rememberCamera(
+        SavedCameraProfile(
+          brand: CameraBrand.nikon,
+          displayName: 'Nikon Z 5',
+          wifiSsid: 'Z_5_8002847',
+          wifiPassphrase: 'WNIKONZ5',
+          lastGatewayHost: '192.168.1.1',
+          lastConnectedAt: DateTime(2026, 12, 13),
+        ),
+      );
+      final ble = BleGpsController();
+      addTearDown(ble.dispose);
+      var connectTries = 0;
+      final cam = CameraSessionController(
+        savedCameras: store,
+        wifiConnector: ({required protocol, required host, required port}) async {
+          connectTries++;
+          if (connectTries == 1) {
+            throw const SocketException('Not on camera AP yet');
+          }
+          return _ControlledTestSession(items: const []);
+        },
+      );
+      addTearDown(cam.dispose);
+
+      final ok = await cam.smartDownloadConnect(
+        brand: CameraBrand.nikon,
+        ble: ble,
+      );
+      expect(ok, isTrue);
+      expect(ensureCalls, 1);
+      expect(bindCalls, 1);
+
+      // When user keeps Wi-Fi OFF, stop cleanly with clear error and do not invoke bindToCameraWifiDetailed.
+      wifiEnabled = false;
+      bindCalls = 0;
+      nativeHandler = (call) async {
+        switch (call.method) {
+          case 'listUsbCameras':
+            return const <Object?>[];
+          case 'isWifiEnabled':
+            return false;
+          case 'ensureWifiEnabled':
+            return false;
+          case 'bindToCameraWifiDetailed':
+            bindCalls++;
+            return const <String, Object?>{'bound': false};
+          case 'getStringList':
+            return const <String>[];
+          default:
+            return null;
+        }
+      };
+      final okOff = await cam.smartDownloadConnect(
+        brand: CameraBrand.nikon,
+        ble: ble,
+      );
+      expect(okOff, isFalse);
+      expect(bindCalls, 0);
+      expect(cam.statusError, contains('Wi-Fi 未开启'));
     });
   });
 }

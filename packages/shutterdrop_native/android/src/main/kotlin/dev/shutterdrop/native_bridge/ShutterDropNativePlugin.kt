@@ -681,6 +681,17 @@ class ShutterDropNativePlugin :
                 result.success(wifiBinder.openWifiSettingsPanel(activity))
             }
 
+            "isWifiEnabled" -> {
+                result.success(wifiBinder.isWifiEnabled())
+            }
+
+            "ensureWifiEnabled" -> {
+                val timeoutMs = call.argument<Number>("timeoutMs")?.toLong() ?: 25_000L
+                wifiBinder.ensureWifiEnabled(activity, timeoutMs) { enabled ->
+                    replyMain(result, enabled)
+                }
+            }
+
             "openExternalUrl" -> {
                 val url = call.argument<String>("url")?.trim() ?: ""
                 result.success(openExternalUrl(url))

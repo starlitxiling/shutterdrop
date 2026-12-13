@@ -1061,5 +1061,35 @@ void main() {
         isNull,
       );
     });
+
+    test('isWifiEnabled and ensureWifiEnabled invoke MethodChannel and default safely without plugin', () async {
+      // Without plugin registered, both default to true so desktop/web tests stay non-blocking.
+      expect(await ShutterDropNative.instance.isWifiEnabled(), isTrue);
+      expect(await ShutterDropNative.instance.ensureWifiEnabled(), isTrue);
+
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        calls.add(call);
+        if (call.method == 'isWifiEnabled') return false;
+        if (call.method == 'ensureWifiEnabled') return true;
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(cameraChannel, null);
+      });
+
+      expect(await ShutterDropNative.instance.isWifiEnabled(), isFalse);
+      expect(
+        await ShutterDropNative.instance.ensureWifiEnabled(
+          timeout: const Duration(seconds: 20),
+        ),
+        isTrue,
+      );
+      expect(calls.map((c) => c.method), ['isWifiEnabled', 'ensureWifiEnabled']);
+      final args = Map<Object?, Object?>.from(calls[1].arguments as Map);
+      expect(args['timeoutMs'], 20000);
+    });
   });
 }

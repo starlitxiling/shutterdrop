@@ -146,11 +146,27 @@ class WifiNetworkBinderTest {
 
     @Test
     fun `resolveRequestTimeoutMs uses defaults and clamps custom wakeup timeouts`() {
-        assertEquals(25_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = true, overrideTimeoutMs = null))
-        assertEquals(35_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = false, overrideTimeoutMs = null))
+        assertEquals(18_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = true, overrideTimeoutMs = null))
+        assertEquals(30_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = false, overrideTimeoutMs = null))
         assertEquals(12_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = true, overrideTimeoutMs = 12_000L))
         assertEquals(3_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = false, overrideTimeoutMs = 500L))
         assertEquals(60_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = false, overrideTimeoutMs = 180_000L))
-        assertEquals(25_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = true, overrideTimeoutMs = 0L))
+        assertEquals(18_000L, WifiNetworkBinder.resolveRequestTimeoutMs(hasBssid = true, overrideTimeoutMs = 0L))
+    }
+
+    @Test
+    fun `scoreExistingWifiCandidate rejects home router Wi-Fi even when unvalidated so app switches to camera AP`() {
+        // Known camera SSIDs always match
+        assertEquals(5, WifiNetworkBinder.scoreExistingWifiCandidate("Z_5_8002847", hasInternet = false, isValidated = false))
+        assertEquals(4, WifiNetworkBinder.scoreExistingWifiCandidate("Nikon_Z8_1234", hasInternet = true, isValidated = true))
+
+        // Regular home/office router Wi-Fi MUST score 0 even when !isValidated (e.g. China/proxy/captive portal)
+        assertEquals(0, WifiNetworkBinder.scoreExistingWifiCandidate("Xiaomi_Home_5G", hasInternet = true, isValidated = false))
+        assertEquals(0, WifiNetworkBinder.scoreExistingWifiCandidate("Xiaomi_Home_5G", hasInternet = true, isValidated = true))
+        assertEquals(0, WifiNetworkBinder.scoreExistingWifiCandidate(null, hasInternet = true, isValidated = false))
+
+        // Location-off camera AP (hidden SSID, no internet capability) still matches
+        assertEquals(3, WifiNetworkBinder.scoreExistingWifiCandidate(null, hasInternet = false, isValidated = false))
+        assertEquals(2, WifiNetworkBinder.scoreExistingWifiCandidate(null, hasInternet = false, isValidated = true))
     }
 }
