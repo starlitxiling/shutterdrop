@@ -19,6 +19,7 @@ class ConnectScreen extends StatefulWidget {
     this.onOpenBleCompanion,
     this.onOpenGuidedPairing,
     this.onOpenItemPreview,
+    this.onOpenLiveReview,
     this.activeBrand,
     this.onBrandRemembered,
   });
@@ -30,6 +31,7 @@ class ConnectScreen extends StatefulWidget {
   final VoidCallback? onOpenBleCompanion;
   final Future<void> Function({CameraBrand? initialBrand})? onOpenGuidedPairing;
   final ValueChanged<CameraMediaItem>? onOpenItemPreview;
+  final VoidCallback? onOpenLiveReview;
   final CameraBrand? activeBrand;
   final ValueChanged<CameraBrand>? onBrandRemembered;
 
@@ -1007,6 +1009,24 @@ class _ConnectScreenState extends State<ConnectScreen> {
               ),
             ),
           ),
+          if (cam.needsOtgToggleHint) ...[
+            const SizedBox(height: 8),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Text(
+                '使用 USB-C 数据线直连时，vivo / OPPO 手机请先在系统设置中搜索开启「OTG」开关',
+                key: const Key('txt_vivo_otg_hint'),
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1.4,
+                  color: glassDark
+                      ? const Color(0xAAEDE6D8)
+                      : const Color(0xCC24342B),
+                ),
+              ),
+            ),
+          ],
         ],
       ],
     );
@@ -1437,6 +1457,26 @@ class _ConnectScreenState extends State<ConnectScreen> {
             height: 50,
             onPressed: widget.onConnectedGoGallery,
           ),
+          if (!cam.isPowerOffSession &&
+              !cam.isLocalFileSession &&
+              widget.onOpenLiveReview != null) ...[
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                key: const Key('btn_open_live_shoot_review'),
+                onPressed: widget.onOpenLiveReview,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 44),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                ),
+                icon: const Icon(Icons.center_focus_strong_outlined, size: 17),
+                label: const Text('边拍边看 · 拍完即弹大图'),
+              ),
+            ),
+          ],
           const SizedBox(height: 10),
           Row(
             children: [

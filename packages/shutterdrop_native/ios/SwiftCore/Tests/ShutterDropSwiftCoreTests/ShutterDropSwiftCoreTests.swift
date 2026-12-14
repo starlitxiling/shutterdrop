@@ -40,11 +40,32 @@ final class ShutterDropSwiftCoreTests: XCTestCase {
             altitudeMeters: 42.3,
             utcDate: utc
         )
-        XCTAssertEqual(data.count, 26)
-        XCTAssertEqual(data[0], 1)
-        XCTAssertEqual(data[1], UInt8(ascii: "N"))
-        XCTAssertEqual(data[2], 35)
-        XCTAssertEqual(data[6], UInt8(ascii: "E"))
-        XCTAssertEqual(data[7], 139)
+        XCTAssertEqual(data.count, 41)
+        XCTAssertEqual(data[0], 0x7F)
+        XCTAssertEqual(data[1], 0x00)
+        XCTAssertEqual(data[2], UInt8(ascii: "N"))
+        XCTAssertEqual(data[3], 35)
+        XCTAssertEqual(data[7], UInt8(ascii: "E"))
+        XCTAssertEqual(data[8], 139)
+        XCTAssertEqual(data[13], UInt8(ascii: "P"))
+        XCTAssertEqual(UInt16(data[14]) | (UInt16(data[15]) << 8), 42)
+        XCTAssertEqual(data[24], 0x01)
+        XCTAssertEqual(String(data: data.subdata(in: 25..<31), encoding: .ascii), "WGS-84")
+
+        // Carry boundary: 35.9999999 must roll cleanly to 36 deg 0 min 00.00 (never submin=100)
+        let carry = ShutterDropSwiftCodec.encodeGeoPayload(
+            latitude: 35.9999999,
+            longitude: -179.9999999,
+            altitudeMeters: -15.4,
+            utcDate: utc
+        )
+        XCTAssertEqual(carry[3], 36)
+        XCTAssertEqual(carry[4], 0)
+        XCTAssertEqual(carry[5], 0)
+        XCTAssertEqual(carry[6], 0)
+        XCTAssertEqual(carry[7], UInt8(ascii: "W"))
+        XCTAssertEqual(carry[8], 180)
+        XCTAssertEqual(carry[13], UInt8(ascii: "M"))
+        XCTAssertEqual(UInt16(carry[14]) | (UInt16(carry[15]) << 8), 15)
     }
 }

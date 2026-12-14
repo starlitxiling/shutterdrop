@@ -112,6 +112,12 @@ class BleGpsController extends ChangeNotifier {
   double? _longitude;
   double? _altitudeMeters;
   DateTime? _lastPushTime;
+  String? _initialTimeSyncedDeviceId;
+  DateTime? _lastGeoWriteAt;
+  bool _sentInvalidGeoOnce = false;
+  bool _isEnsuringAuthForGps = false;
+  bool _geoWriteInFlight = false;
+  int _att80RecoveryCount = 0;
 
   final List<NativeBleDevice> _discovered = [];
   final Map<String, SonyBleAdvInfo> _sonyAdvByDeviceId = {};
@@ -126,6 +132,8 @@ class BleGpsController extends ChangeNotifier {
   bool get isSimulated => _simulatedBle;
   bool get isGpsSyncEnabled => _gpsSyncEnabled;
   bool get hasRealLocationFix => _hasRealLocationFix;
+  bool get isWaitingForLocationFix =>
+      _gpsSyncEnabled && !_hasRealLocationFix && !_simulatedBle;
   String? get connectedDeviceId => _connectedDeviceId;
   String? get connectedDeviceName => _connectedDeviceName;
   String? get lastError => _lastError;
@@ -576,7 +584,19 @@ class BleGpsController extends ChangeNotifier {
     } else if (event.type == 'ble_error') {
       final status = (event.payload['status'] as num?)?.toInt();
       final operation = (event.payload['operation'] ?? 'BLE').toString();
+      final uuid = (event.payload['characteristicUuid'] ?? '').toString().toLowerCase();
       final message = (event.payload['message'] ?? '').toString().trim();
+      if (status == 0x80 &&
+          (uuid.contains('00002007') || uuid.contains('00002006'))) {
+        // Nikon ATT 0x80 indicates unauthenticated or stale BLE session; clear
+        // auth state and allow one bounded re-authentication on next push.
+        _nikonAuthenticatedDeviceId = null;
+        _initialTimeSyncedDeviceId = null;
+        if (_gpsSyncEnabled && _connected && _att80RecoveryCount < 1) {
+          _att80RecoveryCount++;
+          unawaited(pushGeoOnce(force: true));
+        }
+      }
       _lastError = _formatBleError(
         status: status,
         operation: operation,
@@ -601,6 +621,7 @@ class BleGpsController extends ChangeNotifier {
         _altitudeMeters =
             (alt != null && alt.isFinite) ? alt : (_altitudeMeters ?? 0.0);
         _hasRealLocationFix = true;
+        _sentInvalidGeoOnce = false;
         _lastError = null;
         if (_gpsSyncEnabled && _connected) {
           unawaited(pushGeoOnce());
@@ -615,6 +636,8 @@ class BleGpsController extends ChangeNotifier {
       _connectedDeviceName = null;
       _nikonAuthenticatedDeviceId = null;
       _nikonAuthSession = null;
+      _initialTimeSyncedDeviceId = null;
+      _att80RecoveryCount = 0;
       _failPendingCharWaiters('蓝牙连接已断开');
       notifyListeners();
     }
@@ -1783,8 +1806,34 @@ class BleGpsController extends ChangeNotifier {
     _connectedDeviceName = null;
     _nikonAuthenticatedDeviceId = null;
     _nikonAuthSession = null;
+    _initialTimeSyncedDeviceId = null;
+    _att80RecoveryCount = 0;
     _failPendingCharWaiters('蓝牙连接已断开');
     notifyListeners();
+  }
+
+  /// Ensures the Nikon 4-stage Blowfish LSS session is authenticated before
+  /// writing protected characteristics (`00002006 TIME` / `00002007 GEO`).
+  Future<bool> _ensureNikonAuthenticatedForCompanionWrite() async {
+    if (_simulatedBle) return true;
+    if (!_connected || _connectedDeviceId == null) return false;
+    if (_nikonAuthenticatedDeviceId == _connectedDeviceId) return true;
+    if (_isEnsuringAuthForGps) return false;
+    _isEnsuringAuthForGps = true;
+    try {
+      await _runNikonBlowfishAuth(savedCameras: _savedCameras);
+      return _nikonAuthenticatedDeviceId == _connectedDeviceId;
+    } catch (e) {
+      _appendLog(
+        direction: 'INFO',
+        uuid: NikonBleUuids.pairCharacteristic,
+        payload: Uint8List(0),
+        note: 'Nikon BLE auth before TIME/GEO write failed: $e',
+      );
+      return false;
+    } finally {
+      _isEnsuringAuthForGps = false;
+    }
   }
 
   Future<void> syncCameraClock() async {
@@ -1797,11 +1846,20 @@ class BleGpsController extends ChangeNotifier {
         note: 'Simulated TIME sync (0x2006)',
       );
     } else if (_connected) {
-      await _native.bleWriteCharacteristic(
+      final authed = await _ensureNikonAuthenticatedForCompanionWrite();
+      if (!authed) {
+        _lastError = '相机蓝牙鉴权未完成，请保持相机蓝牙开启后重试';
+        notifyListeners();
+        return;
+      }
+      final ok = await _native.bleWriteCharacteristic(
         serviceUuid: NikonBleUuids.smartDeviceService,
         characteristicUuid: NikonBleUuids.timeCharacteristic,
         bytes: payload,
       );
+      if (ok) {
+        _initialTimeSyncedDeviceId = _connectedDeviceId;
+      }
     }
     _lastPushTime = DateTime.now();
     notifyListeners();
@@ -1811,6 +1869,7 @@ class BleGpsController extends ChangeNotifier {
     _lastError = null;
     if (!enabled) {
       _gpsSyncEnabled = false;
+      _sentInvalidGeoOnce = false;
       if (!_simulatedBle) {
         await _native.bleSetGpsSyncEnabled(false);
       }
@@ -1822,17 +1881,19 @@ class BleGpsController extends ChangeNotifier {
       final granted = await _native.requestLocationPermission();
       if (!granted) {
         _gpsSyncEnabled = false;
-        _lastError = '需要定位权限并等待手机获取真实 GPS 坐标';
+        _lastError = '需要授予定位权限才能自动写入拍摄位置';
         notifyListeners();
         return;
       }
-      await _native.bleSetGpsSyncEnabled(true);
       _gpsSyncEnabled = true;
-      if (!_hasRealLocationFix) {
-        _lastError = '需要定位权限并等待手机获取真实 GPS 坐标';
-        notifyListeners();
-        return;
+      await _native.bleSetGpsSyncEnabled(true);
+      // Do not treat initial satellite acquisition as an error; native
+      // LocationManager will emit fresh last-known or live fixes shortly.
+      notifyListeners();
+      if (_hasRealLocationFix && _connected) {
+        await pushGeoOnce(force: true);
       }
+      return;
     } else {
       _gpsSyncEnabled = true;
       if (!_simulatedBle) {
@@ -1841,48 +1902,118 @@ class BleGpsController extends ChangeNotifier {
     }
 
     if (_connected) {
-      await pushGeoOnce();
+      await pushGeoOnce(force: true);
     }
     notifyListeners();
   }
 
-  Future<void> pushGeoOnce() async {
-    _lastError = null;
-    if (!_hasRealLocationFix && !_simulatedBle) {
-      final granted = await _native.requestLocationPermission();
-      if (granted && _connected) {
-        await _native.bleSetGpsSyncEnabled(true);
+  Future<void> pushGeoOnce({bool force = false}) async {
+    // Coalesce concurrent GPS pushes (e.g. dual GPS+NETWORK provider bursts or
+    // initial Blowfish handshake in progress) so we never emit false auth errors
+    // or collide with an in-flight ATT 0x80 re-authentication.
+    if (_geoWriteInFlight || _isEnsuringAuthForGps) {
+      return;
+    }
+    _geoWriteInFlight = true;
+    try {
+      _lastError = null;
+      if (!_hasRealLocationFix && !_simulatedBle) {
+        final granted = await _native.requestLocationPermission();
+        if (!granted) {
+          _lastError = '需要授予定位权限才能写入 GPS 位置';
+          notifyListeners();
+          return;
+        }
+        // Only keep native continuous GPS updates active when continuous GPS
+        // sync is enabled; a one-shot manual push must not leave GPS running.
+        if (_connected && _gpsSyncEnabled) {
+          await _native.bleSetGpsSyncEnabled(true);
+        }
+        if (!_hasRealLocationFix) {
+          // Send at most one invalid-fix marker per outage so Nikon firmware
+          // never blacklists the link for spamming valid=0 frames.
+          if (_connected &&
+              !_sentInvalidGeoOnce &&
+              _nikonAuthenticatedDeviceId == _connectedDeviceId) {
+            _sentInvalidGeoOnce = true;
+            final invalidPayload = NikonBleCodec.encodeGeoPayload(
+              latitude: 0,
+              longitude: 0,
+              altitudeMeters: 0,
+              utcTime: DateTime.now().toUtc(),
+              validFix: false,
+              satellites: 0,
+            );
+            await _native.bleWriteCharacteristic(
+              serviceUuid: NikonBleUuids.smartDeviceService,
+              characteristicUuid: NikonBleUuids.geoCharacteristic,
+              bytes: invalidPayload,
+            );
+          }
+          notifyListeners();
+          return;
+        }
       }
-      if (!_hasRealLocationFix) {
-        _lastError = '需要定位权限并等待手机获取真实 GPS 坐标';
+
+      final now = DateTime.now();
+      if (!force &&
+          !_simulatedBle &&
+          _lastGeoWriteAt != null &&
+          now.difference(_lastGeoWriteAt!) < const Duration(seconds: 4)) {
+        return;
+      }
+
+      final payload = latestGeoPayload;
+      if (payload.isEmpty) {
         notifyListeners();
         return;
       }
-    }
 
-    final payload = latestGeoPayload;
-    if (payload.isEmpty) {
-      _lastError = '需要定位权限并等待手机获取真实 GPS 坐标';
+      if (_simulatedBle) {
+        _appendLog(
+          direction: 'TX',
+          uuid: NikonBleUuids.geoCharacteristic,
+          payload: payload,
+          note: 'Simulated GEO push (41B WGS-84)',
+        );
+      } else if (_connected) {
+        final authed = await _ensureNikonAuthenticatedForCompanionWrite();
+        if (!authed) {
+          _lastError = '相机蓝牙鉴权未完成，无法写入位置';
+          notifyListeners();
+          return;
+        }
+        // Always sync 10-byte 00002006 TIME once before the first 41-byte GEO
+        // write in a session so Nikon Z 5 does not reject the fix for RTC skew.
+        if (_initialTimeSyncedDeviceId != _connectedDeviceId) {
+          final timePayload = NikonBleCodec.encodeTimePayload(DateTime.now());
+          final timeOk = await _native.bleWriteCharacteristic(
+            serviceUuid: NikonBleUuids.smartDeviceService,
+            characteristicUuid: NikonBleUuids.timeCharacteristic,
+            bytes: timePayload,
+          );
+          if (!timeOk) {
+            // Abort before writing 00002007 so any ATT 0x80 re-auth triggered
+            // by 00002006 TIME does not collide with an immediate GEO write.
+            return;
+          }
+          _initialTimeSyncedDeviceId = _connectedDeviceId;
+        }
+        _lastGeoWriteAt = now;
+        final ok = await _native.bleWriteCharacteristic(
+          serviceUuid: NikonBleUuids.smartDeviceService,
+          characteristicUuid: NikonBleUuids.geoCharacteristic,
+          bytes: payload,
+        );
+        if (ok) {
+          _att80RecoveryCount = 0;
+        }
+      }
+      _lastPushTime = now;
       notifyListeners();
-      return;
+    } finally {
+      _geoWriteInFlight = false;
     }
-
-    if (_simulatedBle) {
-      _appendLog(
-        direction: 'TX',
-        uuid: NikonBleUuids.geoCharacteristic,
-        payload: payload,
-        note: 'Simulated GEO push ($formattedDms)',
-      );
-    } else if (_connected) {
-      await _native.bleWriteCharacteristic(
-        serviceUuid: NikonBleUuids.smartDeviceService,
-        characteristicUuid: NikonBleUuids.geoCharacteristic,
-        bytes: payload,
-      );
-    }
-    _lastPushTime = DateTime.now();
-    notifyListeners();
   }
 
   /// Dispatches brand-verified BLE Wi-Fi wakeup:

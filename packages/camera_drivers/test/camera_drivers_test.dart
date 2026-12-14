@@ -272,10 +272,32 @@ void main() {
         altitudeMeters: 42.5,
         utcTime: DateTime.utc(2026, 11, 30, 7, 20, 0),
       );
+      expect(geo.length, 41);
+      expect(geo[0], 0x7F);
+      expect(geo[1], 0x00);
+      expect(geo[13], 'P'.codeUnitAt(0));
+      expect(geo[24], 0x01);
       final decodedGeo = NikonBleCodec.decodeGeoPayload(geo);
       expect(decodedGeo.latitudeDegrees, closeTo(35.6895, 0.0005));
       expect(decodedGeo.longitudeDegrees, closeTo(139.6917, 0.0005));
-      expect(decodedGeo.altitudeMeters, closeTo(42.5, 0.2));
+      expect(decodedGeo.altitudeMeters, closeTo(43.0, 1.0));
+      expect(decodedGeo.datum, 'WGS-84');
+
+      // Carry boundary: 35.9999999 must roll cleanly to 36 deg 0 min 00.00 (no submin==100)
+      final carryGeo = NikonBleCodec.encodeGeoPayload(
+        latitude: 35.9999999,
+        longitude: -179.9999999,
+        altitudeMeters: -18.6,
+        utcTime: DateTime.utc(2026, 11, 30, 7, 20, 0),
+      );
+      expect(carryGeo[3], 36);
+      expect(carryGeo[4], 0);
+      expect(carryGeo[5], 0);
+      expect(carryGeo[6], 0);
+      expect(carryGeo[7], 'W'.codeUnitAt(0));
+      expect(carryGeo[8], 180);
+      expect(carryGeo[13], 'M'.codeUnitAt(0));
+      expect(NikonBleCodec.decodeGeoPayload(carryGeo).altitudeMeters, -19.0);
     });
   });
 

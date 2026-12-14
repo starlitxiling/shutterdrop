@@ -18,6 +18,7 @@ import 'camera_pairing_sheet.dart';
 import 'connect_screen.dart';
 import 'gallery_screen.dart';
 import 'guest_drop_screen.dart';
+import 'live_shoot_review_screen.dart';
 import 'media_preview_dialog.dart';
 import 'shell_sheets.dart';
 import 'transfer_progress_sheet.dart';
@@ -506,6 +507,16 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                     onConnectedGoGallery: () => _switchTab(1),
                     onOpenGuidedPairing: _openGuidedPairingSheet,
                     onOpenItemPreview: _openSinglePhotoPreview,
+                    onOpenLiveReview: () => LiveShootReviewScreen.show(
+                      context,
+                      controller: cam,
+                      onOpenGuestDrop: (items) => _openGuestDropScreen(
+                        initialItems: items,
+                        autoStart: true,
+                      ),
+                      onStartedTransfer: () =>
+                          _openTransferSheet(startExpanded: false),
+                    ),
                     onBrandRemembered: (brand) {
                       if (mounted && _activeBrand != brand) {
                         setState(() => _activeBrand = brand);

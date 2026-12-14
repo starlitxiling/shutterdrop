@@ -81,6 +81,7 @@ class ForegroundServiceCoordinator {
     if (_started || _disposed) return;
     _started = true;
     cameraController.addListener(_onStateChanged);
+    bleController.addListener(_onStateChanged);
     guestDropController.addListener(_onStateChanged);
     _nativeSub = _native.nativeEvents.listen(_onNativeEvent);
     _onStateChanged();
@@ -90,6 +91,7 @@ class ForegroundServiceCoordinator {
     if (_disposed) return;
     _disposed = true;
     cameraController.removeListener(_onStateChanged);
+    bleController.removeListener(_onStateChanged);
     guestDropController.removeListener(_onStateChanged);
     _guestDropTicker?.cancel();
     _guestDropTicker = null;
@@ -111,6 +113,9 @@ class ForegroundServiceCoordinator {
     final cam = cameraController;
     final gd = guestDropController;
     final batch = cam.transferBatch;
+    final gpsActive =
+        bleController.isGpsSyncEnabled && !bleController.isSimulatedBle;
+    final keepAliveForBleGps = gpsActive && bleController.isConnected;
     final cleanModel = formatCleanCameraModel(cam.cameraModel, cam.activeBrand);
     final brand = cam.activeBrand;
     final supportsSleep =
@@ -133,7 +138,8 @@ class ForegroundServiceCoordinator {
             cameraModel: cleanModel,
             completedCount: batch.completedCount,
             totalCount: batch.totalCount,
-            stopForegroundOnAlert: !cam.isConnected,
+            stopForegroundOnAlert: !cam.isConnected && !keepAliveForBleGps,
+            includeLocation: gpsActive,
           ),
         );
       } else if (batch.isCompleted) {
@@ -145,7 +151,8 @@ class ForegroundServiceCoordinator {
             cameraModel: cleanModel,
             completedCount: batch.completedCount,
             totalCount: batch.totalCount,
-            stopForegroundOnAlert: !cam.isConnected,
+            stopForegroundOnAlert: !cam.isConnected && !keepAliveForBleGps,
+            includeLocation: gpsActive,
           ),
         );
       }
@@ -167,7 +174,7 @@ class ForegroundServiceCoordinator {
       final title = '正在导入 ${batch.currentIndex}/${batch.totalCount} 张 · $cleanModel';
       final text = '$currentFilename · $speedText · $etaText';
       final subText = '$pct%';
-      final sig = 'transferring|$title|$pct|$currentFilename';
+      final sig = 'transferring|$title|$pct|$currentFilename|$gpsActive';
 
       final modeChanged = _lastSentMode != 'transferring';
       final throttleElapsed = now.difference(_lastProgressPushAt) >= _progressThrottle;
@@ -189,6 +196,7 @@ class ForegroundServiceCoordinator {
             autoSleepOnClose: cam.autoSleepOnClose,
             sleepCharacteristicUuid: sleepUuid,
             sleepPayload: sleepPayload,
+            includeLocation: gpsActive,
           ),
         );
       }
@@ -207,7 +215,7 @@ class ForegroundServiceCoordinator {
       final bigText = isWifi
           ? '手机 Wi-Fi 正连着相机，上网暂时走移动数据\n断开后手机会自动连回常用 Wi-Fi。暂时不传照片时建议断开，省电也省流量。'
           : '相机已连接，传输中返回桌面不会中断任务。';
-      final sig = 'connected_idle|$title|$text|${cam.autoSleepOnClose}';
+      final sig = 'connected_idle|$title|$text|${cam.autoSleepOnClose}|$gpsActive';
       if (_lastSentMode != 'connected_idle' || _lastSentSignature != sig) {
         _lastSentMode = 'connected_idle';
         _lastSentSignature = sig;
@@ -223,6 +231,32 @@ class ForegroundServiceCoordinator {
             autoSleepOnClose: cam.autoSleepOnClose,
             sleepCharacteristicUuid: sleepUuid,
             sleepPayload: sleepPayload,
+            includeLocation: gpsActive,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (gpsActive && bleController.isConnected) {
+      _stopGuestDropTicker();
+      _ensureNotificationPermission();
+      final camName = bleController.connectedDeviceName ?? cleanModel;
+      final title = '蓝牙位置同步中 · $camName';
+      final text = bleController.hasRealLocationFix
+          ? '已向相机实时写入拍摄位置与时间'
+          : '正在获取 GPS 定位，锁屏后保持同步';
+      final sig = 'ble_gps|$title|$text';
+      if (_lastSentMode != 'ble_gps' || _lastSentSignature != sig) {
+        _lastSentMode = 'ble_gps';
+        _lastSentSignature = sig;
+        unawaited(
+          _native.updateForegroundService(
+            mode: 'connected_idle',
+            title: title,
+            text: text,
+            cameraModel: camName,
+            includeLocation: true,
           ),
         );
       }
@@ -240,7 +274,7 @@ class ForegroundServiceCoordinator {
       final text = gd.isUsingLocalOnlyHotspot
           ? '临时热点 · 已保存 ${gd.totalDownloadCount} 次 · $expiryClock 后失效'
           : '离线热点 · 已保存 ${gd.totalDownloadCount} 次 · $expiryClock 后失效';
-      final sig = 'guest_drop|$title|$text';
+      final sig = 'guest_drop|$title|$text|$gpsActive';
       if (_lastSentMode != 'guest_drop' || _lastSentSignature != sig) {
         _lastSentMode = 'guest_drop';
         _lastSentSignature = sig;
@@ -249,6 +283,7 @@ class ForegroundServiceCoordinator {
             mode: 'guest_drop',
             title: title,
             text: text,
+            includeLocation: gpsActive,
           ),
         );
       }

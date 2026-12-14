@@ -359,11 +359,11 @@ class BleGattManager(
                     ByteArray(0),
                     "Discovered ${gatt.services.size} services / ${characteristics.size} chars: $serviceSummary",
                 )
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    synchronized(gattLock) {
-                        if (activeGatt === gatt) {
-                            gattOpQueue.addFirst(GattOp.RequestMtu(mtu = PREFERRED_MTU, onComplete = {}))
-                        }
+                // Always request MTU >= 185 on all Android versions (including Android 14/15)
+                // so 41-byte Nikon 00002007 GEO writes are never truncated by default ATT_MTU=23.
+                synchronized(gattLock) {
+                    if (activeGatt === gatt) {
+                        gattOpQueue.addFirst(GattOp.RequestMtu(mtu = PREFERRED_MTU, onComplete = {}))
                     }
                 }
             } else {
@@ -1797,6 +1797,8 @@ class BleGattManager(
             }
             gpsEnabled = true
             var requestedAny = false
+            var bestLastKnown: android.location.Location? = null
+            val nowMs = System.currentTimeMillis()
             val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
             for (provider in providers) {
                 try {
@@ -1809,6 +1811,13 @@ class BleGattManager(
                             Looper.getMainLooper(),
                         )
                         requestedAny = true
+                        val last = lm.getLastKnownLocation(provider)
+                        val ageMs = if (last != null) nowMs - last.time else -1L
+                        if (last != null && ageMs in 0L..(5L * 60L * 1000L)) {
+                            if (bestLastKnown == null || last.time > bestLastKnown.time) {
+                                bestLastKnown = last
+                            }
+                        }
                     }
                 } catch (_: SecurityException) {
                 } catch (_: Exception) {
@@ -1816,6 +1825,8 @@ class BleGattManager(
             }
             if (!requestedAny) {
                 gpsEnabled = false
+            } else if (bestLastKnown != null) {
+                locationListener.onLocationChanged(bestLastKnown)
             }
         } else {
             gpsEnabled = false

@@ -279,10 +279,14 @@ class BleGpsScreen extends StatelessWidget {
                         ),
                       ),
                       subtitle: Text(
-                        '位置变化时每 5 秒自动同步到相机',
+                        controller.isWaitingForLocationFix
+                            ? '正在获取 GPS 定位，定位成功后将自动写入相机（41B WGS-84）'
+                            : '仅连蓝牙外出拍摄时自动写入位置与时间；Wi-Fi 传图期间蓝牙可能暂休',
                         style: TextStyle(
                           fontSize: 12,
-                          color: c.textSecondary,
+                          color: controller.isWaitingForLocationFix
+                              ? c.accent
+                              : c.textSecondary,
                         ),
                       ),
                     ),

@@ -147,6 +147,8 @@ class DecodedNikonGeo {
     required this.longitudeDegrees,
     required this.altitudeMeters,
     required this.utcTimestamp,
+    this.satellites = 4,
+    this.datum = 'WGS-84',
   });
 
   final bool validFix;
@@ -154,6 +156,8 @@ class DecodedNikonGeo {
   final double longitudeDegrees;
   final double altitudeMeters;
   final DateTime utcTimestamp;
+  final int satellites;
+  final String datum;
 }
 
 class GattLogEntry {
@@ -274,76 +278,116 @@ abstract final class NikonBleCodec {
     );
   }
 
+  /// Encodes the hardware-verified 41-byte Nikon Z-series `00002007` (`GEO`)
+  /// payload using integer total-units div/mod so fractional minutes never
+  /// round up to `100` (which Nikon firmware silently rejects).
   static Uint8List encodeGeoPayload({
     required double latitude,
     required double longitude,
     double altitudeMeters = 0.0,
     required DateTime utcTime,
     bool validFix = true,
+    int satellites = 4,
   }) {
     final utc = utcTime.toUtc();
-    final latAbs = latitude.abs();
-    final latDeg = latAbs.floor().clamp(0, 90);
-    final latMinTotal = (latAbs - latDeg) * 60.0;
-    final latMin = latMinTotal.floor().clamp(0, 59);
-    final latMinFrac = ((latMinTotal - latMin) * 10000).round().clamp(0, 9999);
+    final safeLat = latitude.isFinite ? latitude.clamp(-90.0, 90.0) : 0.0;
+    final safeLon = longitude.isFinite ? longitude.clamp(-180.0, 180.0) : 0.0;
+    final safeAlt = altitudeMeters.isFinite
+        ? altitudeMeters.clamp(-65535.0, 65535.0)
+        : 0.0;
 
-    final lonAbs = longitude.abs();
-    final lonDeg = lonAbs.floor().clamp(0, 180);
-    final lonMinTotal = (lonAbs - lonDeg) * 60.0;
-    final lonMin = lonMinTotal.floor().clamp(0, 59);
-    final lonMinFrac = ((lonMinTotal - lonMin) * 10000).round().clamp(0, 9999);
+    // 1 degree = 60 minutes = 600,000 ten-thousandths of a minute.
+    final latUnits = (safeLat.abs() * 600000.0).round().clamp(0, 90 * 600000);
+    final latDeg = latUnits ~/ 600000;
+    final latRem = latUnits % 600000;
+    final latMin = latRem ~/ 10000; // strictly 0..59
+    final latFrac = latRem % 10000;
+    final latSub1 = latFrac ~/ 100; // strictly 0..99
+    final latSub2 = latFrac % 100; // strictly 0..99
 
-    final altDecimeters = (altitudeMeters * 10).round();
+    final lonUnits = (safeLon.abs() * 600000.0).round().clamp(0, 180 * 600000);
+    final lonDeg = lonUnits ~/ 600000;
+    final lonRem = lonUnits % 600000;
+    final lonMin = lonRem ~/ 10000; // strictly 0..59
+    final lonFrac = lonRem % 10000;
+    final lonSub1 = lonFrac ~/ 100; // strictly 0..99
+    final lonSub2 = lonFrac % 100; // strictly 0..99
 
-    final bytes = Uint8List(26);
+    final altRef = safeAlt >= 0 ? 'P' : 'M';
+    final absAltMeters = safeAlt.abs().round().clamp(0, 65535);
+    final centiseconds = (utc.millisecond ~/ 10).clamp(0, 99);
+
+    final bytes = Uint8List(41);
     final view = ByteData.sublistView(bytes);
-    bytes[0] = validFix ? 0x01 : 0x00;
-    bytes[1] = (latitude >= 0 ? 'N' : 'S').codeUnitAt(0);
-    bytes[2] = latDeg;
-    bytes[3] = latMin;
-    view.setUint16(4, latMinFrac, Endian.little);
-    bytes[6] = (longitude >= 0 ? 'E' : 'W').codeUnitAt(0);
-    bytes[7] = lonDeg;
-    bytes[8] = lonMin;
-    view.setUint16(9, lonMinFrac, Endian.little);
-    view.setInt32(11, altDecimeters, Endian.little);
-    view.setUint16(15, utc.year, Endian.little);
-    bytes[17] = utc.month;
-    bytes[18] = utc.day;
-    bytes[19] = utc.hour;
-    bytes[20] = utc.minute;
-    bytes[21] = utc.second;
-    view.setUint32(22, 0x00000001, Endian.little);
+    // [0..1] Header flags 0x007F LE (lat/lon/sat/alt/pos/gps/map)
+    view.setUint16(0, 0x007F, Endian.little);
+    // [2..6] Latitude
+    bytes[2] = (safeLat >= 0 ? 'N' : 'S').codeUnitAt(0);
+    bytes[3] = latDeg;
+    bytes[4] = latMin;
+    bytes[5] = latSub1;
+    bytes[6] = latSub2;
+    // [7..11] Longitude
+    bytes[7] = (safeLon >= 0 ? 'E' : 'W').codeUnitAt(0);
+    bytes[8] = lonDeg;
+    bytes[9] = lonMin;
+    bytes[10] = lonSub1;
+    bytes[11] = lonSub2;
+    // [12] Satellites
+    bytes[12] = satellites.clamp(0, 100);
+    // [13..15] Altitude ref ('P'/'M') + uint16 LE absolute meters
+    bytes[13] = altRef.codeUnitAt(0);
+    view.setUint16(14, absAltMeters, Endian.little);
+    // [16..22] Embedded 7-byte UTC time
+    view.setUint16(16, utc.year, Endian.little);
+    bytes[18] = utc.month;
+    bytes[19] = utc.day;
+    bytes[20] = utc.hour;
+    bytes[21] = utc.minute;
+    bytes[22] = utc.second;
+    // [23] Subseconds (centiseconds 0..99)
+    bytes[23] = centiseconds;
+    // [24] Valid flag (0x01 = valid fix, 0x00 = invalid)
+    bytes[24] = validFix ? 0x01 : 0x00;
+    // [25..30] ASCII "WGS-84"
+    const datumAscii = [0x57, 0x47, 0x53, 0x2D, 0x38, 0x34];
+    for (var i = 0; i < datumAscii.length; i++) {
+      bytes[25 + i] = datumAscii[i];
+    }
+    // [31..40] 10 bytes zero padding (already zeroed)
     return bytes;
   }
 
   static DecodedNikonGeo decodeGeoPayload(Uint8List bytes) {
-    if (bytes.length < 26) {
-      throw ArgumentError('Nikon GEO payload requires 26 bytes');
+    if (bytes.length < 41) {
+      throw ArgumentError('Nikon GEO payload requires 41 bytes');
     }
     final view = ByteData.sublistView(bytes);
-    final valid = (bytes[0] & 0x01) != 0;
-
-    final latSign = bytes[1] == 'S'.codeUnitAt(0) ? -1.0 : 1.0;
-    final latDeg = bytes[2];
-    final latMin = bytes[3] + view.getUint16(4, Endian.little) / 10000.0;
+    final latSign = bytes[2] == 'S'.codeUnitAt(0) ? -1.0 : 1.0;
+    final latDeg = bytes[3];
+    final latMin = bytes[4] + (bytes[5] * 100 + bytes[6]) / 10000.0;
     final lat = latSign * (latDeg + latMin / 60.0);
 
-    final lonSign = bytes[6] == 'W'.codeUnitAt(0) ? -1.0 : 1.0;
-    final lonDeg = bytes[7];
-    final lonMin = bytes[8] + view.getUint16(9, Endian.little) / 10000.0;
+    final lonSign = bytes[7] == 'W'.codeUnitAt(0) ? -1.0 : 1.0;
+    final lonDeg = bytes[8];
+    final lonMin = bytes[9] + (bytes[10] * 100 + bytes[11]) / 10000.0;
     final lon = lonSign * (lonDeg + lonMin / 60.0);
 
-    final altMeters = view.getInt32(11, Endian.little) / 10.0;
+    final satellites = bytes[12];
+    final altSign = bytes[13] == 'M'.codeUnitAt(0) ? -1.0 : 1.0;
+    final altMeters = altSign * view.getUint16(14, Endian.little).toDouble();
+
     final utc = DateTime.utc(
-      view.getUint16(15, Endian.little),
-      bytes[17],
+      view.getUint16(16, Endian.little),
       bytes[18],
       bytes[19],
       bytes[20],
       bytes[21],
+      bytes[22],
+      bytes[23] * 10,
     );
+    final valid = bytes[24] == 0x01;
+    final datum = ascii.decode(bytes.sublist(25, 31), allowInvalid: true);
 
     return DecodedNikonGeo(
       validFix: valid,
@@ -351,6 +395,8 @@ abstract final class NikonBleCodec {
       longitudeDegrees: lon,
       altitudeMeters: altMeters,
       utcTimestamp: utc,
+      satellites: satellites,
+      datum: datum,
     );
   }
 

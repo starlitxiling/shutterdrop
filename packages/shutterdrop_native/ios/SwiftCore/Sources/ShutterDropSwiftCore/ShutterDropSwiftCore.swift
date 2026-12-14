@@ -66,54 +66,77 @@ public enum ShutterDropSwiftCodec {
         longitude: Double,
         altitudeMeters: Double,
         utcDate: Date,
-        validFix: Bool = true
+        validFix: Bool = true,
+        satellites: UInt8 = 4
     ) -> Data {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: utcDate)
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second, .nanosecond], from: utcDate)
 
-        let latAbs = abs(latitude)
-        let latDeg = UInt8(min(90, Int(floor(latAbs))))
-        let latMinTotal = (latAbs - Double(latDeg)) * 60.0
-        let latMin = UInt8(min(59, Int(floor(latMinTotal))))
-        let latFrac = UInt16(min(9999, max(0, Int(((latMinTotal - Double(latMin)) * 10000.0).rounded()))))
+        let safeLat = latitude.isFinite ? max(-90.0, min(90.0, latitude)) : 0.0
+        let safeLon = longitude.isFinite ? max(-180.0, min(180.0, longitude)) : 0.0
+        let safeAlt = altitudeMeters.isFinite ? max(-65535.0, min(65535.0, altitudeMeters)) : 0.0
 
-        let lonAbs = abs(longitude)
-        let lonDeg = UInt8(min(180, Int(floor(lonAbs))))
-        let lonMinTotal = (lonAbs - Double(lonDeg)) * 60.0
-        let lonMin = UInt8(min(59, Int(floor(lonMinTotal))))
-        let lonFrac = UInt16(min(9999, max(0, Int(((lonMinTotal - Double(lonMin)) * 10000.0).rounded()))))
+        // Total ten-thousandths of a minute (1 deg = 600,000 units) avoids submin == 100 overflow.
+        let latUnits = max(0, min(90 * 600_000, Int((abs(safeLat) * 600_000.0).rounded())))
+        let latDeg = UInt8(latUnits / 600_000)
+        let latRem = latUnits % 600_000
+        let latMin = UInt8(latRem / 10_000)
+        let latFrac = latRem % 10_000
+        let latSub1 = UInt8(latFrac / 100)
+        let latSub2 = UInt8(latFrac % 100)
 
-        let altDeci = Int32((altitudeMeters * 10.0).rounded())
+        let lonUnits = max(0, min(180 * 600_000, Int((abs(safeLon) * 600_000.0).rounded())))
+        let lonDeg = UInt8(lonUnits / 600_000)
+        let lonRem = lonUnits % 600_000
+        let lonMin = UInt8(lonRem / 10_000)
+        let lonFrac = lonRem % 10_000
+        let lonSub1 = UInt8(lonFrac / 100)
+        let lonSub2 = UInt8(lonFrac % 100)
+
+        let absAlt = UInt16(max(0, min(65535, Int(abs(safeAlt).rounded()))))
         let year = UInt16(comps.year ?? 2026)
+        let centisec = UInt8(max(0, min(99, (comps.nanosecond ?? 0) / 10_000_000)))
 
-        var bytes = [UInt8](repeating: 0, count: 26)
-        bytes[0] = validFix ? 1 : 0
-        bytes[1] = latitude >= 0 ? UInt8(ascii: "N") : UInt8(ascii: "S")
-        bytes[2] = latDeg
-        bytes[3] = latMin
-        bytes[4] = UInt8(latFrac & 0xFF)
-        bytes[5] = UInt8((latFrac >> 8) & 0xFF)
-        bytes[6] = longitude >= 0 ? UInt8(ascii: "E") : UInt8(ascii: "W")
-        bytes[7] = lonDeg
-        bytes[8] = lonMin
-        bytes[9] = UInt8(lonFrac & 0xFF)
-        bytes[10] = UInt8((lonFrac >> 8) & 0xFF)
-
-        let altBits = UInt32(bitPattern: altDeci)
-        bytes[11] = UInt8(altBits & 0xFF)
-        bytes[12] = UInt8((altBits >> 8) & 0xFF)
-        bytes[13] = UInt8((altBits >> 16) & 0xFF)
-        bytes[14] = UInt8((altBits >> 24) & 0xFF)
-
-        bytes[15] = UInt8(year & 0xFF)
-        bytes[16] = UInt8((year >> 8) & 0xFF)
-        bytes[17] = UInt8(comps.month ?? 1)
-        bytes[18] = UInt8(comps.day ?? 1)
-        bytes[19] = UInt8(comps.hour ?? 0)
-        bytes[20] = UInt8(comps.minute ?? 0)
-        bytes[21] = UInt8(comps.second ?? 0)
-        bytes[22] = 1
+        var bytes = [UInt8](repeating: 0, count: 41)
+        // [0..1] Header flags 0x007F LE
+        bytes[0] = 0x7F
+        bytes[1] = 0x00
+        // [2..6] Latitude
+        bytes[2] = safeLat >= 0 ? UInt8(ascii: "N") : UInt8(ascii: "S")
+        bytes[3] = latDeg
+        bytes[4] = latMin
+        bytes[5] = latSub1
+        bytes[6] = latSub2
+        // [7..11] Longitude
+        bytes[7] = safeLon >= 0 ? UInt8(ascii: "E") : UInt8(ascii: "W")
+        bytes[8] = lonDeg
+        bytes[9] = lonMin
+        bytes[10] = lonSub1
+        bytes[11] = lonSub2
+        // [12] Satellites
+        bytes[12] = min(100, satellites)
+        // [13..15] Altitude ref ('P'/'M') + uint16 LE absolute meters
+        bytes[13] = safeAlt >= 0 ? UInt8(ascii: "P") : UInt8(ascii: "M")
+        bytes[14] = UInt8(absAlt & 0xFF)
+        bytes[15] = UInt8((absAlt >> 8) & 0xFF)
+        // [16..22] Embedded 7-byte UTC time
+        bytes[16] = UInt8(year & 0xFF)
+        bytes[17] = UInt8((year >> 8) & 0xFF)
+        bytes[18] = UInt8(comps.month ?? 1)
+        bytes[19] = UInt8(comps.day ?? 1)
+        bytes[20] = UInt8(comps.hour ?? 0)
+        bytes[21] = UInt8(comps.minute ?? 0)
+        bytes[22] = UInt8(comps.second ?? 0)
+        // [23] Centiseconds
+        bytes[23] = centisec
+        // [24] Valid flag
+        bytes[24] = validFix ? 0x01 : 0x00
+        // [25..30] ASCII "WGS-84"
+        let datum = Array("WGS-84".utf8)
+        for i in 0..<datum.count {
+            bytes[25 + i] = datum[i]
+        }
         return Data(bytes)
     }
 }
