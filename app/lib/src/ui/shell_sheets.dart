@@ -4,11 +4,13 @@ import 'package:flutter/material.dart';
 import '../config/app_build_config.dart';
 import '../state/ble_gps_controller.dart';
 import '../state/camera_session_controller.dart';
+import '../state/diagnostic_log_exporter.dart';
 import '../state/guest_drop_controller.dart';
 import '../state/saved_camera_store.dart';
 import '../state/theme_mode_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 import 'app_update_sheet.dart';
+import 'ble_gps_screen.dart';
 import 'camera_pairing_sheet.dart';
 import 'photographer_card_sheets.dart';
 import 'widgets/optical_craft_widgets.dart';
@@ -290,6 +292,82 @@ class _ShellSettingsSheetState extends State<ShellSettingsSheet> {
                               ),
                               const Divider(height: 1, indent: 64),
                               _SheetActionRow(
+                                key: const Key('row_settings_ble_gps'),
+                                icon: Icons.my_location_rounded,
+                                title: '蓝牙位置与时间同步',
+                                subtitle: widget.bleController.isGpsSyncEnabled
+                                    ? '已开启 · 外出拍摄自动写入 GPS 轨迹'
+                                    : '将手机 GPS 与时间通过蓝牙写入相机照片',
+                                onTap: () {
+                                  final rootContext =
+                                      Navigator.of(context).context;
+                                  Navigator.of(context).pop();
+                                  showModalBottomSheet<void>(
+                                    context: rootContext,
+                                    isScrollControlled: true,
+                                    useSafeArea: true,
+                                    backgroundColor: Colors.transparent,
+                                    builder: (sheetCtx) {
+                                      final sc = sheetCtx.sdColors;
+                                      return EditorialModalSheetScaffold(
+                                        child: SizedBox(
+                                          height: MediaQuery.sizeOf(sheetCtx)
+                                                  .height *
+                                              0.82,
+                                          child: Column(
+                                            children: [
+                                              Padding(
+                                                padding:
+                                                    const EdgeInsets.fromLTRB(
+                                                  20,
+                                                  12,
+                                                  12,
+                                                  6,
+                                                ),
+                                                child: Row(
+                                                  children: [
+                                                    Expanded(
+                                                      child: Text(
+                                                        '蓝牙位置与时间同步',
+                                                        style: TextStyle(
+                                                          fontSize: 18,
+                                                          fontWeight:
+                                                              FontWeight.w900,
+                                                          fontFamilyFallback:
+                                                              ShutterDropPalette
+                                                                  .serifFontFallback,
+                                                          color: sc.textPrimary,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    IconButton(
+                                                      onPressed: () =>
+                                                          Navigator.of(sheetCtx)
+                                                              .pop(),
+                                                      icon: Icon(
+                                                        Icons.close_rounded,
+                                                        color: sc.textSecondary,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                              Expanded(
+                                                child: BleGpsScreen(
+                                                  controller:
+                                                      widget.bleController,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  );
+                                },
+                              ),
+                              const Divider(height: 1, indent: 64),
+                              _SheetActionRow(
                                 key: const Key('btn_settings_pair_camera'),
                                 icon: Icons.add_rounded,
                                 highlightAccent: true,
@@ -386,6 +464,27 @@ class _ShellSettingsSheetState extends State<ShellSettingsSheet> {
                                     backgroundColor: Colors.transparent,
                                     builder: (_) => const AppUpdateSheet(),
                                   );
+                                },
+                              ),
+                              const Divider(height: 1, indent: 64),
+                              _SheetActionRow(
+                                key: const Key('row_export_diagnostic_log'),
+                                icon: Icons.description_outlined,
+                                title: '导出连接诊断日志',
+                                subtitle: '仅含脱敏状态与错误，隐藏密码与定位',
+                                onTap: () async {
+                                  final msg =
+                                      await DiagnosticLogExporter.exportReport(
+                                    cameraController: widget.cameraController,
+                                    bleController: widget.bleController,
+                                  );
+                                  if (context.mounted) {
+                                    showWildlightSnackBar(
+                                      context,
+                                      msg,
+                                      bottomMargin: 24,
+                                    );
+                                  }
                                 },
                               ),
                               if (showDevEntry) ...[
@@ -1312,9 +1411,9 @@ class _AutoSleepSwitchRow extends StatelessWidget {
                   const SizedBox(height: 2),
                   Text(
                     supported
-                        ? '从最近任务划掉 ShutterDrop 后，远程让相机待机省电；半按快门或下次打开 App 即可唤醒'
+                        ? '划掉应用后让相机远程待机；半按快门即可唤醒'
                         : '当前机型暂不支持远程休眠',
-                    maxLines: 2,
+                    maxLines: 3,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 12,
