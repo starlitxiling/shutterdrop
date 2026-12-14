@@ -3,8 +3,10 @@ package dev.shutterdrop.native_bridge
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -14,6 +16,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -40,9 +44,13 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
 import org.json.JSONArray
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
@@ -187,6 +195,7 @@ class ShutterDropNativePlugin :
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val usbExecutor = Executors.newSingleThreadExecutor()
     private val imageExecutor = Executors.newFixedThreadPool(2)
 
     private var activity: Activity? = null
@@ -198,8 +207,13 @@ class ShutterDropNativePlugin :
 
     private var eventSink: EventChannel.EventSink? = null
     private var pendingServiceAction: String? = null
+    @Volatile
     private var usbChannel: AndroidUsbBulkChannel? = null
+    @Volatile
     private var usbProtocol: UsbPtpProtocol? = null
+    @Volatile
+    private var activeUsbDeviceName: String? = null
+    private var usbHotplugReceiver: BroadcastReceiver? = null
 
     private lateinit var wifiBinder: WifiNetworkBinder
     private lateinit var hotspotManager: LocalOnlyHotspotManager
@@ -248,9 +262,11 @@ class ShutterDropNativePlugin :
         ShutterDropForegroundService.taskRemovedHandler = { taskCtx ->
             handleTaskRemovedCleanup(taskCtx)
         }
+        registerUsbHotplugReceiver()
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        unregisterUsbHotplugReceiver()
         ShutterDropForegroundService.actionListener = null
         ShutterDropForegroundService.taskRemovedHandler = null
         ShutterDropForegroundService.stopFromPlugin(context, cancelAlerts = false)
@@ -262,7 +278,9 @@ class ShutterDropNativePlugin :
             }
         }
         pendingPermissionResults.clear()
-        closeUsb()
+        // Never block the main thread acquiring usbProtocol.lock while usbExecutor is in bulkIn;
+        // signal cancel and close the underlying UsbDeviceConnection immediately to unblock I/O.
+        closeUsbNonBlocking()
         hotspotManager.stopHotspot()
         nativeUploader.cancelAll()
         wifiBinder.unbind()
@@ -270,6 +288,7 @@ class ShutterDropNativePlugin :
         bleManager.disconnect()
         bleManager.cleanupClassicPairing()
         ioExecutor.shutdownNow()
+        usbExecutor.shutdownNow()
         imageExecutor.shutdownNow()
     }
 
@@ -312,7 +331,14 @@ class ShutterDropNativePlugin :
     private fun handleTaskRemovedCleanup(taskCtx: TaskRemovedContext): Boolean {
         if (taskCtx.wasTransferring) {
             emitEvent(mapOf("type" to "service_action", "action" to "task_removed_abort_transfer"))
-            closeUsb()
+            // Cancel cooperatively and close asynchronously on usbExecutor so main-thread
+            // Service.onTaskRemoved can never deadlock against an active bulkIn holding lock.
+            usbProtocol?.cancelActiveTransfer()
+            try {
+                usbExecutor.execute { closeUsb() }
+            } catch (_: Exception) {
+                closeUsbNonBlocking()
+            }
         }
         var dispatchedSleep = false
         if (taskCtx.wasConnected && taskCtx.autoSleepOnClose) {
@@ -456,6 +482,7 @@ class ShutterDropNativePlugin :
                 val rawSleepPayload = call.argument<Any>("sleepPayload")
                 val sleepPayload = if (rawSleepPayload != null) extractByteArray(rawSleepPayload) else null
                 val stopForegroundOnAlert = call.argument<Boolean>("stopForegroundOnAlert") ?: false
+                val includeLocation = call.argument<Boolean>("includeLocation") ?: false
                 val ok = ShutterDropForegroundService.updateFromPlugin(
                     context = context,
                     mode = mode,
@@ -472,6 +499,7 @@ class ShutterDropNativePlugin :
                     sleepCharUuid = sleepCharUuid,
                     sleepPayload = sleepPayload,
                     stopForegroundOnAlert = stopForegroundOnAlert,
+                    includeLocation = includeLocation,
                 )
                 result.success(ok)
             }
@@ -501,7 +529,7 @@ class ShutterDropNativePlugin :
 
             "openUsbSession" -> {
                 val deviceId = call.argument<String>("deviceId") ?: ""
-                ioExecutor.execute {
+                usbExecutor.execute {
                     try {
                         closeUsb()
                         val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
@@ -516,6 +544,7 @@ class ShutterDropNativePlugin :
                         proto.openSession()
                         usbChannel = ch
                         usbProtocol = proto
+                        activeUsbDeviceName = target.deviceName
                         replyMain(result, true)
                     } catch (e: Exception) {
                         replyErrorMain(result, "USB_OPEN_FAILED", e.message)
@@ -524,19 +553,25 @@ class ShutterDropNativePlugin :
             }
 
             "closeUsbSession" -> {
-                ioExecutor.execute {
+                usbProtocol?.cancelActiveTransfer()
+                usbExecutor.execute {
                     closeUsb()
                     replyMain(result, null)
                 }
             }
 
+            "usbCancelTransfer" -> {
+                usbProtocol?.cancelActiveTransfer()
+                result.success(true)
+            }
+
             "usbListStorages" -> {
-                ioExecutor.execute {
+                usbExecutor.execute {
                     try {
                         val proto = usbProtocol ?: throw IllegalStateException("USB session not open")
                         val list = proto.getStorages().map { s ->
                             mapOf(
-                                "storageId" to s.storageId,
+                                "storageId" to (s.storageId.toLong() and 0xFFFFFFFFL),
                                 "label" to s.label,
                                 "maxCapacityBytes" to s.maxCapacityBytes,
                                 "freeSpaceBytes" to s.freeSpaceBytes,
@@ -553,18 +588,19 @@ class ShutterDropNativePlugin :
                 val storageId = call.argument<Number>("storageId")?.toInt() ?: 0xFFFFFFFF.toInt()
                 val offset = call.argument<Int>("offset") ?: 0
                 val limit = call.argument<Int>("limit") ?: 120
-                ioExecutor.execute {
+                usbExecutor.execute {
                     try {
                         val proto = usbProtocol ?: throw IllegalStateException("USB session not open")
                         val list = proto.listMedia(storageId, offset, limit).map { m ->
                             mapOf(
-                                "handle" to m.handle,
-                                "storageId" to m.storageId,
+                                "handle" to (m.handle.toLong() and 0xFFFFFFFFL),
+                                "storageId" to (m.storageId.toLong() and 0xFFFFFFFFL),
                                 "filename" to m.filename,
                                 "formatCode" to m.formatCode,
                                 "sizeBytes" to m.sizeBytes,
                                 "width" to m.width,
                                 "height" to m.height,
+                                "captureTimestampMs" to m.captureTimestampMs,
                             )
                         }
                         replyMain(result, list)
@@ -574,9 +610,51 @@ class ShutterDropNativePlugin :
                 }
             }
 
+            "usbGetObjectHandles" -> {
+                val storageId = call.argument<Number>("storageId")?.toInt() ?: 0xFFFFFFFF.toInt()
+                usbExecutor.execute {
+                    try {
+                        val proto = usbProtocol ?: throw IllegalStateException("USB session not open")
+                        val unsignedHandles = proto.getObjectHandles(storageId).map { it.toLong() and 0xFFFFFFFFL }
+                        replyMain(result, unsignedHandles)
+                    } catch (e: Exception) {
+                        replyErrorMain(result, "USB_HANDLES_FAILED", e.message)
+                    }
+                }
+            }
+
+            "usbGetObjectInfo" -> {
+                val handle = call.argument<Number>("handle")?.toInt() ?: 0
+                usbExecutor.execute {
+                    try {
+                        val proto = usbProtocol ?: throw IllegalStateException("USB session not open")
+                        val m = proto.getObjectInfo(handle)
+                        if (m == null) {
+                            replyMain(result, null)
+                        } else {
+                            replyMain(
+                                result,
+                                mapOf(
+                                    "handle" to (m.handle.toLong() and 0xFFFFFFFFL),
+                                    "storageId" to (m.storageId.toLong() and 0xFFFFFFFFL),
+                                    "filename" to m.filename,
+                                    "formatCode" to m.formatCode,
+                                    "sizeBytes" to m.sizeBytes,
+                                    "width" to m.width,
+                                    "height" to m.height,
+                                    "captureTimestampMs" to m.captureTimestampMs,
+                                ),
+                            )
+                        }
+                    } catch (e: Exception) {
+                        replyErrorMain(result, "USB_OBJECT_INFO_FAILED", e.message)
+                    }
+                }
+            }
+
             "usbGetThumbnail" -> {
-                val handle = call.argument<Int>("handle") ?: 0
-                ioExecutor.execute {
+                val handle = call.argument<Number>("handle")?.toInt() ?: 0
+                usbExecutor.execute {
                     try {
                         val bytes = usbProtocol?.getThumbnail(handle)
                         replyMain(result, bytes)
@@ -587,8 +665,8 @@ class ShutterDropNativePlugin :
             }
 
             "usbGetLargePreview" -> {
-                val handle = call.argument<Int>("handle") ?: 0
-                ioExecutor.execute {
+                val handle = call.argument<Number>("handle")?.toInt() ?: 0
+                usbExecutor.execute {
                     try {
                         val bytes = usbProtocol?.getLargePreview(handle)
                         replyMain(result, bytes)
@@ -599,27 +677,91 @@ class ShutterDropNativePlugin :
             }
 
             "usbDownloadToFile" -> {
-                val handle = call.argument<Int>("handle") ?: 0
+                val handle = call.argument<Number>("handle")?.toInt() ?: 0
                 val targetPath = call.argument<String>("targetPath") ?: ""
-                ioExecutor.execute {
+                val startOffset = (call.argument<Number>("startOffset")?.toLong() ?: 0L).coerceAtLeast(0L)
+                val totalSize = call.argument<Number>("totalSize")?.toLong() ?: -1L
+                val append = call.argument<Boolean>("append") ?: (startOffset > 0L)
+                // Allocate generation token on the calling thread BEFORE queueing on usbExecutor
+                // so a concurrent usbCancelTransfer() cannot be wiped when this task dequeues.
+                val transferToken = usbProtocol?.nextTransferToken() ?: 0L
+                usbExecutor.execute {
                     try {
                         val proto = usbProtocol ?: throw IllegalStateException("USB session not open")
                         val file = File(targetPath)
                         file.parentFile?.mkdirs()
-                        var received = 0L
-                        FileOutputStream(file).use { fos ->
-                            proto.downloadObjectToStream(handle, fos) { chunkBytes, total ->
-                                received += chunkBytes
+                        var received = startOffset
+                        var lastEmitMs = 0L
+                        val startNs = SystemClock.elapsedRealtimeNanos()
+
+                        val emitProgress: (Long, Long, Boolean) -> Unit = { bytesNow, total, force ->
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (force || nowMs - lastEmitMs >= 150L) {
+                                lastEmitMs = nowMs
+                                val elapsedSec = (SystemClock.elapsedRealtimeNanos() - startNs) / 1e9
+                                val deltaBytes = (bytesNow - startOffset).coerceAtLeast(0L)
+                                val bps = if (elapsedSec > 0.05) deltaBytes / elapsedSec else 0.0
                                 emitEvent(
                                     mapOf(
                                         "type" to "usb_transfer_progress",
-                                        "handle" to handle,
-                                        "bytesReceived" to received,
+                                        "handle" to (handle.toLong() and 0xFFFFFFFFL),
+                                        "bytesReceived" to bytesNow,
                                         "totalBytes" to total,
+                                        "bytesPerSecond" to bps,
                                     ),
                                 )
                             }
                         }
+
+                        if (append && startOffset > 0L) {
+                            if (!file.exists() || file.length() < startOffset) {
+                                throw IOException(
+                                    "Resume target missing or shorter than offset " +
+                                        "(len=${if (file.exists()) file.length() else -1L}, offset=$startOffset)",
+                                )
+                            }
+                            RandomAccessFile(file, "rw").use { raf ->
+                                raf.setLength(startOffset)
+                                raf.seek(startOffset)
+                                val rafOut = object : OutputStream() {
+                                    override fun write(b: Int) {
+                                        raf.write(b)
+                                    }
+
+                                    override fun write(b: ByteArray, off: Int, len: Int) {
+                                        raf.write(b, off, len)
+                                    }
+                                }
+                                BufferedOutputStream(rafOut, 256 * 1024).use { bos ->
+                                    proto.downloadObjectToStream(
+                                        handle = handle,
+                                        out = bos,
+                                        startOffset = startOffset,
+                                        totalSize = totalSize,
+                                        transferToken = transferToken,
+                                    ) { chunkBytes, total ->
+                                        received += chunkBytes
+                                        emitProgress(received, total, total > 0L && received >= total)
+                                    }
+                                    bos.flush()
+                                }
+                            }
+                        } else {
+                            BufferedOutputStream(FileOutputStream(file), 256 * 1024).use { bos ->
+                                proto.downloadObjectToStream(
+                                    handle = handle,
+                                    out = bos,
+                                    startOffset = 0L,
+                                    totalSize = totalSize,
+                                    transferToken = transferToken,
+                                ) { chunkBytes, total ->
+                                    received += chunkBytes
+                                    emitProgress(received, total, total > 0L && received >= total)
+                                }
+                                bos.flush()
+                            }
+                        }
+                        emitProgress(received, maxOf(totalSize, received), true)
                         replyMain(result, true)
                     } catch (e: Exception) {
                         replyErrorMain(result, "USB_DOWNLOAD_FAILED", e.message)
@@ -1096,6 +1238,44 @@ class ShutterDropNativePlugin :
                 result.success(context.cacheDir.absolutePath)
             }
 
+            "getAvailableStorageBytes" -> {
+                val available = try {
+                    StatFs(context.cacheDir.absolutePath).availableBytes
+                } catch (_: Exception) {
+                    null
+                }
+                result.success(available)
+            }
+
+            "getDevicePlatformInfo" -> {
+                // Intentionally excludes Settings.Global.DEVICE_NAME (often contains real user name).
+                result.success(
+                    mapOf(
+                        "os" to "Android",
+                        "release" to (Build.VERSION.RELEASE ?: ""),
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                        "manufacturer" to (Build.MANUFACTURER ?: ""),
+                        "model" to (Build.MODEL ?: ""),
+                    ),
+                )
+            }
+
+            "stampJpegExif" -> {
+                val filePath = call.argument<String>("filePath") ?: ""
+                val dateTimeOriginal = call.argument<String>("dateTimeOriginal")
+                val make = call.argument<String>("make")
+                val model = call.argument<String>("model")
+                imageExecutor.execute {
+                    val ok = NativeImageCompressor.stampBasicExif(
+                        filePath = filePath,
+                        dateTimeOriginal = dateTimeOriginal,
+                        make = make,
+                        model = model,
+                    )
+                    replyMain(result, ok)
+                }
+            }
+
             "getStringList" -> {
                 val key = call.argument<String>("key") ?: ""
                 result.success(loadStringList(key))
@@ -1181,6 +1361,7 @@ class ShutterDropNativePlugin :
         binding.addRequestPermissionsResultListener(this)
         binding.addOnNewIntentListener(this)
         consumeServiceActionFromIntent(binding.activity.intent)
+        handleUsbAttachIntent(binding.activity.intent)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
@@ -1205,6 +1386,7 @@ class ShutterDropNativePlugin :
 
     override fun onNewIntent(intent: Intent): Boolean {
         consumeServiceActionFromIntent(intent)
+        handleUsbAttachIntent(intent)
         return false
     }
 
@@ -1523,17 +1705,128 @@ class ShutterDropNativePlugin :
         }
     }
 
+    private fun registerUsbHotplugReceiver() {
+        if (usbHotplugReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val device = extractUsbDevice(intent) ?: return
+                val isStillImage = AndroidUsbBulkChannel.findStillImageInterface(device) != null
+                when (action) {
+                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                        if (!isStillImage) return
+                        emitEvent(
+                            mapOf(
+                                "type" to "usb_attached",
+                                "deviceId" to device.deviceName,
+                                "vendorId" to device.vendorId,
+                                "productId" to device.productId,
+                                "productName" to (device.productName ?: inferVendorName(device.vendorId)),
+                            ),
+                        )
+                    }
+
+                    UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                        val wasActive = activeUsbDeviceName != null &&
+                            activeUsbDeviceName == device.deviceName
+                        if (wasActive) {
+                            closeUsbNonBlocking()
+                        }
+                        if (wasActive || isStillImage) {
+                            emitEvent(
+                                mapOf(
+                                    "type" to "usb_detached",
+                                    "deviceId" to device.deviceName,
+                                    "vendorId" to device.vendorId,
+                                    "productId" to device.productId,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        try {
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            usbHotplugReceiver = receiver
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterUsbHotplugReceiver() {
+        val receiver = usbHotplugReceiver ?: return
+        usbHotplugReceiver = null
+        try {
+            context.unregisterReceiver(receiver)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleUsbAttachIntent(intent: Intent?) {
+        if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
+        val device = extractUsbDevice(intent) ?: return
+        if (AndroidUsbBulkChannel.findStillImageInterface(device) == null) return
+        emitEvent(
+            mapOf(
+                "type" to "usb_attached",
+                "deviceId" to device.deviceName,
+                "vendorId" to device.vendorId,
+                "productId" to device.productId,
+                "productName" to (device.productName ?: inferVendorName(device.vendorId)),
+            ),
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractUsbDevice(intent: Intent): UsbDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+    }
+
     private fun closeUsb() {
-        try {
-            usbProtocol?.closeSession()
-        } catch (_: Exception) {
-        }
-        try {
-            usbChannel?.close()
-        } catch (_: Exception) {
-        }
+        val proto = usbProtocol
+        val ch = usbChannel
         usbProtocol = null
         usbChannel = null
+        activeUsbDeviceName = null
+        try {
+            proto?.closeSession()
+        } catch (_: Exception) {
+        }
+        try {
+            ch?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Non-blocking emergency USB teardown safe to call on the main thread (onDetachedFromEngine,
+     * USB hot-unplug, or executor fallback): signals transfer cancellation and closes the raw
+     * UsbDeviceConnection without acquiring UsbPtpProtocol's internal monitor lock.
+     */
+    private fun closeUsbNonBlocking() {
+        val proto = usbProtocol
+        val ch = usbChannel
+        usbProtocol = null
+        usbChannel = null
+        activeUsbDeviceName = null
+        proto?.cancelActiveTransfer()
+        try {
+            ch?.close()
+        } catch (_: Exception) {
+        }
     }
 
     private fun findLocalIpv4Address(): String? {

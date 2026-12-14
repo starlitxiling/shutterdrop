@@ -44,11 +44,25 @@ enum WifiProtocol {
 }
 
 class StreamedDiskTarget {
-  StreamedDiskTarget({required this.path});
+  StreamedDiskTarget({required this.path, this.initialOffset = 0});
   final String path;
+  final int initialOffset;
   Future<void> addChunk(Uint8List chunk) async {}
   Future<void> finish() async {}
+  Future<void> pausePreservePartial() async {}
   Future<void> abort() async {}
+}
+
+class ResumablePartHandle {
+  const ResumablePartHandle({
+    required this.partPath,
+    required this.metaPath,
+    required this.resumeOffset,
+  });
+
+  final String partPath;
+  final String metaPath;
+  final int resumeOffset;
 }
 
 class DirectGalleryStreamTarget {
@@ -91,6 +105,39 @@ Future<FtpPushSession> startPlatformFtpReceiver({
 }
 
 Future<String?> resolveTempFilePath(String filename) async => null;
+
+Future<ResumablePartHandle?> prepareResumablePart({
+  required String storageId,
+  required String mediaId,
+  required String filename,
+  required int expectedSize,
+  int? captureTimestampSec,
+}) async =>
+    null;
+
+Future<StreamedDiskTarget?> openResumableDiskStreamTarget(
+  ResumablePartHandle handle,
+) async =>
+    null;
+
+Future<void> deleteResumablePart(ResumablePartHandle? handle) async {}
+
+Future<void> deleteResumableMetaOnly(ResumablePartHandle? handle) async {}
+
+Future<void> cleanupStaleResumableParts({
+  Duration maxAge = const Duration(hours: 24),
+  Set<String> activePaths = const <String>{},
+}) async {}
+
+Future<int?> getAvailableStorageBytes() async => null;
+
+Future<bool> stampJpegExifMetadata({
+  required String filePath,
+  String? dateTimeOriginal,
+  String? make,
+  String? model,
+}) async =>
+    false;
 
 Future<StreamedDiskTarget?> openDiskStreamTarget(String filename) async => null;
 

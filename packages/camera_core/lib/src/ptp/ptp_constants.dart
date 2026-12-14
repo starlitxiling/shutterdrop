@@ -59,6 +59,7 @@ abstract final class PtpResponseCodes {
   static const int incompleteTransfer = 0x2007;
   static const int invalidStorageId = 0x2008;
   static const int invalidObjectHandle = 0x2009;
+  static const int noThumbnailPresent = 0x200A;
   static const int deviceBusy = 0x2019;
   static const int invalidParameter = 0x201D;
   static const int sessionAlreadyOpen = 0x201E;
@@ -74,6 +75,7 @@ abstract final class PtpResponseCodes {
       incompleteTransfer => 'IncompleteTransfer',
       invalidStorageId => 'InvalidStorageID',
       invalidObjectHandle => 'InvalidObjectHandle',
+      noThumbnailPresent => 'NoThumbnailPresent',
       deviceBusy => 'DeviceBusy',
       invalidParameter => 'InvalidParameter',
       sessionAlreadyOpen => 'SessionAlreadyOpen',

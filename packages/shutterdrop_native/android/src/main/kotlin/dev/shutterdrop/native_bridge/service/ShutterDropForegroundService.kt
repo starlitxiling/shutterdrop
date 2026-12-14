@@ -146,8 +146,9 @@ class ShutterDropForegroundService : Service() {
         } else {
             releaseWifiLock()
         }
+        val includeLocation = intent.getBooleanExtra(EXTRA_INCLUDE_LOCATION, false)
         val notification = buildNotification(this, spec)
-        startForegroundSafely(notification)
+        startForegroundSafely(notification, includeLocation = includeLocation)
         return START_NOT_STICKY
     }
 
@@ -193,6 +194,15 @@ class ShutterDropForegroundService : Service() {
             stopSelf()
         }
         super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15 (API 35+) enforces time limits on dataSync FGS; stop cleanly instead of
+        // letting the system raise ForegroundServiceDidNotStopInTimeException.
+        releaseTransferLocks()
+        clearActiveState()
+        stopForegroundCompat()
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -272,9 +282,15 @@ class ShutterDropForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startForegroundSafely(notification: Notification) {
+    private fun startForegroundSafely(
+        notification: Notification,
+        includeLocation: Boolean = false,
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val serviceType = resolveSafeForegroundServiceType(this)
+            val serviceType = resolveSafeForegroundServiceType(
+                this,
+                includeLocation = includeLocation,
+            )
             try {
                 ServiceCompat.startForeground(
                     this,
@@ -365,6 +381,7 @@ class ShutterDropForegroundService : Service() {
         const val EXTRA_SLEEP_PAYLOAD = "sleep_payload"
         const val EXTRA_SERVICE_ACTION = "shutterdrop_service_action"
         const val EXTRA_CANCEL_ALERTS = "cancel_alerts"
+        const val EXTRA_INCLUDE_LOCATION = "include_location"
 
         private const val PREFS_NAME = "shutterdrop_prefs"
         const val PREF_AUTO_SLEEP_ON_CLOSE = "auto_sleep_on_close"
@@ -693,6 +710,7 @@ class ShutterDropForegroundService : Service() {
             sleepCharUuid: String?,
             sleepPayload: ByteArray?,
             stopForegroundOnAlert: Boolean = false,
+            includeLocation: Boolean = false,
         ): Boolean {
             if (autoSleep != null) {
                 savePersistedAutoSleep(context, autoSleep)
@@ -748,6 +766,9 @@ class ShutterDropForegroundService : Service() {
                 if (sleepPayload != null && sleepPayload.isNotEmpty()) {
                     putExtra(EXTRA_SLEEP_PAYLOAD, sleepPayload)
                 }
+                if (includeLocation) {
+                    putExtra(EXTRA_INCLUDE_LOCATION, true)
+                }
             }
 
             return try {
@@ -790,7 +811,10 @@ class ShutterDropForegroundService : Service() {
             }
         }
 
-        private fun resolveSafeForegroundServiceType(context: Context): Int {
+        internal fun resolveSafeForegroundServiceType(
+            context: Context,
+            includeLocation: Boolean = false,
+        ): Int {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
             // dataSync only requires install-time FOREGROUND_SERVICE_DATA_SYNC and
             // never fails with SecurityException when runtime BLE/Location perms are absent.
@@ -800,8 +824,25 @@ class ShutterDropForegroundService : Service() {
                     context,
                     Manifest.permission.CHANGE_NETWORK_STATE,
                 ) == PackageManager.PERMISSION_GRANTED
-                if (hasChangeNet) {
+                val hasBtConnect = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasChangeNet || hasBtConnect) {
                     type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                }
+                if (includeLocation) {
+                    val hasLocation = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                    ) == PackageManager.PERMISSION_GRANTED ||
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                        ) == PackageManager.PERMISSION_GRANTED
+                    if (hasLocation) {
+                        type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                    }
                 }
             }
             return type

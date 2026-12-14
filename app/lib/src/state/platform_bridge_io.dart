@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
 import 'dart:isolate';
@@ -197,6 +198,7 @@ class StreamedDiskTarget {
     required this.path,
     required File file,
     required RandomAccessFile raf,
+    this.initialOffset = 0,
   })  : _file = file,
         _raf = raf;
 
@@ -205,6 +207,7 @@ class StreamedDiskTarget {
   static const int _resumeInFlightWriteBytes = 3 * 1024 * 1024;
 
   final String path;
+  final int initialOffset;
   final File _file;
   final RandomAccessFile _raf;
   final BytesBuilder _pending = BytesBuilder(copy: false);
@@ -219,7 +222,19 @@ class StreamedDiskTarget {
   static Future<StreamedDiskTarget> open({
     required String path,
     required File file,
+    int resumeOffset = 0,
   }) async {
+    if (resumeOffset > 0 && await file.exists()) {
+      final raf = await file.open(mode: FileMode.append);
+      await raf.truncate(resumeOffset);
+      await raf.setPosition(resumeOffset);
+      return StreamedDiskTarget._(
+        path: path,
+        file: file,
+        raf: raf,
+        initialOffset: resumeOffset,
+      );
+    }
     final raf = await file.open(mode: FileMode.write);
     return StreamedDiskTarget._(path: path, file: file, raf: raf);
   }
@@ -292,6 +307,25 @@ class StreamedDiskTarget {
         _writeError!,
         _writeErrorStack ?? StackTrace.current,
       );
+    }
+  }
+
+  /// Flushes already-received bytes and closes the file WITHOUT deleting it so
+  /// an interrupted large-file transfer can resume from disk after reconnect.
+  Future<void> pausePreservePartial() async {
+    if (_closed) return;
+    _closed = true;
+    try {
+      if (_pending.isNotEmpty) {
+        _enqueueWrite(_pending.takeBytes());
+      }
+      await _writeChain;
+      await _raf.flush();
+    } catch (_) {
+    } finally {
+      try {
+        await _raf.close();
+      } catch (_) {}
     }
   }
 
@@ -562,6 +596,173 @@ Future<String?> resolveTempFilePath(String filename) async {
   } catch (_) {
     return null;
   }
+}
+
+class ResumablePartHandle {
+  const ResumablePartHandle({
+    required this.partPath,
+    required this.metaPath,
+    required this.resumeOffset,
+  });
+
+  final String partPath;
+  final String metaPath;
+  final int resumeOffset;
+}
+
+/// Computes a safe page-aligned resume offset by rewinding 64 KiB from the
+/// on-disk partial length so torn tail sectors never corrupt `.MOV` `mdat` boxes.
+int computeSafeResumeOffset(int existingBytes, int expectedSize) {
+  if (existingBytes <= 65536 || expectedSize <= 0) return 0;
+  final clamped = existingBytes > expectedSize ? expectedSize : existingBytes;
+  if (clamped <= 65536) return 0;
+  return (clamped - 65536) & ~4095;
+}
+
+Future<Directory?> _resolveResumableDirectory() async {
+  try {
+    final nativeDir = await ShutterDropNative.instance.getTempDirectory();
+    final basePath =
+        (nativeDir != null && nativeDir.isNotEmpty) ? nativeDir : Directory.systemTemp.path;
+    final dir = Directory('$basePath/resumable');
+    await dir.create(recursive: true);
+    return dir;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Prepares an isolated `${cacheDir}/resumable/<key>.part` file and verifies
+/// the 5-tuple sidecar (`storageId`, `mediaId`, `filename`, `expectedSize`,
+/// `captureTimestampSec`) before returning a non-zero [ResumablePartHandle.resumeOffset].
+Future<ResumablePartHandle?> prepareResumablePart({
+  required String storageId,
+  required String mediaId,
+  required String filename,
+  required int expectedSize,
+  int? captureTimestampSec,
+}) async {
+  final dir = await _resolveResumableDirectory();
+  if (dir == null) return null;
+  final safeKey = '${storageId}_${mediaId}_${expectedSize}_$filename'
+      .replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  final partPath = '${dir.path}/$safeKey.part';
+  final metaPath = '${dir.path}/$safeKey.meta.json';
+  final partFile = File(partPath);
+  final metaFile = File(metaPath);
+
+  var resumeOffset = 0;
+  if (await partFile.exists() && await metaFile.exists()) {
+    try {
+      final raw = jsonDecode(await metaFile.readAsString());
+      if (raw is Map<String, dynamic> &&
+          raw['storageId'] == storageId &&
+          raw['mediaId'] == mediaId &&
+          raw['filename'] == filename &&
+          raw['expectedSize'] == expectedSize &&
+          raw['captureTimestampSec'] == captureTimestampSec) {
+        final len = await partFile.length();
+        resumeOffset = computeSafeResumeOffset(len, expectedSize);
+        if (resumeOffset > 0) {
+          final raf = await partFile.open(mode: FileMode.append);
+          try {
+            await raf.truncate(resumeOffset);
+          } finally {
+            await raf.close();
+          }
+        }
+      }
+    } catch (_) {
+      resumeOffset = 0;
+    }
+  }
+
+  if (resumeOffset == 0 && await partFile.exists()) {
+    try {
+      await partFile.delete();
+    } catch (_) {}
+  }
+
+  final metaJson = jsonEncode(<String, Object?>{
+    'storageId': storageId,
+    'mediaId': mediaId,
+    'filename': filename,
+    'expectedSize': expectedSize,
+    'captureTimestampSec': captureTimestampSec,
+    'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
+  });
+  await metaFile.writeAsString(metaJson, flush: true);
+
+  return ResumablePartHandle(
+    partPath: partPath,
+    metaPath: metaPath,
+    resumeOffset: resumeOffset,
+  );
+}
+
+Future<StreamedDiskTarget?> openResumableDiskStreamTarget(
+  ResumablePartHandle handle,
+) async {
+  final file = File(handle.partPath);
+  await file.parent.create(recursive: true);
+  return StreamedDiskTarget.open(
+    path: handle.partPath,
+    file: file,
+    resumeOffset: handle.resumeOffset,
+  );
+}
+
+Future<void> deleteResumablePart(ResumablePartHandle? handle) async {
+  if (handle == null) return;
+  await deleteTempFileSafely(handle.partPath);
+  await deleteTempFileSafely(handle.metaPath);
+}
+
+Future<void> deleteResumableMetaOnly(ResumablePartHandle? handle) async {
+  if (handle == null) return;
+  await deleteTempFileSafely(handle.metaPath);
+}
+
+/// Cleans stale partial downloads from `${cacheDir}/resumable/` (24h TTL),
+/// completely isolated from `cleanupOrphanShutterDropTempFiles` so active/retryable
+/// multi-hundred-MB `.part` files are never deleted by the 256 MiB cache cap.
+Future<void> cleanupStaleResumableParts({
+  Duration maxAge = const Duration(hours: 24),
+  Set<String> activePaths = const <String>{},
+}) async {
+  try {
+    final dir = await _resolveResumableDirectory();
+    if (dir == null || !await dir.exists()) return;
+    final now = DateTime.now();
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      if (activePaths.contains(entity.path)) continue;
+      try {
+        final stat = await entity.stat();
+        if (now.difference(stat.modified) > maxAge) {
+          await entity.delete();
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+Future<int?> getAvailableStorageBytes() async {
+  return ShutterDropNative.instance.getAvailableStorageBytes();
+}
+
+Future<bool> stampJpegExifMetadata({
+  required String filePath,
+  String? dateTimeOriginal,
+  String? make,
+  String? model,
+}) async {
+  return ShutterDropNative.instance.stampJpegExif(
+    filePath: filePath,
+    dateTimeOriginal: dateTimeOriginal,
+    make: make,
+    model: model,
+  );
 }
 
 Future<StreamedDiskTarget?> openDiskStreamTarget(String filename) async {

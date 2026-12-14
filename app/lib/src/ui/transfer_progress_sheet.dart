@@ -1058,10 +1058,12 @@ class _TransferSheetState extends State<TransferSheet> {
                   else
                     Text(
                       isFailed
-                          ? (task.errorMessage ?? '导入失败')
+                          ? (task.resumableBytes > 0
+                              ? '${task.errorMessage ?? '导入失败'} · 已保留 ${formatTransferBytes(task.resumableBytes)} 可断点续传'
+                              : (task.errorMessage ?? '导入失败'))
                           : (task.savedLocation != null &&
                                   task.savedLocation!.isNotEmpty
-                              ? '${task.savedLocation} · 轻点预览'
+                              ? '${task.savedLocation}${task.resumedFromPartial ? ' · 已续传' : ''} · 轻点预览'
                               : '已存入相册 · 轻点预览'),
                       maxLines: isFailed ? 2 : 1,
                       overflow: TextOverflow.ellipsis,

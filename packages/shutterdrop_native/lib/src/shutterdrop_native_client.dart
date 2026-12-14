@@ -180,6 +180,26 @@ class ShutterDropNative {
         .toList(growable: false);
   }
 
+  Future<List<int>> usbGetObjectHandles({int storageId = 0xFFFFFFFF}) async {
+    final list = await _invokeSafe<List<Object?>>('usbGetObjectHandles', {
+      'storageId': storageId,
+    });
+    if (list == null) return const [];
+    return list.whereType<num>().map((e) => e.toInt()).toList(growable: false);
+  }
+
+  Future<NativeUsbMediaEntry?> usbGetObjectInfo(int handle) async {
+    final map = await _invokeSafe<Map<Object?, Object?>>('usbGetObjectInfo', {
+      'handle': handle,
+    });
+    if (map == null) return null;
+    return NativeUsbMediaEntry.fromMap(map);
+  }
+
+  Future<void> usbCancelTransfer() async {
+    await _invokeSafe<bool>('usbCancelTransfer');
+  }
+
   Future<Uint8List?> usbGetThumbnail(int handle) async {
     return _invokeSafe<Uint8List>('usbGetThumbnail', {'handle': handle});
   }
@@ -191,10 +211,16 @@ class ShutterDropNative {
   Future<bool> usbDownloadToFile({
     required int handle,
     required String targetPath,
+    int startOffset = 0,
+    int? totalSize,
+    bool append = false,
   }) async {
     final ok = await _invokeSafe<bool>('usbDownloadToFile', {
       'handle': handle,
       'targetPath': targetPath,
+      if (startOffset > 0) 'startOffset': startOffset,
+      if (totalSize != null && totalSize > 0) 'totalSize': totalSize,
+      if (append || startOffset > 0) 'append': true,
     });
     return ok == true;
   }
@@ -472,6 +498,7 @@ class ShutterDropNative {
     String? sleepCharacteristicUuid,
     Uint8List? sleepPayload,
     bool stopForegroundOnAlert = false,
+    bool includeLocation = false,
   }) async {
     final ok = await _invokeSafe<bool>('updateForegroundService', {
       'mode': mode,
@@ -491,6 +518,7 @@ class ShutterDropNative {
       if (sleepPayload != null && sleepPayload.isNotEmpty)
         'sleepPayload': sleepPayload,
       if (stopForegroundOnAlert) 'stopForegroundOnAlert': true,
+      if (includeLocation) 'includeLocation': true,
     });
     return ok == true;
   }
@@ -651,6 +679,38 @@ class ShutterDropNative {
 
   Future<String?> getTempDirectory() async {
     return _invokeSafe<String>('getTempDirectory');
+  }
+
+  Future<int?> getAvailableStorageBytes() async {
+    final raw = await _invokeSafe<num>('getAvailableStorageBytes');
+    return raw?.toInt();
+  }
+
+  Future<Map<String, Object?>> getDevicePlatformInfo() async {
+    final raw = await _invokeSafe<Map<Object?, Object?>>(
+      'getDevicePlatformInfo',
+    );
+    if (raw == null) return const {};
+    return {
+      for (final entry in raw.entries) entry.key.toString(): entry.value,
+    };
+  }
+
+  Future<bool> stampJpegExif({
+    required String filePath,
+    String? dateTimeOriginal,
+    String? make,
+    String? model,
+  }) async {
+    if (filePath.trim().isEmpty) return false;
+    final ok = await _invokeSafe<bool>('stampJpegExif', {
+      'filePath': filePath,
+      if (dateTimeOriginal != null && dateTimeOriginal.trim().isNotEmpty)
+        'dateTimeOriginal': dateTimeOriginal.trim(),
+      if (make != null && make.trim().isNotEmpty) 'make': make.trim(),
+      if (model != null && model.trim().isNotEmpty) 'model': model.trim(),
+    });
+    return ok == true;
   }
 
   Future<List<String>> getStringList(String key) async {

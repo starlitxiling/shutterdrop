@@ -7,7 +7,12 @@ import 'virtual_camera_catalog.dart';
 
 /// Wraps [PtpEngine] (over TCP PTP/IP, Fujifilm 55740, or in-memory transport)
 /// into the unified brand-agnostic [CameraSession] contract.
-class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
+class PtpCameraSession
+    implements
+        CameraSession,
+        CameraExifHeaderProvider,
+        CameraResumableDownloader,
+        CameraSingleItemFetcher {
   PtpCameraSession({
     required this.engine,
     required CameraBrand brand,
@@ -176,6 +181,91 @@ class PtpCameraSession implements CameraSession, CameraExifHeaderProvider {
       _itemCache[item.id] = item;
     }
     return enriched;
+  }
+
+  static const List<Duration> _liveObjectBusyBackoffs = <Duration>[
+    Duration.zero,
+    Duration(milliseconds: 120),
+    Duration(milliseconds: 280),
+    Duration(milliseconds: 600),
+  ];
+
+  @override
+  Future<CameraMediaItem?> fetchMediaItem(String mediaId) => _trackOp(() async {
+        final handle = PtpEngine.parseHandleId(mediaId);
+        CameraMediaItem? item;
+        for (var attempt = 0; attempt < _liveObjectBusyBackoffs.length; attempt++) {
+          final delay = _liveObjectBusyBackoffs[attempt];
+          if (delay > Duration.zero) {
+            await Future<void>.delayed(delay);
+          }
+          if (!isConnected) return null;
+          try {
+            item = await engine.loadMediaItem(handle, forceRefresh: true);
+            break;
+          } on PtpException catch (e) {
+            final retryable =
+                e.responseCode == PtpResponseCodes.deviceBusy ||
+                e.responseCode == PtpResponseCodes.invalidObjectHandle ||
+                e.responseCode == PtpResponseCodes.noThumbnailPresent;
+            if (!retryable || attempt == _liveObjectBusyBackoffs.length - 1) {
+              rethrow;
+            }
+          }
+        }
+        if (item == null) return null;
+        _itemCache[item.id] = item;
+        return item;
+      });
+
+  @override
+  Future<void> downloadMediaFromOffset(
+    String mediaId, {
+    required int startOffset,
+    int? expectedSize,
+    required FutureOr<void> Function(Uint8List chunk) onChunk,
+    void Function(TransferProgress progress)? onProgress,
+    CancelToken? cancelToken,
+  }) {
+    if (startOffset <= 0) {
+      return downloadMedia(
+        mediaId,
+        onChunk: onChunk,
+        onProgress: onProgress,
+        cancelToken: cancelToken,
+      );
+    }
+    return _trackOp(() async {
+      final handle = PtpEngine.parseHandleId(mediaId);
+      final totalSize = expectedSize ?? _itemCache[mediaId]?.sizeBytes ?? 0;
+      if (totalSize <= 0) {
+        throw PtpException(
+          'Cannot resume transfer without known total object size',
+          opcode: PtpOpcodes.getPartialObject,
+        );
+      }
+      if (startOffset >= totalSize) return;
+      // Standard 32-bit GetPartialObject (0x101B) supports unsigned offsets up to 4 GiB.
+      const max32BitPartialSize = 0x100000000;
+      final requires64Bit = totalSize >= max32BitPartialSize || startOffset > 0xFFFFFFFF;
+      if (!engine.supportsGetPartialObject ||
+          (requires64Bit && !engine.supportsGetPartialObject64)) {
+        throw PtpException(
+          'Camera does not support resumable partial read at offset $startOffset',
+          responseCode: PtpResponseCodes.operationNotSupported,
+          opcode: PtpOpcodes.getPartialObject,
+        );
+      }
+      await engine.downloadObjectResumable(
+        handle,
+        totalSize: totalSize,
+        startOffset: startOffset,
+        chunkSize: preferredPartialChunkSize,
+        onChunk: onChunk,
+        onProgress: onProgress,
+        cancelToken: cancelToken,
+      );
+    });
   }
 
   @override

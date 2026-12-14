@@ -503,6 +503,26 @@ abstract interface class CameraExifHeaderProvider {
   Future<CameraExifInfo?> fetchExifHeader(String mediaId);
 }
 
+/// Optional capability for sessions that support resuming a partial transfer
+/// starting at a verified byte [startOffset] via `GetPartialObject`.
+abstract interface class CameraResumableDownloader {
+  Future<void> downloadMediaFromOffset(
+    String mediaId, {
+    required int startOffset,
+    int? expectedSize,
+    required FutureOr<void> Function(Uint8List chunk) onChunk,
+    void Function(TransferProgress progress)? onProgress,
+    CancelToken? cancelToken,
+  });
+}
+
+/// Optional capability for sessions that can fetch a single [CameraMediaItem]
+/// incrementally (e.g. on PTP `ObjectAdded 0x4002`) without reloading the full
+/// media catalog.
+abstract interface class CameraSingleItemFetcher {
+  Future<CameraMediaItem?> fetchMediaItem(String mediaId);
+}
+
 /// Optional BLE companion codec abstraction per camera brand.
 abstract class CameraBleCompanion {
   CameraBrand get brand;

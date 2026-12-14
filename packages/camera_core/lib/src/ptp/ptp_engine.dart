@@ -49,7 +49,7 @@ class PtpEngine {
   Stream<PtpEvent> get events => transport.events;
 
   static String formatHandleId(int handle) =>
-      '0x${handle.toRadixString(16).padLeft(8, '0')}';
+      '0x${(handle & 0xFFFFFFFF).toRadixString(16).padLeft(8, '0')}';
 
   static int parseHandleId(String id) {
     final trimmed = id.trim();
@@ -60,7 +60,7 @@ class PtpEngine {
   }
 
   static String formatStorageId(int storageId) =>
-      '0x${storageId.toRadixString(16).padLeft(8, '0')}';
+      '0x${(storageId & 0xFFFFFFFF).toRadixString(16).padLeft(8, '0')}';
 
   Future<PtpDeviceInfo> connectAndOpenSession() async {
     await transport.connect();
@@ -235,6 +235,18 @@ class PtpEngine {
       }
     }
     return items;
+  }
+
+  /// Loads a single [CameraMediaItem] by PTP handle (bypassing any stale entry
+  /// when [forceRefresh] is true), including 64-bit size fallback (`0x9803`/`0x9421`).
+  Future<CameraMediaItem?> loadMediaItem(
+    int handle, {
+    bool forceRefresh = false,
+  }) async {
+    if (forceRefresh) {
+      _objectItemCache.remove(handle);
+    }
+    return _loadObjectItem(handle);
   }
 
   Future<CameraMediaItem?> _loadObjectItem(int handle) async {

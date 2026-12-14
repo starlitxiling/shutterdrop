@@ -12,6 +12,7 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -25,7 +26,10 @@ class AndroidUsbBulkChannel private constructor(
 ) : UsbBulkChannel {
 
     override val maxPacketSize: Int
-        get() = epIn.maxPacketSize
+        get() = epIn.maxPacketSize.coerceAtLeast(64)
+
+    override val interfaceNumber: Int
+        get() = usbInterface.id
 
     override fun bulkOut(bytes: ByteArray, length: Int, timeoutMs: Int): Int {
         val n = connection.bulkTransfer(epOut, bytes, length, timeoutMs)
@@ -37,6 +41,22 @@ class AndroidUsbBulkChannel private constructor(
         val n = connection.bulkTransfer(epIn, buffer, maxLength, timeoutMs)
         if (n < 0) throw IOException("USB bulkIn failed ($n)")
         return n
+    }
+
+    override fun controlTransfer(
+        requestType: Int,
+        request: Int,
+        value: Int,
+        index: Int,
+        buffer: ByteArray?,
+        length: Int,
+        timeoutMs: Int,
+    ): Int {
+        return try {
+            connection.controlTransfer(requestType, request, value, index, buffer, length, timeoutMs)
+        } catch (_: Exception) {
+            -1
+        }
     }
 
     override fun close() {
@@ -51,7 +71,8 @@ class AndroidUsbBulkChannel private constructor(
     }
 
     companion object {
-        private const val ACTION_USB_PERMISSION = "dev.shutterdrop.app.USB_PERMISSION"
+        internal fun permissionAction(packageName: String): String =
+            "$packageName.USB_PERMISSION"
 
         fun findStillImageInterface(device: UsbDevice): Triple<UsbInterface, UsbEndpoint, UsbEndpoint>? {
             for (i in 0 until device.interfaceCount) {
@@ -96,28 +117,44 @@ class AndroidUsbBulkChannel private constructor(
             usbManager: UsbManager,
             device: UsbDevice,
         ): Boolean {
+            val action = permissionAction(context.packageName)
             val latch = CountDownLatch(1)
             val granted = AtomicBoolean(false)
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
-                    if (intent?.action == ACTION_USB_PERMISSION) {
-                        granted.set(intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false))
-                        latch.countDown()
+                    if (intent?.action != action) return
+                    @Suppress("DEPRECATION")
+                    val extraDevice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    } else {
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
                     }
+                    if (extraDevice != null && extraDevice.deviceName != device.deviceName) {
+                        return
+                    }
+                    // Trust system_server's usbManager.hasPermission(device) directly rather than
+                    // intent extras from an exported broadcast receiver.
+                    val ok = usbManager.hasPermission(device)
+                    granted.set(ok)
+                    latch.countDown()
                 }
             }
-            val filter = IntentFilter(ACTION_USB_PERMISSION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                @Suppress("DEPRECATION")
-                context.registerReceiver(receiver, filter)
-            }
+            val filter = IntentFilter(action)
+            // Must use RECEIVER_EXPORTED on Android 13–15 (e.g. vivo OriginOS 5) because
+            // UsbManager permission confirmation is sent by com.android.systemui (non-system UID);
+            // RECEIVER_NOT_EXPORTED silently drops the callback. Security is guaranteed by
+            // verifying usbManager.hasPermission(device) directly against system_server.
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
             try {
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-                val permissionIntent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
-                val pi = PendingIntent.getBroadcast(context, 0, permissionIntent, flags)
+                val permissionIntent = Intent(action).setPackage(context.packageName)
+                val pi = PendingIntent.getBroadcast(context, device.deviceId, permissionIntent, flags)
                 usbManager.requestPermission(device, pi)
                 latch.await(20, TimeUnit.SECONDS)
             } finally {
@@ -126,7 +163,7 @@ class AndroidUsbBulkChannel private constructor(
                 } catch (_: Exception) {
                 }
             }
-            return granted.get()
+            return usbManager.hasPermission(device)
         }
     }
 }
