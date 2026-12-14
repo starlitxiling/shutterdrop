@@ -56,17 +56,20 @@ abstract final class ExifWatermarkRenderer {
     }
 
     final decoded = await _decodeUiImage(workingBytes, maxEdge: maxEdge);
-    final imgW = decoded.width.toDouble();
-    final imgH = decoded.height.toDouble();
-    final brandColor = Color(brand.accentHex);
-    final modelTitle = _resolveModelTitle(brand, exif);
-    final paramsLine = _resolveParamsLine(exif, filename);
-    final brandTag = brand.englishName;
+    ui.Picture? picture;
+    ui.Image? outImage;
+    try {
+      final imgW = decoded.width.toDouble();
+      final imgH = decoded.height.toDouble();
+      final brandColor = Color(brand.accentHex);
+      final modelTitle = _resolveModelTitle(brand, exif);
+      final paramsLine = _resolveParamsLine(exif, filename);
+      final brandTag = brand.englishName;
 
-    final double outW;
-    final double outH;
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
+      final double outW;
+      final double outH;
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
 
     switch (style) {
       case WatermarkStyle.nikonOfficial:
@@ -140,27 +143,36 @@ abstract final class ExifWatermarkRenderer {
           maxWidth: leftMaxW,
           letterSpacing: 0.2,
         );
-        if (lensLine != null) {
-          final lensPainter = _layoutText(
-            lensLine,
-            color: const Color(0xFF71717A),
-            fontSize: subSize,
-            fontWeight: FontWeight.w500,
-            maxWidth: leftMaxW,
-            letterSpacing: 0.1,
-          );
-          final leftBlockH = modelPainter.height + lineGap + lensPainter.height;
-          final leftTopY = footerCenterY - leftBlockH / 2;
-          modelPainter.paint(canvas, Offset(leftStartX, leftTopY));
-          lensPainter.paint(
-            canvas,
-            Offset(leftStartX, leftTopY + modelPainter.height + lineGap),
-          );
-        } else {
-          modelPainter.paint(
-            canvas,
-            Offset(leftStartX, footerCenterY - modelPainter.height / 2),
-          );
+        try {
+          if (lensLine != null) {
+            final lensPainter = _layoutText(
+              lensLine,
+              color: const Color(0xFF71717A),
+              fontSize: subSize,
+              fontWeight: FontWeight.w500,
+              maxWidth: leftMaxW,
+              letterSpacing: 0.1,
+            );
+            try {
+              final leftBlockH =
+                  modelPainter.height + lineGap + lensPainter.height;
+              final leftTopY = footerCenterY - leftBlockH / 2;
+              modelPainter.paint(canvas, Offset(leftStartX, leftTopY));
+              lensPainter.paint(
+                canvas,
+                Offset(leftStartX, leftTopY + modelPainter.height + lineGap),
+              );
+            } finally {
+              lensPainter.dispose();
+            }
+          } else {
+            modelPainter.paint(
+              canvas,
+              Offset(leftStartX, footerCenterY - modelPainter.height / 2),
+            );
+          }
+        } finally {
+          modelPainter.dispose();
         }
 
         final paramsPainter = _layoutText(
@@ -183,14 +195,19 @@ abstract final class ExifWatermarkRenderer {
           letterSpacing: 0.45,
           tabularFigures: true,
         );
-        final rightBlockH =
-            paramsPainter.height + lineGap + captionPainter.height;
-        final rightTopY = footerCenterY - rightBlockH / 2;
-        paramsPainter.paint(canvas, Offset(rightStartX, rightTopY));
-        captionPainter.paint(
-          canvas,
-          Offset(rightStartX, rightTopY + paramsPainter.height + lineGap),
-        );
+        try {
+          final rightBlockH =
+              paramsPainter.height + lineGap + captionPainter.height;
+          final rightTopY = footerCenterY - rightBlockH / 2;
+          paramsPainter.paint(canvas, Offset(rightStartX, rightTopY));
+          captionPainter.paint(
+            canvas,
+            Offset(rightStartX, rightTopY + paramsPainter.height + lineGap),
+          );
+        } finally {
+          paramsPainter.dispose();
+          captionPainter.dispose();
+        }
 
       case WatermarkStyle.classicWhite:
         final pad = (imgW * 0.045).clamp(16.0, 48.0);
@@ -356,15 +373,19 @@ abstract final class ExifWatermarkRenderer {
       );
     }
 
-    final picture = recorder.endRecording();
-    final outImage = await picture.toImage(outW.round(), outH.round());
-    final byteData = await outImage.toByteData(format: ui.ImageByteFormat.png);
-    decoded.dispose();
-    outImage.dispose();
-    if (byteData == null) {
-      return workingBytes;
+      picture = recorder.endRecording();
+      outImage = await picture.toImage(outW.round(), outH.round());
+      final byteData =
+          await outImage.toByteData(format: ui.ImageByteFormat.png);
+      if (byteData == null) {
+        return workingBytes;
+      }
+      return byteData.buffer.asUint8List();
+    } finally {
+      outImage?.dispose();
+      picture?.dispose();
+      decoded.dispose();
     }
-    return byteData.buffer.asUint8List();
   }
 
   static Future<ui.Image> _decodeUiImage(Uint8List bytes, {int? maxEdge}) async {
@@ -401,9 +422,12 @@ abstract final class ExifWatermarkRenderer {
       targetWidth: targetW,
       targetHeight: targetH,
     );
-    final frame = await codec.getNextFrame();
-    codec.dispose();
-    return frame.image;
+    try {
+      final frame = await codec.getNextFrame();
+      return frame.image;
+    } finally {
+      codec.dispose();
+    }
   }
 
   static TextPainter _layoutText(
@@ -454,7 +478,11 @@ abstract final class ExifWatermarkRenderer {
       maxWidth: maxWidth,
       align: align,
     );
-    painter.paint(canvas, offset);
+    try {
+      painter.paint(canvas, offset);
+    } finally {
+      painter.dispose();
+    }
   }
 
   static void _paintNikonBadge(Canvas canvas, Rect rect) {
@@ -512,17 +540,22 @@ abstract final class ExifWatermarkRenderer {
         )..layout();
 
     var wordmark = makeWordmark(fontSize);
-    if (wordmark.width > maxTextW && wordmark.width > 0) {
-      fontSize = fontSize * (maxTextW / wordmark.width);
-      wordmark = makeWordmark(fontSize);
+    try {
+      if (wordmark.width > maxTextW && wordmark.width > 0) {
+        final scaledSize = fontSize * (maxTextW / wordmark.width);
+        wordmark.dispose();
+        wordmark = makeWordmark(scaledSize);
+      }
+      wordmark.paint(
+        canvas,
+        Offset(
+          rect.left + (rect.width - wordmark.width) / 2,
+          rect.top + (rect.height - wordmark.height) / 2,
+        ),
+      );
+    } finally {
+      wordmark.dispose();
     }
-    wordmark.paint(
-      canvas,
-      Offset(
-        rect.left + (rect.width - wordmark.width) / 2,
-        rect.top + (rect.height - wordmark.height) / 2,
-      ),
-    );
     canvas.restore();
   }
 

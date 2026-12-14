@@ -1608,7 +1608,7 @@ void showWildlightSnackBar(
       ),
       content: Text(
         message,
-        maxLines: 1,
+        maxLines: 2,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(
           fontSize: 13,

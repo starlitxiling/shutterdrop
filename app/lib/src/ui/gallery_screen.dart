@@ -1,12 +1,105 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:camera_core/camera_core.dart';
+import 'package:flutter/gestures.dart' show HitTestResult;
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollCacheExtent;
+import 'package:flutter/rendering.dart' show RenderMetaData;
+import 'package:flutter/services.dart';
 
 import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
 import '../theme/shutterdrop_theme.dart';
+import 'batch_grade_export_sheet.dart';
 import 'media_preview_dialog.dart';
 import 'widgets/optical_craft_widgets.dart';
+
+/// Groups gallery items into contiguous capture-day sections while preserving
+/// their exact display order and tracking each group's starting flat index for
+/// O(1) cross-Sliver drag-to-select.
+class GalleryDayGroup {
+  const GalleryDayGroup({
+    required this.dayKey,
+    required this.label,
+    required this.items,
+    required this.startFlatIndex,
+  });
+
+  final String dayKey;
+  final String label;
+  final List<CameraMediaItem> items;
+  final int startFlatIndex;
+}
+
+List<GalleryDayGroup> groupMediaByCaptureDay(
+  List<CameraMediaItem> items, {
+  DateTime? now,
+}) {
+  if (items.isEmpty) return const [];
+  final refNow = (now ?? DateTime.now()).toLocal();
+  final today = DateTime(refNow.year, refNow.month, refNow.day);
+  final yesterday = today.subtract(const Duration(days: 1));
+
+  final groups = <GalleryDayGroup>[];
+  String? currentKey;
+  String currentLabel = '';
+  var currentStart = 0;
+  var bucket = <CameraMediaItem>[];
+
+  void flush() {
+    final key = currentKey;
+    if (bucket.isEmpty || key == null) return;
+    groups.add(
+      GalleryDayGroup(
+        dayKey: key,
+        label: currentLabel,
+        items: List<CameraMediaItem>.unmodifiable(bucket),
+        startFlatIndex: currentStart,
+      ),
+    );
+    bucket = <CameraMediaItem>[];
+  }
+
+  for (var i = 0; i < items.length; i++) {
+    final item = items[i];
+    final dt = (item.captureDate ?? item.exif?.dateTaken)?.toLocal();
+    final String key;
+    final String label;
+    if (dt == null) {
+      key = 'unknown';
+      label = '未知日期';
+    } else {
+      final d = DateTime(dt.year, dt.month, dt.day);
+      key =
+          '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+      if (d == today) {
+        label = '今天 · ${d.month}月${d.day}日';
+      } else if (d == yesterday) {
+        label = '昨天 · ${d.month}月${d.day}日';
+      } else if (d.year == today.year) {
+        label = '${d.month}月${d.day}日';
+      } else {
+        label = '${d.year}年${d.month}月${d.day}日';
+      }
+    }
+
+    if (currentKey != key) {
+      flush();
+      currentKey = key;
+      currentLabel = label;
+      currentStart = i;
+    }
+    bucket.add(item);
+  }
+  flush();
+  return groups;
+}
+
+class _GalleryTileHitMeta {
+  const _GalleryTileHitMeta(this.flatIndex);
+
+  final int flatIndex;
+}
 
 class GalleryScreen extends StatefulWidget {
   const GalleryScreen({
@@ -44,6 +137,195 @@ class _GalleryScreenState extends State<GalleryScreen> {
   bool _selectionMode = false;
   bool _isContactSheetView = false;
   bool _lastReportedSelectionBarVisible = false;
+
+  // Cross-Sliver O(1) drag-to-select state
+  final ScrollController _gridScrollController = ScrollController();
+  final GlobalKey _gridViewportKey = GlobalKey();
+  bool _isDragSelecting = false;
+  int _dragAnchorIndex = -1;
+  int _dragLastIndex = -1;
+  bool _dragTargetSelected = true;
+  Set<String> _preDragSelectedIds = const <String>{};
+  List<CameraMediaItem> _dragVisibleItems = const <CameraMediaItem>[];
+  Timer? _autoScrollTimer;
+  double _autoScrollVelocity = 0.0;
+  Offset? _lastDragGlobalPos;
+
+  @override
+  void dispose() {
+    _autoScrollTimer?.cancel();
+    _gridScrollController.dispose();
+    super.dispose();
+  }
+
+  void _startDragSelect(
+    int flatIndex,
+    List<CameraMediaItem> visibleItems,
+    Offset globalPosition,
+  ) {
+    if (flatIndex < 0 || flatIndex >= visibleItems.length) return;
+    final screenW = MediaQuery.sizeOf(context).width;
+    // Yield 28dp screen edges to Android 14/15 predictive back gesture.
+    if (globalPosition.dx < 28 || globalPosition.dx > screenW - 28) {
+      widget.controller.toggleSelection(visibleItems[flatIndex].id);
+      return;
+    }
+    final item = visibleItems[flatIndex];
+    final targetSelected = !widget.controller.selectedIds.contains(item.id);
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _selectionMode = true;
+      _isDragSelecting = true;
+      _dragAnchorIndex = flatIndex;
+      _dragLastIndex = flatIndex;
+      _dragTargetSelected = targetSelected;
+      _preDragSelectedIds = Set<String>.of(widget.controller.selectedIds);
+      _dragVisibleItems = visibleItems;
+    });
+    _applyDragSelectionRange(flatIndex);
+  }
+
+  void _applyDragSelectionRange(int currentIndex) {
+    if (!_isDragSelecting || _dragAnchorIndex < 0 || _dragVisibleItems.isEmpty) {
+      return;
+    }
+    final clamped = currentIndex.clamp(0, _dragVisibleItems.length - 1);
+    final start = math.min(_dragAnchorIndex, clamped);
+    final end = math.max(_dragAnchorIndex, clamped);
+    final next = Set<String>.of(_preDragSelectedIds);
+    for (var i = start; i <= end; i++) {
+      final id = _dragVisibleItems[i].id;
+      if (_dragTargetSelected) {
+        next.add(id);
+      } else {
+        next.remove(id);
+      }
+    }
+    widget.controller.replaceSelection(next);
+  }
+
+  void _hitTestAndSelectAt(Offset globalPos) {
+    if (!_isDragSelecting || !mounted) return;
+    final result = HitTestResult();
+    WidgetsBinding.instance.hitTestInView(
+      result,
+      globalPos,
+      View.of(context).viewId,
+    );
+    for (final entry in result.path) {
+      final target = entry.target;
+      if (target is RenderMetaData && target.metaData is _GalleryTileHitMeta) {
+        final idx = (target.metaData as _GalleryTileHitMeta).flatIndex;
+        if (idx != _dragLastIndex) {
+          _dragLastIndex = idx;
+          HapticFeedback.selectionClick();
+          _applyDragSelectionRange(idx);
+        }
+        break;
+      }
+    }
+  }
+
+  void _handleDragPointerMove(PointerMoveEvent event) {
+    if (!_isDragSelecting) return;
+    _lastDragGlobalPos = event.position;
+    _hitTestAndSelectAt(event.position);
+    _updateEdgeAutoScroll(event.position);
+  }
+
+  void _updateEdgeAutoScroll(Offset globalPos) {
+    final box =
+        _gridViewportKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !_gridScrollController.hasClients) {
+      _stopEdgeAutoScroll();
+      return;
+    }
+    final local = box.globalToLocal(globalPos);
+    const edgeZone = 64.0;
+    if (local.dy < edgeZone) {
+      final factor = ((edgeZone - local.dy) / edgeZone).clamp(0.15, 1.0);
+      _autoScrollVelocity = -14.0 * factor;
+      _ensureAutoScrollTimer();
+    } else if (local.dy > box.size.height - edgeZone) {
+      final factor =
+          ((local.dy - (box.size.height - edgeZone)) / edgeZone).clamp(0.15, 1.0);
+      _autoScrollVelocity = 14.0 * factor;
+      _ensureAutoScrollTimer();
+    } else {
+      _stopEdgeAutoScroll();
+    }
+  }
+
+  void _ensureAutoScrollTimer() {
+    if (_autoScrollTimer != null) return;
+    _autoScrollTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      if (!_isDragSelecting || !_gridScrollController.hasClients) {
+        _stopEdgeAutoScroll();
+        return;
+      }
+      final pos = _gridScrollController.position;
+      final nextOffset =
+          (pos.pixels + _autoScrollVelocity).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+      if ((nextOffset - pos.pixels).abs() > 0.2) {
+        _gridScrollController.jumpTo(nextOffset);
+        final dragPos = _lastDragGlobalPos;
+        if (dragPos != null) {
+          _hitTestAndSelectAt(dragPos);
+        }
+      }
+    });
+  }
+
+  void _stopEdgeAutoScroll() {
+    _autoScrollTimer?.cancel();
+    _autoScrollTimer = null;
+    _autoScrollVelocity = 0.0;
+  }
+
+  void _endDragSelect() {
+    if (!_isDragSelecting) return;
+    _stopEdgeAutoScroll();
+    _lastDragGlobalPos = null;
+    setState(() {
+      _isDragSelecting = false;
+      _dragAnchorIndex = -1;
+      _dragLastIndex = -1;
+      _dragVisibleItems = const <CameraMediaItem>[];
+    });
+  }
+
+  Future<void> _openBatchGradeExportSheet(
+    BuildContext context,
+    CameraSessionController controller,
+  ) async {
+    final selectedItems = controller.allMedia
+        .where((m) => controller.selectedIds.contains(m.id))
+        .toList(growable: false);
+    if (selectedItems.isEmpty) return;
+    final result = await BatchGradeExportSheet.show(
+      context,
+      items: selectedItems,
+      controller: controller,
+      filterController: widget.filterController,
+      photographerCard: widget.photographerCard,
+      photographerCardEnabled: widget.photographerCardEnabled,
+    );
+    if (!context.mounted || result == null) return;
+    _exitSelectionModeAndClear();
+    if (result.exportedCount > 0) {
+      final skipNote = result.skippedVideoCount > 0
+          ? '（已跳过 ${result.skippedVideoCount} 个视频）'
+          : '';
+      showWildlightSnackBar(
+        context,
+        result.cancelled
+            ? '已取消剩余导出 · 已存 ${result.exportedCount} 张成片$skipNote'
+            : '已导出 ${result.exportedCount} 张套色成片至相册$skipNote',
+      );
+    } else if (result.failedCount > 0) {
+      showWildlightSnackBar(context, '批量套色导出失败，请检查相机连接后重试');
+    }
+  }
 
   void _syncSelectionBarVisibility(bool visible) {
     if (_lastReportedSelectionBarVisible == visible) return;
@@ -752,50 +1034,12 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   isMultiSelectActive,
                                   selectedCount,
                                 )
-                              : GridView.builder(
-                                  physics: const AlwaysScrollableScrollPhysics(),
-                                  scrollCacheExtent:
-                                      ScrollCacheExtent.pixels(100),
-                                  padding: EdgeInsets.fromLTRB(
-                                    12,
-                                    10,
-                                    12,
-                                    selectedCount > 0 || _selectionMode
-                                        ? 162
-                                        : 98,
-                                  ),
-                                  gridDelegate:
-                                      const SliverGridDelegateWithFixedCrossAxisCount(
-                                    crossAxisCount: 3,
-                                    mainAxisSpacing: 8,
-                                    crossAxisSpacing: 8,
-                                    childAspectRatio: 0.9,
-                                  ),
-                                  itemCount: items.length,
-                                  itemBuilder: (context, index) {
-                                    final item = items[index];
-                                    return _GalleryTile(
-                                      item: item,
-                                      controller: controller,
-                                      isActive: widget.isActive,
-                                      isMultiSelectActive: isMultiSelectActive,
-                                      isSelected:
-                                          controller.selectedIds.contains(item.id),
-                                      isTransferred:
-                                          controller.isTransferred(item),
-                                      isPicked: controller.isPicked(item),
-                                      onTap: isMultiSelectActive
-                                          ? () =>
-                                              controller.toggleSelection(item.id)
-                                          : () => _openPreview(context, item),
-                                      onToggleSelect: () =>
-                                          controller.toggleSelection(item.id),
-                                      onLongPress: () =>
-                                          controller.toggleSelection(item.id),
-                                      onTogglePick: () =>
-                                          controller.togglePick(item),
-                                    );
-                                  },
+                              : _buildGroupedPhotoGrid(
+                                  c,
+                                  controller,
+                                  items,
+                                  isMultiSelectActive,
+                                  selectedCount,
                                 ),
                         ),
                       ),
@@ -805,15 +1049,15 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
           if (selectedCount > 0)
             Positioned(
-              left: 14,
-              right: 14,
+              left: 12,
+              right: 12,
               bottom: 0,
               child: SafeArea(
                 top: false,
                 child: Padding(
                   padding: const EdgeInsets.only(bottom: 76),
                   child: Container(
-                    padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                    padding: const EdgeInsets.fromLTRB(12, 8, 10, 8),
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
                         begin: Alignment.topCenter,
@@ -838,55 +1082,163 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     ),
                     child: Row(
                       children: [
-                        Tooltip(
-                          message: '清空已选',
+                        Expanded(
                           child: InkWell(
-                            key: const Key('btn_clear_selection'),
-                            onTap: _exitSelectionModeAndClear,
-                            borderRadius: BorderRadius.circular(10),
-                            child: Container(
-                              width: 32,
-                              height: 32,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: const Color(0x18FFFFFF),
-                                borderRadius: BorderRadius.circular(10),
+                            key: const Key('btn_toggle_import_mode'),
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () {
+                              final next = controller.importQualityMode ==
+                                      ImportQualityMode.original
+                                  ? ImportQualityMode.fast2k
+                                  : ImportQualityMode.original;
+                              HapticFeedback.selectionClick();
+                              unawaited(
+                                controller.setImportQualityMode(next),
+                              );
+                              final hasVideos = controller.allMedia.any(
+                                (m) =>
+                                    controller.selectedIds.contains(m.id) &&
+                                    m.mediaKind == MediaKind.video,
+                              );
+                              showWildlightSnackBar(
+                                context,
+                                next == ImportQualityMode.fast2k
+                                    ? (hasVideos
+                                        ? '极速 2K：照片秒传，视频按原片导入'
+                                        : '极速 2K：照片秒传，不覆盖原片记录')
+                                    : '已切回原片直传模式',
+                                bottomMargin: 162,
+                              );
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 2,
+                                vertical: 3,
                               ),
-                              child: const Icon(
-                                Icons.close_rounded,
-                                size: 18,
-                                color: Color(0xDDFFF8EA),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '已选 $selectedCount 项',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w800,
+                                      color: Color(0xFFFFF8EA),
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: controller.importQualityMode ==
+                                              ImportQualityMode.fast2k
+                                          ? ShutterDropPalette.honey
+                                              .withValues(alpha: 0.22)
+                                          : const Color(0x1EFFFFFF),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color: controller.importQualityMode ==
+                                                ImportQualityMode.fast2k
+                                            ? ShutterDropPalette.honey
+                                                .withValues(alpha: 0.65)
+                                            : const Color(0x2BFFFFFF),
+                                        width: 0.8,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (controller.importQualityMode ==
+                                            ImportQualityMode.fast2k) ...[
+                                          const Icon(
+                                            Icons.bolt_rounded,
+                                            size: 11,
+                                            color: ShutterDropPalette.honey,
+                                          ),
+                                          const SizedBox(width: 2),
+                                        ],
+                                        Flexible(
+                                          child: Text(
+                                            controller.importQualityMode ==
+                                                    ImportQualityMode.fast2k
+                                                ? '极速 2K ▾'
+                                                : '原片直传 ▾',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: controller
+                                                          .importQualityMode ==
+                                                      ImportQualityMode.fast2k
+                                                  ? ShutterDropPalette.honey
+                                                  : const Color(0xEEFFF8EA),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                '已选 $selectedCount 项',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: Color(0xFFFFF8EA),
-                                  fontFeatures: [FontFeature.tabularFigures()],
+                        const SizedBox(width: 6),
+                        Tooltip(
+                          message: '批量套色与画框',
+                          child: Material(
+                            color: Colors.transparent,
+                            borderRadius: BorderRadius.circular(13),
+                            child: InkWell(
+                              key: const Key('btn_batch_grade_export'),
+                              borderRadius: BorderRadius.circular(13),
+                              onTap: () => _openBatchGradeExportSheet(
+                                context,
+                                controller,
+                              ),
+                              child: Container(
+                                width: 44,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(13),
+                                  border: Border.all(
+                                    color: const Color(0x3DFFF8EA),
+                                    width: 1,
+                                  ),
+                                ),
+                                child: const Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.palette_outlined,
+                                      size: 17,
+                                      color: Color(0xFFFFF8EA),
+                                    ),
+                                    SizedBox(height: 1),
+                                    Text(
+                                      '套色',
+                                      maxLines: 1,
+                                      style: TextStyle(
+                                        fontSize: 9.5,
+                                        height: 1.05,
+                                        fontWeight: FontWeight.w700,
+                                        color: Color(0xFFFFF8EA),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              const Text(
-                                '原片直传保存',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  color: Color(0xAAFFF8EA),
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
                         const SizedBox(width: 6),
@@ -910,7 +1262,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   widget.onOpenGuestDrop!(selectedItems);
                                 },
                                 child: Container(
-                                  width: 46,
+                                  width: 44,
                                   height: 42,
                                   decoration: BoxDecoration(
                                     borderRadius: BorderRadius.circular(13),
@@ -925,7 +1277,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                     children: [
                                       Icon(
                                         Icons.qr_code_2_rounded,
-                                        size: 18,
+                                        size: 17,
                                         color: ShutterDropPalette.honey,
                                       ),
                                       SizedBox(height: 1),
@@ -945,13 +1297,16 @@ class _GalleryScreenState extends State<GalleryScreen> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                         ],
                         ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 120),
+                          constraints: const BoxConstraints(maxWidth: 112),
                           child: _CompactBatchImportButton(
                             key: const Key('btn_batch_import_originals'),
-                            label: '导入 $selectedCount 张',
+                            label: controller.importQualityMode ==
+                                    ImportQualityMode.fast2k
+                                ? '2K 导 $selectedCount 张'
+                                : '导入 $selectedCount 张',
                             tone: c.isDark
                                 ? WildlightButtonTone.ember
                                 : WildlightButtonTone.amber,
@@ -1006,7 +1361,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                           child: Text(
                             _isContactSheetView
                                 ? '印样圈片模式 · 点帧画即可红圈标选'
-                                : '多选模式 · 点击照片即可勾选',
+                                : '多选模式 · 点选或长按滑动拖选',
                             style: TextStyle(
                               fontSize: 12.5,
                               fontWeight: FontWeight.w500,
@@ -1038,6 +1393,93 @@ class _GalleryScreenState extends State<GalleryScreen> {
                 ),
               ),
             ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGroupedPhotoGrid(
+    ShutterDropPalette c,
+    CameraSessionController controller,
+    List<CameraMediaItem> items,
+    bool isMultiSelectActive,
+    int selectedCount,
+  ) {
+    if (_isDragSelecting && _dragVisibleItems.length != items.length) {
+      _dragVisibleItems = items;
+    }
+    final dayGroups = groupMediaByCaptureDay(items);
+    final bottomPad = selectedCount > 0 || _selectionMode ? 162.0 : 98.0;
+
+    return Listener(
+      key: _gridViewportKey,
+      onPointerMove: _handleDragPointerMove,
+      onPointerUp: (_) => _endDragSelect(),
+      onPointerCancel: (_) => _endDragSelect(),
+      child: CustomScrollView(
+        controller: _gridScrollController,
+        physics: _isDragSelecting
+            ? const NeverScrollableScrollPhysics()
+            : const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          for (final group in dayGroups) ...[
+            SliverToBoxAdapter(
+              child: _DaySectionHeader(
+                group: group,
+                allSelected: group.items
+                    .every((m) => controller.selectedIds.contains(m.id)),
+                onToggleSelectDay: () {
+                  HapticFeedback.selectionClick();
+                  controller.toggleSelectionGroup(group.items.map((m) => m.id));
+                },
+              ),
+            ),
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              sliver: SliverGrid(
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 3,
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 0.9,
+                ),
+                delegate: SliverChildBuilderDelegate(
+                  (context, localIdx) {
+                    final item = group.items[localIdx];
+                    final flatIdx = group.startFlatIndex + localIdx;
+                    return MetaData(
+                      metaData: _GalleryTileHitMeta(flatIdx),
+                      behavior: HitTestBehavior.translucent,
+                      child: _GalleryTile(
+                        item: item,
+                        controller: controller,
+                        isActive: widget.isActive,
+                        isMultiSelectActive: isMultiSelectActive,
+                        isSelected: controller.selectedIds.contains(item.id),
+                        isTransferred: controller.isTransferred(item),
+                        isPreview2kTransferred:
+                            controller.isPreview2kTransferred(item),
+                        isPicked: controller.isPicked(item),
+                        onTap: isMultiSelectActive
+                            ? () => controller.toggleSelection(item.id)
+                            : () => _openPreview(context, item),
+                        onToggleSelect: () =>
+                            controller.toggleSelection(item.id),
+                        onLongPressStart: (details) => _startDragSelect(
+                          flatIdx,
+                          items,
+                          details.globalPosition,
+                        ),
+                        onTogglePick: () => controller.togglePick(item),
+                      ),
+                    );
+                  },
+                  childCount: group.items.length,
+                ),
+              ),
+            ),
+          ],
+          SliverToBoxAdapter(child: SizedBox(height: bottomPad)),
         ],
       ),
     );
@@ -1225,6 +1667,79 @@ class _FilterCapsule extends StatelessWidget {
   }
 }
 
+class _DaySectionHeader extends StatelessWidget {
+  const _DaySectionHeader({
+    required this.group,
+    required this.allSelected,
+    required this.onToggleSelectDay,
+  });
+
+  final GalleryDayGroup group;
+  final bool allSelected;
+  final VoidCallback onToggleSelectDay;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.sdColors;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 12, 12, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    group.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: c.textPrimary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  '${group.items.length} 张',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFamily: 'monospace',
+                    color: c.textMuted,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          InkWell(
+            key: Key('btn_day_select_${group.dayKey}'),
+            onTap: onToggleSelectDay,
+            borderRadius: BorderRadius.circular(999),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Text(
+                allSelected ? '取消当天' : '全选当天',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: allSelected
+                      ? c.textSecondary
+                      : (c.isDark
+                          ? ShutterDropPalette.honey
+                          : ShutterDropPalette.moss),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _GalleryTile extends StatefulWidget {
   const _GalleryTile({
     required this.item,
@@ -1233,10 +1748,11 @@ class _GalleryTile extends StatefulWidget {
     required this.isMultiSelectActive,
     required this.isSelected,
     required this.isTransferred,
+    this.isPreview2kTransferred = false,
     required this.isPicked,
     required this.onTap,
     required this.onToggleSelect,
-    required this.onLongPress,
+    required this.onLongPressStart,
     required this.onTogglePick,
   });
 
@@ -1246,10 +1762,11 @@ class _GalleryTile extends StatefulWidget {
   final bool isMultiSelectActive;
   final bool isSelected;
   final bool isTransferred;
+  final bool isPreview2kTransferred;
   final bool isPicked;
   final VoidCallback onTap;
   final VoidCallback onToggleSelect;
-  final VoidCallback onLongPress;
+  final GestureLongPressStartCallback onLongPressStart;
   final VoidCallback onTogglePick;
 
   @override
@@ -1281,7 +1798,7 @@ class _GalleryTileState extends State<_GalleryTile> {
 
     return GestureDetector(
       onTap: widget.onTap,
-      onLongPress: widget.onLongPress,
+      onLongPressStart: widget.onLongPressStart,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
         decoration: BoxDecoration(
@@ -1458,6 +1975,26 @@ class _GalleryTileState extends State<_GalleryTile> {
                         Icons.check_circle_rounded,
                         size: 12,
                         color: c.success,
+                      ),
+                    ] else if (widget.isPreview2kTransferred) ...[
+                      const SizedBox(width: 3),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 3,
+                          vertical: 0.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: ShutterDropPalette.honey.withValues(alpha: 0.9),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                        child: const Text(
+                          '2K',
+                          style: TextStyle(
+                            fontSize: 7.5,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF2A1604),
+                          ),
+                        ),
                       ),
                     ],
                   ],
