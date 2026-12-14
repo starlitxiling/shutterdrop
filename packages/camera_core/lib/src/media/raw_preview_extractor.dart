@@ -517,6 +517,65 @@ abstract final class RawPreviewExtractor {
     return null;
   }
 
+  /// Scans JPEG `SOF0` / `SOF1` / `SOF2` / `SOF3` frame headers without full
+  /// pixel decoding to read exact image dimensions in microseconds.
+  static ({int width, int height})? readJpegDimensions(Uint8List bytes) {
+    if (bytes.length < 12 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+      return null;
+    }
+    var pos = 2;
+    while (pos + 4 <= bytes.length) {
+      while (pos < bytes.length && bytes[pos] == 0xFF) {
+        pos++;
+      }
+      if (pos >= bytes.length) return null;
+      final marker = bytes[pos++];
+      if (marker == 0xD9 || marker == 0xDA) return null; // EOI or SOS
+      if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+        continue; // Standalone markers without length
+      }
+      if (pos + 2 > bytes.length) return null;
+      final segLen = (bytes[pos] << 8) | bytes[pos + 1];
+      if (segLen < 2 || pos + segLen > bytes.length) return null;
+
+      final isSof = marker == 0xC0 ||
+          marker == 0xC1 ||
+          marker == 0xC2 ||
+          marker == 0xC3 ||
+          marker == 0xC5 ||
+          marker == 0xC6 ||
+          marker == 0xC7 ||
+          marker == 0xC9 ||
+          marker == 0xCA ||
+          marker == 0xCB;
+      if (isSof && segLen >= 7 && pos + 7 <= bytes.length) {
+        final height = (bytes[pos + 3] << 8) | bytes[pos + 4];
+        final width = (bytes[pos + 5] << 8) | bytes[pos + 6];
+        if (width > 0 && height > 0) {
+          return (width: width, height: height);
+        }
+        return null;
+      }
+      pos += segLen;
+    }
+    return null;
+  }
+
+  /// Validates that a camera preview stream is a genuine high-res 2K preview
+  /// (e.g. Nikon `0x90C4` ~1620px / 300–500 KB) rather than a `160x120` (~12 KB)
+  /// postage-stamp fallback thumbnail.
+  static bool meetsFast2kPreviewQuality(
+    Uint8List bytes, {
+    int minLongEdge = 960,
+    int minBytes = 45 * 1024,
+  }) {
+    if (bytes.length < minBytes) return false;
+    final dims = readJpegDimensions(bytes);
+    if (dims == null) return false;
+    final longEdge = dims.width >= dims.height ? dims.width : dims.height;
+    return longEdge >= minLongEdge;
+  }
+
   static String _rawLabel(String? filename, {required String fallback}) {
     if (filename == null || filename.trim().isEmpty) return fallback;
     final dot = filename.lastIndexOf('.');

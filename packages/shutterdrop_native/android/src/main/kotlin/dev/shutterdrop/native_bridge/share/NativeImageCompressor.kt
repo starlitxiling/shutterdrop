@@ -461,6 +461,45 @@ object NativeImageCompressor {
         }
     }
 
+    /**
+     * Stamps basic photographic APP1 EXIF (`DateTimeOriginal`, `DateTime`, `Make`,
+     * `Model`) in-place onto a saved JPEG file (e.g., Nikon `0x90C4` 2K preview
+     * streams which omit APP1) so gallery apps & social platforms sort chronologically.
+     */
+    fun stampBasicExif(
+        filePath: String,
+        dateTimeOriginal: String? = null,
+        make: String? = null,
+        model: String? = null,
+    ): Boolean {
+        val file = File(filePath)
+        if (!file.exists() || !file.isFile) return false
+        return try {
+            val exif = ExifInterface(file.absolutePath)
+            val dt = dateTimeOriginal?.trim().orEmpty()
+            if (dt.isNotEmpty()) {
+                if (exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL).isNullOrBlank()) {
+                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dt)
+                }
+                if (exif.getAttribute(ExifInterface.TAG_DATETIME).isNullOrBlank()) {
+                    exif.setAttribute(ExifInterface.TAG_DATETIME, dt)
+                }
+            }
+            val cleanMake = make?.trim().orEmpty()
+            if (cleanMake.isNotEmpty() && exif.getAttribute(ExifInterface.TAG_MAKE).isNullOrBlank()) {
+                exif.setAttribute(ExifInterface.TAG_MAKE, cleanMake)
+            }
+            val cleanModel = model?.trim().orEmpty()
+            if (cleanModel.isNotEmpty() && exif.getAttribute(ExifInterface.TAG_MODEL).isNullOrBlank()) {
+                exif.setAttribute(ExifInterface.TAG_MODEL, cleanModel)
+            }
+            exif.saveAttributes()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun writeSafeExifToJpegBytes(
         jpegBytes: ByteArray,
         safeTags: Map<String, String>,

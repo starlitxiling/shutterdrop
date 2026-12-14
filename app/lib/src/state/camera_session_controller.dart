@@ -32,6 +32,30 @@ enum TransferStatus {
   cancelled,
 }
 
+enum ImportQualityMode {
+  original,
+  fast2k,
+}
+
+enum BatchExportQuality {
+  fast2k,
+  hd4k,
+}
+
+class BatchGradedExportResult {
+  const BatchGradedExportResult({
+    required this.exportedCount,
+    required this.skippedVideoCount,
+    required this.failedCount,
+    required this.cancelled,
+  });
+
+  final int exportedCount;
+  final int skippedVideoCount;
+  final int failedCount;
+  final bool cancelled;
+}
+
 enum WakeupPhase {
   idle,
   bleWaking,
@@ -55,6 +79,7 @@ class InstantPreviewData {
 class TransferTaskItem {
   TransferTaskItem({
     required this.item,
+    this.importMode = ImportQualityMode.original,
     this.status = TransferStatus.queued,
     this.bytesReceived = 0,
     this.speedBytesPerSec = 0,
@@ -64,9 +89,12 @@ class TransferTaskItem {
     this.previewBytes,
     this.effectiveCapturedAtMillis,
     this.isPublishingToGallery = false,
+    this.resumedFromPartial = false,
+    this.resumableBytes = 0,
   });
 
   final CameraMediaItem item;
+  final ImportQualityMode importMode;
   TransferStatus status;
   int bytesReceived;
   double speedBytesPerSec;
@@ -76,11 +104,24 @@ class TransferTaskItem {
   Uint8List? previewBytes;
   int? effectiveCapturedAtMillis;
   bool isPublishingToGallery;
+  bool resumedFromPartial;
+  int resumableBytes;
   final CancelToken cancelToken = CancelToken();
 
-  double get progress => item.sizeBytes > 0
-      ? (bytesReceived / item.sizeBytes).clamp(0.0, 1.0)
-      : 0.0;
+  bool get isFast2kStill =>
+      importMode == ImportQualityMode.fast2k &&
+      item.mediaKind != MediaKind.video;
+
+  double get progress {
+    if (status == TransferStatus.completed) return 1.0;
+    if (isFast2kStill) {
+      if (isPublishingToGallery) return 0.92;
+      return bytesReceived > 0 ? 0.65 : 0.0;
+    }
+    return item.sizeBytes > 0
+        ? (bytesReceived / item.sizeBytes).clamp(0.0, 1.0)
+        : 0.0;
+  }
 }
 
 class TransferBatchSnapshot {
@@ -292,6 +333,19 @@ class CameraSessionController extends ChangeNotifier {
   DateTime? _batchStartedAt;
   DateTime? _batchEndedAt;
   bool _autoSleepOnClose = true;
+  ImportQualityMode _importQualityMode = ImportQualityMode.original;
+  static const String _importModePrefKey = 'shutterdrop_import_mode_v1';
+
+  ImportQualityMode get importQualityMode => _importQualityMode;
+
+  Future<void> setImportQualityMode(ImportQualityMode mode) async {
+    if (_importQualityMode == mode) return;
+    _importQualityMode = mode;
+    _safeNotify();
+    try {
+      await _native.setStringList(_importModePrefKey, [mode.name]);
+    } catch (_) {}
+  }
   bool _processingQueue = false;
   Future<void> _publishChain = Future<void>.value();
   final Queue<Future<void>> _inFlightPublishes = Queue<Future<void>>();
@@ -306,6 +360,38 @@ class CameraSessionController extends ChangeNotifier {
   bool _disposed = false;
   int _totalTransferredBytes = 0;
   double _currentSpeedBytesPerSec = 0;
+  Map<String, Object?> _devicePlatformInfo = const {};
+  final Set<String> _activeResumablePaths = <String>{};
+  final StreamController<CameraMediaItem> _liveCaptureController =
+      StreamController<CameraMediaItem>.broadcast();
+  final Set<String> _knownUsbHandles = <String>{};
+  bool _usbHandlesSeeded = false;
+  bool _usbPollInFlight = false;
+
+  /// Emits newly captured [CameraMediaItem]s incrementally from PTP `0x4002`
+  /// `ObjectAdded` events or USB handle-diff polling for Live Shoot Review.
+  Stream<CameraMediaItem> get liveCaptureStream =>
+      _liveCaptureController.stream;
+
+  bool get isProcessingTransferQueue => _processingQueue;
+
+  Map<String, Object?> get devicePlatformInfo => _devicePlatformInfo;
+
+  /// True on vivo / iQOO / OPPO / OnePlus / Realme phones where the OS turns
+  /// off USB OTG automatically after 5 minutes idle, so users testing USB-C
+  /// benefit from a calm one-line OTG reminder when no USB camera is enumerated.
+  bool get needsOtgToggleHint {
+    if (_usbCameras.isNotEmpty) return false;
+    final mfg = (_devicePlatformInfo['manufacturer'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    return mfg.contains('vivo') ||
+        mfg.contains('iqoo') ||
+        mfg.contains('oppo') ||
+        mfg.contains('oneplus') ||
+        mfg.contains('realme');
+  }
 
   void _syncKeepScreenOn() {
     if (_disposed) return;
@@ -447,8 +533,19 @@ class CameraSessionController extends ChangeNotifier {
     TransferTaskItem? firstQueued;
     String? failureSummary;
 
+    const estimatedFast2kBytes = 400 * 1024;
     for (final t in liveTasks) {
-      final size = t.item.sizeBytes > 0 ? t.item.sizeBytes : 0;
+      final int size;
+      if (t.isFast2kStill) {
+        // Fast 2K downloads ~350–500 KB embedded previews, not 30 MB RAW files.
+        size = t.status == TransferStatus.completed
+            ? (t.bytesReceived > 0 ? t.bytesReceived : estimatedFast2kBytes)
+            : (t.bytesReceived > estimatedFast2kBytes
+                ? t.bytesReceived
+                : estimatedFast2kBytes);
+      } else {
+        size = t.item.sizeBytes > 0 ? t.item.sizeBytes : 0;
+      }
       totalBytes += size;
       switch (t.status) {
         case TransferStatus.completed:
@@ -642,6 +739,8 @@ class CameraSessionController extends ChangeNotifier {
   int get pickedCount => _allMedia.where(isPicked).length;
 
   bool isTransferred(CameraMediaItem item) => _ledger.contains(item.dedupKey);
+  bool isPreview2kTransferred(CameraMediaItem item) =>
+      _ledger.containsPreview2k(item.dedupKey);
   bool isPicked(CameraMediaItem item) => _ledger.isPicked(item.dedupKey);
 
   void clearStatusError() {
@@ -1154,8 +1253,20 @@ class CameraSessionController extends ChangeNotifier {
     } catch (_) {
       _autoSleepOnClose = true;
     }
+    try {
+      final savedMode = await _native.getStringList(_importModePrefKey);
+      if (savedMode.isNotEmpty && savedMode.first == ImportQualityMode.fast2k.name) {
+        _importQualityMode = ImportQualityMode.fast2k;
+      }
+    } catch (_) {}
     unawaited(_syncAutoSleepNativeConfig());
     unawaited(cleanupOrphanShutterDropTempFiles());
+    unawaited(cleanupStaleResumableParts());
+    try {
+      _devicePlatformInfo = await _native.getDevicePlatformInfo();
+    } catch (_) {
+      _devicePlatformInfo = const {};
+    }
     _nativeSub ??= _native.nativeEvents.listen(_onNativeEvent);
     await refreshUsbCameras();
     _localIpAddress = await _native.getLocalIpAddress();
@@ -1167,13 +1278,18 @@ class CameraSessionController extends ChangeNotifier {
     } else if (event.type == 'usb_transfer_progress') {
       final handleNum = (event.payload['handle'] as num?)?.toInt();
       final bytes = (event.payload['bytesReceived'] as num?)?.toInt();
+      final bps = (event.payload['bytesPerSecond'] as num?)?.toDouble();
       if (handleNum != null && bytes != null) {
         final targetId = PtpEngine.formatHandleId(handleNum);
         for (final t in _tasks) {
           if (t.item.id == targetId &&
               t.status == TransferStatus.downloading) {
             t.bytesReceived = bytes;
-            notifyListeners();
+            if (bps != null && bps > 0) {
+              t.speedBytesPerSec = bps;
+              _currentSpeedBytesPerSec = bps;
+            }
+            _safeNotify();
             break;
           }
         }
@@ -1188,6 +1304,8 @@ class CameraSessionController extends ChangeNotifier {
 
   Future<bool> _attachSession(CameraSession session) async {
     _session = session;
+    _knownUsbHandles.clear();
+    _usbHandlesSeeded = false;
     if (session is PtpCameraSession) {
       session.preferredPartialChunkSize =
           isConnectedWifi5Ghz ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
@@ -1203,7 +1321,7 @@ class CameraSessionController extends ChangeNotifier {
   void _onSessionEvent(CameraSessionEvent event) {
     if (event is MediaAddedEvent) {
       if (event.item != null) {
-        _allMedia = [event.item!, ..._allMedia];
+        _prependUniqueMediaItem(event.item!);
         _tasks.insert(
           0,
           TransferTaskItem(
@@ -1215,12 +1333,102 @@ class CameraSessionController extends ChangeNotifier {
         );
         _totalTransferredBytes += event.item!.sizeBytes;
         unawaited(_ledger.markTransferred(event.item!.dedupKey));
-        notifyListeners();
+        if (!_liveCaptureController.isClosed) {
+          _liveCaptureController.add(event.item!);
+        }
+        _safeNotify();
+      } else if (event.mediaId != null && event.mediaId!.isNotEmpty) {
+        unawaited(_ingestIncrementalMediaAdded(event.mediaId!));
       } else {
         unawaited(reloadMedia());
       }
     } else if (event is DisconnectedEvent) {
       _safeNotify();
+    }
+  }
+
+  void _prependUniqueMediaItem(CameraMediaItem item) {
+    final existingIdx = _allMedia.indexWhere((m) => m.id == item.id);
+    if (existingIdx >= 0) {
+      final updated = List<CameraMediaItem>.from(_allMedia);
+      updated[existingIdx] = item;
+      _allMedia = updated;
+    } else {
+      _allMedia = [item, ..._allMedia];
+    }
+  }
+
+  /// Incrementally fetches a single newly captured object on PTP `0x4002`
+  /// `ObjectAdded` (~20ms) instead of triggering a full multi-hundred-item
+  /// `reloadMedia()` catalog reload.
+  Future<void> _ingestIncrementalMediaAdded(String mediaId) async {
+    final session = _session;
+    if (session == null || !session.isConnected || _disposed) return;
+    if (session is CameraSingleItemFetcher) {
+      try {
+        final item = await (session as CameraSingleItemFetcher)
+            .fetchMediaItem(mediaId);
+        if (item == null || _disposed || !identical(_session, session)) return;
+        _prependUniqueMediaItem(item);
+        if (!_liveCaptureController.isClosed) {
+          _liveCaptureController.add(item);
+        }
+        _safeNotify();
+        return;
+      } catch (_) {
+        // Fall through to gentle catalog reload only if single-item fetch failed.
+      }
+    }
+    if (!_processingQueue) {
+      await reloadMedia();
+    }
+  }
+
+  /// Lightweight USB handle-diff poll called every ~1.5s while the Live Shoot
+  /// Review screen is open on a USB-C connection (avoids cross-body USB
+  /// Interrupt URB quirks and skips polling while batch transfers are active).
+  Future<void> pollUsbLiveCaptures() async {
+    final session = _session;
+    if (session is! NativeUsbCameraSession ||
+        !session.isConnected ||
+        _processingQueue ||
+        _usbPollInFlight ||
+        _disposed) {
+      return;
+    }
+    _usbPollInFlight = true;
+    try {
+      final handles = await session.listObjectHandles();
+      if (_disposed || !identical(_session, session)) return;
+      final formatted = handles.map(PtpEngine.formatHandleId).toList(growable: false);
+      if (!_usbHandlesSeeded) {
+        _usbHandlesSeeded = true;
+        _knownUsbHandles
+          ..addAll(_allMedia.map((m) => m.id))
+          ..addAll(formatted);
+        return;
+      }
+      final newIds = formatted
+          .where((id) => !_knownUsbHandles.contains(id))
+          .toList(growable: false);
+      if (newIds.isEmpty) return;
+      _knownUsbHandles.addAll(newIds);
+      // Only fetch the most recent <=4 handles if a burst happened between polls.
+      final tail = newIds.length > 4 ? newIds.sublist(newIds.length - 4) : newIds;
+      for (final id in tail) {
+        if (_disposed || _processingQueue || !session.isConnected) break;
+        final item = await session.fetchMediaItem(id);
+        if (item != null && !_disposed) {
+          _prependUniqueMediaItem(item);
+          if (!_liveCaptureController.isClosed) {
+            _liveCaptureController.add(item);
+          }
+        }
+      }
+      _safeNotify();
+    } catch (_) {
+    } finally {
+      _usbPollInFlight = false;
     }
   }
 
@@ -3082,6 +3290,8 @@ class CameraSessionController extends ChangeNotifier {
   Future<void> disconnect() async {
     _allMedia = const [];
     _storages = const [];
+    _knownUsbHandles.clear();
+    _usbHandlesSeeded = false;
     _thumbCache.clear();
     _thumbInFlight.clear();
     _thumbFailedIds.clear();
@@ -3220,6 +3430,32 @@ class CameraSessionController extends ChangeNotifier {
         _selectedIds.add(item.id);
       }
     }
+    notifyListeners();
+  }
+
+  /// Toggles selection for a group of item IDs (e.g., all visible photos in a
+  /// single capture day): if every ID in [ids] is already selected, deselects
+  /// all of them; otherwise selects all of them.
+  void toggleSelectionGroup(Iterable<String> ids) {
+    final list = ids.toList(growable: false);
+    if (list.isEmpty) return;
+    final allSelected = list.every(_selectedIds.contains);
+    if (allSelected) {
+      _selectedIds.removeAll(list);
+    } else {
+      _selectedIds.addAll(list);
+    }
+    notifyListeners();
+  }
+
+  /// Atomically replaces the active selection set (used by drag-to-select).
+  void replaceSelection(Set<String> ids) {
+    if (_selectedIds.length == ids.length && _selectedIds.containsAll(ids)) {
+      return;
+    }
+    _selectedIds
+      ..clear()
+      ..addAll(ids);
     notifyListeners();
   }
 
@@ -3492,6 +3728,185 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
+  /// Serially (`concurrency = 1`) renders a batch of still photos with a shared
+  /// film recipe + EXIF frame (+ optional photographer credit), encodes to JPEG,
+  /// stamps APP1 EXIF `DateTimeOriginal`, and publishes to Gallery in
+  /// chronological order. Videos are skipped cleanly and reported in the result.
+  Future<BatchGradedExportResult> exportBatchGradedToGallery({
+    required List<CameraMediaItem> items,
+    required WatermarkStyle style,
+    ColorFilterPreset? filterPreset,
+    double filterIntensity = 1.0,
+    bool crossBrandMatch = true,
+    PhotographerCard? photographerCard,
+    BatchExportQuality quality = BatchExportQuality.fast2k,
+    CancelToken? cancelToken,
+    void Function(int completed, int total, String currentFilename)? onProgress,
+  }) async {
+    final stills = sortItemsForChronologicalImport(
+      items.where((m) => m.mediaKind != MediaKind.video).toList(growable: false),
+      galleryOrder: _allMedia,
+    );
+    final skippedVideos = items.length - stills.length;
+    if (stills.isEmpty) {
+      return BatchGradedExportResult(
+        exportedCount: 0,
+        skippedVideoCount: skippedVideos,
+        failedCount: 0,
+        cancelled: false,
+      );
+    }
+
+    _isSharing = true;
+    notifyListeners();
+    var exported = 0;
+    var failed = 0;
+    var cancelled = false;
+    final maxEdge = quality == BatchExportQuality.hd4k ? 4096 : 2048;
+
+    try {
+      for (var i = 0; i < stills.length; i++) {
+        if (cancelToken?.isCancelled == true || _disposed) {
+          cancelled = true;
+          break;
+        }
+        final item = stills[i];
+        onProgress?.call(i, stills.length, item.filename);
+        try {
+          Uint8List? sourceBytes;
+          CameraExifInfo? exif = item.exif;
+
+          // Honest 4K: for JPEG items fetch original bytes; for RAW items use
+          // embedded high-res preview so 2.4 GHz Wi-Fi stays fast & responsive.
+          final session = _session;
+          if (quality == BatchExportQuality.hd4k &&
+              item.mediaKind == MediaKind.jpeg &&
+              session != null &&
+              session.isConnected) {
+            final builder = BytesBuilder(copy: false);
+            await session.downloadMedia(
+              item.id,
+              cancelToken: cancelToken,
+              onChunk: (chunk) => builder.add(chunk),
+            );
+            final rawJpeg = builder.takeBytes();
+            if (rawJpeg.isNotEmpty) {
+              sourceBytes = rawJpeg;
+              exif = ExifParser.merge(ExifParser.parse(rawJpeg), exif);
+            }
+          }
+
+          if (sourceBytes == null) {
+            final preview = await fetchInstantPreview(item);
+            if (preview == null || preview.jpegBytes.isEmpty) {
+              failed++;
+              continue;
+            }
+            sourceBytes = preview.jpegBytes;
+            exif = ExifParser.merge(preview.exif, exif);
+          }
+
+          if (cancelToken?.isCancelled == true || _disposed) {
+            cancelled = true;
+            break;
+          }
+
+          final rendered = await ExifWatermarkRenderer.renderCompositePng(
+            sourceImageBytes: sourceBytes,
+            style: style,
+            brand: activeBrand,
+            filename: item.filename,
+            exif: exif,
+            filterPreset: filterPreset,
+            filterIntensity: filterIntensity,
+            crossBrandMatch: crossBrandMatch,
+            photographerCard: photographerCard,
+            maxEdge: maxEdge,
+          );
+          final hasFilter = filterPreset != null &&
+              !filterPreset.isIdentity &&
+              filterIntensity > 0.001;
+          final isPlainJpg = style == WatermarkStyle.none && !hasFilter;
+          var outBytes = rendered;
+          var outputIsJpeg = isPlainJpg;
+          if (!isPlainJpg && !kIsWeb) {
+            final encoded = await _native.encodeJpeg(
+              bytes: rendered,
+              maxEdge: maxEdge,
+              quality: 92,
+              skipReencodeMaxBytes: 0,
+              stripGps: false,
+              preserveSafeExif: true,
+            );
+            if (encoded != null && encoded.isNotEmpty) {
+              outBytes = encoded;
+              outputIsJpeg = true;
+            }
+          }
+
+          final baseName = item.filename.contains('.')
+              ? item.filename.substring(0, item.filename.lastIndexOf('.'))
+              : item.filename;
+          final suffix = hasFilter
+              ? '${filterPreset.id}_${style.name}'
+              : (style == WatermarkStyle.none ? '2K' : style.name);
+          final outName = outputIsJpeg
+              ? '${baseName}_$suffix.jpg'
+              : '${baseName}_$suffix.png';
+          final capturedAtMillis = item.captureDate?.millisecondsSinceEpoch;
+          final target = await openDiskStreamTarget(
+            'batch_${item.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}_$outName',
+          );
+          if (target != null) {
+            try {
+              await target.addChunk(outBytes);
+              await target.finish();
+              if (outputIsJpeg) {
+                final captureDate = item.captureDate;
+                await stampJpegExifMetadata(
+                  filePath: target.path,
+                  dateTimeOriginal: captureDate != null
+                      ? _formatExifDateTime(captureDate)
+                      : null,
+                  make: exif?.make ?? activeBrand.englishName,
+                  model: exif?.model ?? cameraModel,
+                );
+              }
+              await publishFileToGallery(
+                filePath: target.path,
+                filename: outName,
+                mimeType: outputIsJpeg ? 'image/jpeg' : 'image/png',
+                capturedAtMillis: capturedAtMillis,
+                deleteSourceOnSuccess: true,
+              );
+            } catch (_) {
+              await target.abort();
+              rethrow;
+            }
+          }
+          exported++;
+        } catch (e) {
+          if (cancelToken?.isCancelled == true) {
+            cancelled = true;
+            break;
+          }
+          failed++;
+          debugPrint('exportBatchGradedToGallery(${item.filename}) failed: $e');
+        }
+      }
+      onProgress?.call(exported + failed, stills.length, '');
+      return BatchGradedExportResult(
+        exportedCount: exported,
+        skippedVideoCount: skippedVideos,
+        failedCount: failed,
+        cancelled: cancelled,
+      );
+    } finally {
+      _isSharing = false;
+      notifyListeners();
+    }
+  }
+
   Future<String> shareCompletedTask(
     TransferTaskItem task, {
     bool preferOriginalRaw = false,
@@ -3520,12 +3935,12 @@ class CameraSessionController extends ChangeNotifier {
     );
   }
 
-  void enqueueSelected() {
+  void enqueueSelected({ImportQualityMode? mode}) {
     final items = _allMedia
         .where((m) => _selectedIds.contains(m.id))
         .toList(growable: false);
     _selectedIds.clear();
-    enqueueItems(items);
+    enqueueItems(items, mode: mode ?? _importQualityMode);
   }
 
   /// Re-sorts all remaining `queued` tasks in oldest-first chronological order
@@ -3585,7 +4000,10 @@ class CameraSessionController extends ChangeNotifier {
       ..addAll(orderedTasks);
   }
 
-  void enqueueItems(List<CameraMediaItem> items) {
+  void enqueueItems(
+    List<CameraMediaItem> items, {
+    ImportQualityMode mode = ImportQualityMode.original,
+  }) {
     if (items.isEmpty) return;
     final orderedItems = sortItemsForChronologicalImport(
       items,
@@ -3607,7 +4025,7 @@ class CameraSessionController extends ChangeNotifier {
                 t.status == TransferStatus.downloading),
       );
       if (!alreadyQueued) {
-        final task = TransferTaskItem(item: item);
+        final task = TransferTaskItem(item: item, importMode: mode);
         _tasks.insert(0, task);
         _batchTasks.add(task);
       }
@@ -3671,20 +4089,30 @@ class CameraSessionController extends ChangeNotifier {
     required TransferTaskItem task,
     String? tempPath,
     DirectGalleryStreamTarget? directTarget,
+    ResumablePartHandle? resumablePart,
     required int? capturedAtMillis,
     required bool isVideo,
+    String? overrideFilename,
+    String? overrideMimeType,
+    bool markAsPreview2k = false,
   }) {
     task.isPublishingToGallery = true;
     if (identical(_activeDownloadTask, task)) {
       _activeDownloadTask = null;
     }
-    final deleteTempAfterSave = isVideo;
+    final deleteTempAfterSave = isVideo || resumablePart != null || markAsPreview2k;
+    final targetFilename = overrideFilename ?? task.item.filename;
+    final targetMimeType = overrideMimeType ?? task.item.mimeType;
     late final Future<void> itemFuture;
     itemFuture = _publishChain = _publishChain.then((_) async {
       try {
         if (task.cancelToken.isCancelled || _disposed) {
           await directTarget?.abort();
-          if (tempPath != null) {
+          if (resumablePart != null) {
+            await deleteResumablePart(resumablePart);
+            _activeResumablePaths.remove(resumablePart.partPath);
+            _activeResumablePaths.remove(resumablePart.metaPath);
+          } else if (tempPath != null) {
             await deleteTempFileSafely(tempPath);
           }
           task.isPublishingToGallery = false;
@@ -3699,24 +4127,41 @@ class CameraSessionController extends ChangeNotifier {
         } else if (tempPath != null) {
           task.savedLocation = await publishFileToGallery(
             filePath: tempPath,
-            filename: task.item.filename,
-            mimeType: task.item.mimeType,
+            filename: targetFilename,
+            mimeType: targetMimeType,
             capturedAtMillis: capturedAtMillis,
             deleteSourceOnSuccess: deleteTempAfterSave,
           );
+          if (resumablePart != null) {
+            await deleteResumableMetaOnly(resumablePart);
+            _activeResumablePaths.remove(resumablePart.partPath);
+            _activeResumablePaths.remove(resumablePart.metaPath);
+          }
           task.localFilePath = deleteTempAfterSave ? null : tempPath;
         }
         task.isPublishingToGallery = false;
         task.status = TransferStatus.completed;
-        _totalTransferredBytes += task.item.sizeBytes;
-        await _ledger.markTransferred(task.item.dedupKey);
+        _totalTransferredBytes +=
+            markAsPreview2k ? task.bytesReceived : task.item.sizeBytes;
+        if (markAsPreview2k) {
+          await _ledger.markPreview2kTransferred(task.item.dedupKey);
+        } else {
+          await _ledger.markTransferred(task.item.dedupKey);
+        }
       } catch (e, st) {
         debugPrint(
           'CameraSessionController._publish(${task.item.filename}) failed: $e\n$st',
         );
         await directTarget?.abort();
+        if (resumablePart != null) {
+          _activeResumablePaths.remove(resumablePart.partPath);
+          _activeResumablePaths.remove(resumablePart.metaPath);
+        }
         task.isPublishingToGallery = false;
         if (task.cancelToken.isCancelled) {
+          if (resumablePart != null) {
+            await deleteResumablePart(resumablePart);
+          }
           task.status = TransferStatus.cancelled;
         } else {
           task.status = TransferStatus.failed;
@@ -3821,78 +4266,309 @@ class CameraSessionController extends ChangeNotifier {
       }
       final isVideo = task.item.mediaKind == MediaKind.video;
 
+      // Fast 2K Preview Import mode for still images (JPEG / RAW).
+      // Videos honestly fall through to the full-file original transfer path.
+      if (task.importMode == ImportQualityMode.fast2k && !isVideo) {
+        final sw = Stopwatch()..start();
+        final rawPreview = await session.getLargePreview(task.item.id);
+        if (task.cancelToken.isCancelled) {
+          task.status = TransferStatus.cancelled;
+          _safeNotify();
+          return;
+        }
+        Uint8List? outJpeg;
+        if (rawPreview != null && rawPreview.isNotEmpty) {
+          final extracted = RawPreviewExtractor.extract(
+            rawPreview,
+            filename: task.item.filename,
+          );
+          final candidate = extracted?.jpegBytes ?? rawPreview;
+          final isSim = session.connectionKind == CameraConnectionKind.simulator;
+          if (isSim || RawPreviewExtractor.meetsFast2kPreviewQuality(candidate)) {
+            outJpeg = candidate;
+          }
+        }
+
+        // Guard against 160x120 (~12 KB) fallback thumbnails: for JPEGs <= 20 MB
+        // fetch original and downscale cleanly to 2048px; for RAWs refuse to
+        // write a blurry postage stamp and ask the user to switch to original.
+        if (outJpeg == null) {
+          if (task.item.mediaKind == MediaKind.jpeg &&
+              task.item.sizeBytes <= 20 * 1024 * 1024) {
+            final builder = BytesBuilder(copy: false);
+            await session.downloadMedia(
+              task.item.id,
+              cancelToken: task.cancelToken,
+              onChunk: (chunk) => builder.add(chunk),
+            );
+            final fullBytes = builder.takeBytes();
+            if (fullBytes.isEmpty) {
+              throw StateError('无法读取原图用于 2K 导出');
+            }
+            if (!kIsWeb) {
+              final encoded = await _native.encodeJpeg(
+                bytes: fullBytes,
+                maxEdge: 2048,
+                quality: 88,
+                skipReencodeMaxBytes: 0,
+                stripGps: false,
+                preserveSafeExif: true,
+              );
+              outJpeg = (encoded != null && encoded.isNotEmpty)
+                  ? encoded
+                  : fullBytes;
+            } else {
+              outJpeg = fullBytes;
+            }
+          } else {
+            throw StateError('机身未提供高清 2K 预览，请改用「原片」导入');
+          }
+        }
+
+        final elapsed = sw.elapsedMicroseconds / 1e6;
+        final stem = task.item.filename.contains('.')
+            ? task.item.filename.substring(0, task.item.filename.lastIndexOf('.'))
+            : task.item.filename;
+        final outName = '${stem}_2K.jpg';
+        trackedBytes = outJpeg.length;
+        task.bytesReceived = outJpeg.length;
+        task.speedBytesPerSec = elapsed > 0 ? outJpeg.length / elapsed : 0.0;
+        _currentSpeedBytesPerSec = task.speedBytesPerSec;
+
+        final diskTarget = await openDiskStreamTarget(
+          '${task.item.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}_$outName',
+        );
+        if (diskTarget != null) {
+          try {
+            await diskTarget.addChunk(outJpeg);
+            await diskTarget.finish();
+            final captureDate = capturedAtMillis != null
+                ? DateTime.fromMillisecondsSinceEpoch(capturedAtMillis)
+                : task.item.captureDate;
+            final exifDate =
+                captureDate != null ? _formatExifDateTime(captureDate) : null;
+            await stampJpegExifMetadata(
+              filePath: diskTarget.path,
+              dateTimeOriginal: exifDate,
+              make: task.item.exif?.make ?? activeBrand.englishName,
+              model: task.item.exif?.model ?? cameraModel,
+            );
+          } catch (_) {
+            await diskTarget.abort();
+            rethrow;
+          }
+          _enqueueBackgroundPublish(
+            task: task,
+            tempPath: diskTarget.path,
+            capturedAtMillis: capturedAtMillis,
+            isVideo: false,
+            overrideFilename: outName,
+            overrideMimeType: 'image/jpeg',
+            markAsPreview2k: true,
+          );
+          return;
+        }
+        task.savedLocation = '极速 2K 已校验 (${(outJpeg.length / 1024).toStringAsFixed(0)} KB)';
+        task.status = TransferStatus.completed;
+        _totalTransferredBytes += outJpeg.length;
+        await _ledger.markPreview2kTransferred(task.item.dedupKey);
+        _safeNotify();
+        return;
+      }
+
+      final expectedSize = task.item.sizeBytes;
+      const resumableThresholdBytes = 16 * 1024 * 1024;
+      final isResumableCandidate = expectedSize > 0 &&
+          (isVideo || expectedSize >= resumableThresholdBytes) &&
+          session.capabilities.supportsResumableDownload;
+      final captureTimestampSec =
+          capturedAtMillis != null ? (capturedAtMillis ~/ 1000) : null;
+
+      Future<bool> hasSpaceForResumablePart() async {
+        final avail = await getAvailableStorageBytes();
+        if (avail == null) return true;
+        return avail >= expectedSize * 2 + 256 * 1024 * 1024;
+      }
+
       if (session is NativeUsbCameraSession) {
-        final targetPath = await resolveTempFilePath(uniqueTempName);
+        ResumablePartHandle? resumablePart;
+        if (isResumableCandidate && await hasSpaceForResumablePart()) {
+          resumablePart = await prepareResumablePart(
+            storageId: task.item.storageId,
+            mediaId: task.item.id,
+            filename: task.item.filename,
+            expectedSize: expectedSize,
+            captureTimestampSec: captureTimestampSec,
+          );
+        } else if (expectedSize > 0) {
+          final avail = await getAvailableStorageBytes();
+          if (avail != null && avail < expectedSize + 64 * 1024 * 1024) {
+            final needMb = ((expectedSize + 64 * 1024 * 1024) / (1024 * 1024)).ceil();
+            final availMb = (avail / (1024 * 1024)).floor();
+            throw StateError(
+              '手机剩余存储空间不足（需约 $needMb MB，仅剩 $availMb MB），请清理空间后再导入',
+            );
+          }
+        }
+        final targetPath =
+            resumablePart?.partPath ?? await resolveTempFilePath(uniqueTempName);
         if (targetPath == null) {
           throw StateError('无法分配本地临时文件');
         }
+        final startOffset = resumablePart?.resumeOffset ?? 0;
+        if (resumablePart != null) {
+          _activeResumablePaths.add(resumablePart.partPath);
+          _activeResumablePaths.add(resumablePart.metaPath);
+        }
+        if (startOffset > 0) {
+          task.resumedFromPartial = true;
+          task.bytesReceived = startOffset;
+          trackedBytes = startOffset;
+          _safeNotify();
+        }
         final sw = Stopwatch()..start();
-        final ok = await session.downloadDirectlyToFile(
-          mediaId: task.item.id,
-          targetPath: targetPath,
-        );
-        if (!ok) {
-          throw StateError('USB 读取原文件失败');
+        try {
+          final ok = await session.downloadDirectlyToFile(
+            mediaId: task.item.id,
+            targetPath: targetPath,
+            startOffset: startOffset,
+            totalSize: expectedSize > 0 ? expectedSize : null,
+            append: startOffset > 0,
+            cancelToken: task.cancelToken,
+          );
+          if (!ok) {
+            throw StateError('USB 读取原文件失败');
+          }
+          final actualSize = await getLocalFileSize(targetPath);
+          if (expectedSize > 0 &&
+              actualSize != null &&
+              actualSize < expectedSize) {
+            throw StateError(
+              'USB 文件传输不完整 ($actualSize/$expectedSize B)',
+            );
+          }
+        } catch (e) {
+          if (resumablePart != null) {
+            _activeResumablePaths.remove(resumablePart.partPath);
+            _activeResumablePaths.remove(resumablePart.metaPath);
+            if (task.cancelToken.isCancelled) {
+              await deleteResumablePart(resumablePart);
+            } else {
+              final savedPartBytes =
+                  await getLocalFileSize(resumablePart.partPath) ?? 0;
+              task.resumableBytes = savedPartBytes;
+              if (savedPartBytes > trackedBytes) {
+                trackedBytes = savedPartBytes;
+                task.bytesReceived = savedPartBytes;
+              }
+            }
+          } else if (task.cancelToken.isCancelled) {
+            await deleteTempFileSafely(targetPath);
+          }
+          rethrow;
         }
         final elapsed = sw.elapsedMicroseconds / 1e6;
-        trackedBytes = task.item.sizeBytes;
-        task.bytesReceived = task.item.sizeBytes;
-        task.speedBytesPerSec =
-            elapsed > 0 ? task.item.sizeBytes / elapsed : 0.0;
+        final deltaBytes =
+            (expectedSize - startOffset).clamp(0, expectedSize);
+        trackedBytes = expectedSize;
+        task.bytesReceived = expectedSize;
+        task.speedBytesPerSec = elapsed > 0 ? deltaBytes / elapsed : 0.0;
         _enqueueBackgroundPublish(
           task: task,
           tempPath: targetPath,
+          resumablePart: resumablePart,
           capturedAtMillis: capturedAtMillis,
           isVideo: isVideo,
         );
         return;
       } else {
-        // For videos on Android Q+, stream directly into an IS_PENDING=1
-        // MediaStore fd so multi-hundred-MB .MOV/.MP4 files skip the cacheDir
-        // copy entirely. RAWs keep a bounded cache copy (capped at 256 MB) so
-        // immediate "分享原格式 RAW" in TransferSheet still works seamlessly.
+        ResumablePartHandle? resumablePart;
+        if (isResumableCandidate &&
+            session is CameraResumableDownloader &&
+            await hasSpaceForResumablePart()) {
+          resumablePart = await prepareResumablePart(
+            storageId: task.item.storageId,
+            mediaId: task.item.id,
+            filename: task.item.filename,
+            expectedSize: expectedSize,
+            captureTimestampSec: captureTimestampSec,
+          );
+        }
+
+        // Prefer isolated `.part` resumable downloads when storage has headroom
+        // (`>= 2*size + 256MB`). If storage is tight on Android Q+ video, fall
+        // back to zero-copy `IS_PENDING=1` MediaStore direct streaming.
         DirectGalleryStreamTarget? directTarget;
-        if (isVideo) {
+        if (resumablePart == null && isVideo) {
           directTarget = await openDirectGalleryStreamTarget(
             filename: task.item.filename,
             mimeType: task.item.mimeType,
             capturedAtMillis: capturedAtMillis,
           );
         }
-        final diskTarget = directTarget == null
-            ? await openDiskStreamTarget(uniqueTempName)
-            : null;
-        var receivedBytes = 0;
+        StreamedDiskTarget? diskTarget;
+        if (resumablePart != null) {
+          _activeResumablePaths.add(resumablePart.partPath);
+          _activeResumablePaths.add(resumablePart.metaPath);
+          diskTarget = await openResumableDiskStreamTarget(resumablePart);
+        } else if (directTarget == null) {
+          diskTarget = await openDiskStreamTarget(uniqueTempName);
+        }
+
+        final startOffset = diskTarget?.initialOffset ?? 0;
+        var receivedBytes = startOffset;
+        trackedBytes = startOffset;
+        if (startOffset > 0) {
+          task.resumedFromPartial = true;
+          task.bytesReceived = startOffset;
+          _safeNotify();
+        }
         final progressThrottleSw = Stopwatch()..start();
         var lastNotifyMs = -1000;
         try {
-          await session.downloadMedia(
-            task.item.id,
-            cancelToken: task.cancelToken,
-            onChunk: (chunk) async {
-              receivedBytes += chunk.length;
-              trackedBytes = receivedBytes;
-              if (directTarget != null) {
-                await directTarget.addChunk(chunk);
-              } else if (diskTarget != null) {
-                await diskTarget.addChunk(chunk);
-              }
-            },
-            onProgress: (p) {
-              trackedBytes =
-                  p.bytesReceived > trackedBytes ? p.bytesReceived : trackedBytes;
-              task.bytesReceived = p.bytesReceived;
-              task.speedBytesPerSec = p.bytesPerSecond;
-              _currentSpeedBytesPerSec = p.bytesPerSecond;
-              final nowMs = progressThrottleSw.elapsedMilliseconds;
-              final reachedEnd =
-                  p.totalBytes > 0 && p.bytesReceived >= p.totalBytes;
-              if (reachedEnd || nowMs - lastNotifyMs >= 160) {
-                lastNotifyMs = nowMs;
-                _safeNotify();
-              }
-            },
-          );
+          Future<void> handleChunk(Uint8List chunk) async {
+            receivedBytes += chunk.length;
+            trackedBytes = receivedBytes;
+            if (directTarget != null) {
+              await directTarget.addChunk(chunk);
+            } else if (diskTarget != null) {
+              await diskTarget.addChunk(chunk);
+            }
+          }
+
+          void handleProgress(TransferProgress p) {
+            trackedBytes =
+                p.bytesReceived > trackedBytes ? p.bytesReceived : trackedBytes;
+            task.bytesReceived = p.bytesReceived;
+            task.speedBytesPerSec = p.bytesPerSecond;
+            _currentSpeedBytesPerSec = p.bytesPerSecond;
+            final nowMs = progressThrottleSw.elapsedMilliseconds;
+            final reachedEnd =
+                p.totalBytes > 0 && p.bytesReceived >= p.totalBytes;
+            if (reachedEnd || nowMs - lastNotifyMs >= 160) {
+              lastNotifyMs = nowMs;
+              _safeNotify();
+            }
+          }
+
+          if (startOffset > 0 && session is CameraResumableDownloader) {
+            await (session as CameraResumableDownloader)
+                .downloadMediaFromOffset(
+              task.item.id,
+              startOffset: startOffset,
+              expectedSize: expectedSize,
+              cancelToken: task.cancelToken,
+              onChunk: handleChunk,
+              onProgress: handleProgress,
+            );
+          } else {
+            await session.downloadMedia(
+              task.item.id,
+              cancelToken: task.cancelToken,
+              onChunk: handleChunk,
+              onProgress: handleProgress,
+            );
+          }
           task.bytesReceived = receivedBytes;
           if (directTarget != null) {
             await directTarget.finish();
@@ -3905,9 +4581,18 @@ class CameraSessionController extends ChangeNotifier {
             return;
           } else if (diskTarget != null) {
             await diskTarget.finish();
+            if (resumablePart != null && expectedSize > 0) {
+              final actualSize = await getLocalFileSize(diskTarget.path);
+              if (actualSize != null && actualSize < expectedSize) {
+                throw StateError(
+                  '文件传输不完整 ($actualSize/$expectedSize B)',
+                );
+              }
+            }
             _enqueueBackgroundPublish(
               task: task,
               tempPath: diskTarget.path,
+              resumablePart: resumablePart,
               capturedAtMillis: capturedAtMillis,
               isVideo: isVideo,
             );
@@ -3917,7 +4602,28 @@ class CameraSessionController extends ChangeNotifier {
           }
         } catch (e) {
           await directTarget?.abort();
-          await diskTarget?.abort();
+          if (resumablePart != null && diskTarget != null) {
+            _activeResumablePaths.remove(resumablePart.partPath);
+            _activeResumablePaths.remove(resumablePart.metaPath);
+            if (task.cancelToken.isCancelled) {
+              await diskTarget.abort();
+              await deleteResumablePart(resumablePart);
+            } else {
+              await diskTarget.pausePreservePartial();
+              final savedPartBytes =
+                  await getLocalFileSize(resumablePart.partPath) ?? receivedBytes;
+              task.resumableBytes = savedPartBytes;
+            }
+          } else {
+            await diskTarget?.abort();
+            if (resumablePart != null) {
+              _activeResumablePaths.remove(resumablePart.partPath);
+              _activeResumablePaths.remove(resumablePart.metaPath);
+              if (task.cancelToken.isCancelled) {
+                await deleteResumablePart(resumablePart);
+              }
+            }
+          }
           rethrow;
         }
       }
@@ -3948,6 +4654,10 @@ class CameraSessionController extends ChangeNotifier {
 
   void cancelTask(TransferTaskItem task) {
     task.cancelToken.cancel();
+    if (_session is NativeUsbCameraSession &&
+        task.status == TransferStatus.downloading) {
+      unawaited(_native.usbCancelTransfer());
+    }
     if (task.status == TransferStatus.queued) {
       task.status = TransferStatus.cancelled;
       notifyListeners();
@@ -3958,15 +4668,22 @@ class CameraSessionController extends ChangeNotifier {
 
   void cancelActiveTransfers() {
     var changed = false;
+    var hasActiveDownload = false;
     for (final t in _tasks) {
       if (t.status == TransferStatus.queued ||
           t.status == TransferStatus.downloading) {
+        if (t.status == TransferStatus.downloading) {
+          hasActiveDownload = true;
+        }
         t.cancelToken.cancel();
         if (t.status == TransferStatus.queued) {
           t.status = TransferStatus.cancelled;
         }
         changed = true;
       }
+    }
+    if (hasActiveDownload && _session is NativeUsbCameraSession) {
+      unawaited(_native.usbCancelTransfer());
     }
     if (changed) {
       _currentSpeedBytesPerSec = 0;
@@ -3979,6 +4696,9 @@ class CameraSessionController extends ChangeNotifier {
         .where((t) => t.status == TransferStatus.failed)
         .toList(growable: false);
     if (failed.isEmpty) return;
+    final modeById = <String, ImportQualityMode>{
+      for (final t in failed) t.item.id: t.importMode,
+    };
     final retryItems = sortItemsForChronologicalImport(
       failed.map((t) => t.item).toList(growable: false),
       galleryOrder: _allMedia,
@@ -3994,7 +4714,10 @@ class CameraSessionController extends ChangeNotifier {
     }
     _batchEndedAt = null;
     for (final item in retryItems) {
-      final task = TransferTaskItem(item: item);
+      final task = TransferTaskItem(
+        item: item,
+        importMode: modeById[item.id] ?? ImportQualityMode.original,
+      );
       _tasks.insert(0, task);
       _batchTasks.add(task);
     }
@@ -4008,7 +4731,14 @@ class CameraSessionController extends ChangeNotifier {
   void retryTask(TransferTaskItem task) {
     _tasks.remove(task);
     _batchTasks.remove(task);
-    enqueueItems([task.item]);
+    enqueueItems([task.item], mode: task.importMode);
+  }
+
+  static String _formatExifDateTime(DateTime dt) {
+    final l = dt.toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${l.year.toString().padLeft(4, '0')}:${two(l.month)}:${two(l.day)} '
+        '${two(l.hour)}:${two(l.minute)}:${two(l.second)}';
   }
 
   void clearCompletedTasks() {
@@ -4038,6 +4768,7 @@ class CameraSessionController extends ChangeNotifier {
     }
     _nativeSub?.cancel();
     _sessionSub?.cancel();
+    unawaited(_liveCaptureController.close());
     unawaited(disconnect());
     super.dispose();
   }
