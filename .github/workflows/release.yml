@@ -126,19 +126,54 @@ jobs:
           flutter test
 
       - name: Build production arm64-v8a Release APK
+        shell: bash
         run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          cat > "$HOME/.gradle/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+HeapDumpOnOutOfMemoryError
+          kotlin.daemon.jvmargs=-Xmx2g
+          EOF
           cd app
-          flutter build apk \
+          if ! flutter build apk \
             --release \
             --target-platform android-arm64 \
             --split-debug-info=build/app/outputs/symbols-prod \
             --obfuscate \
-            --dart-define=ENABLE_DEMO_SIM=false
+            --dart-define=ENABLE_DEMO_SIM=false 2>&1 | tee /tmp/gradle_build.log; then
+            MSG="$(python3 - /tmp/gradle_build.log <<'PY'
+          import re, sys
+          with open(sys.argv[1], 'r', encoding='utf-8', errors='replace') as f:
+              lines = f.readlines()
+          pat = re.compile(r'password|keystore|alias|secret|token', re.IGNORECASE)
+          safe = [l.rstrip('\r\n') for l in lines if not pat.search(l)][-35:]
+          text = '\n'.join(safe)
+          print(text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'), end='')
+          PY
+          )"
+            echo "::error title=Gradle step failed (Build production arm64-v8a Release APK)::${MSG}"
+            exit 1
+          fi
 
       - name: Run Android native unit tests
+        shell: bash
         run: |
+          set -euo pipefail
           cd app/android
-          ./gradlew :shutterdrop_native:testDebugUnitTest
+          if ! ./gradlew :shutterdrop_native:testDebugUnitTest --stacktrace 2>&1 | tee /tmp/gradle_test.log; then
+            MSG="$(python3 - /tmp/gradle_test.log <<'PY'
+          import re, sys
+          with open(sys.argv[1], 'r', encoding='utf-8', errors='replace') as f:
+              lines = f.readlines()
+          pat = re.compile(r'password|keystore|alias|secret|token', re.IGNORECASE)
+          safe = [l.rstrip('\r\n') for l in lines if not pat.search(l)][-35:]
+          text = '\n'.join(safe)
+          print(text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'), end='')
+          PY
+          )"
+            echo "::error title=Gradle step failed (Run Android native unit tests)::${MSG}"
+            exit 1
+          fi
 
       - name: Audit built APK
         run: |
