@@ -63,6 +63,7 @@ abstract final class PtpResponseCodes {
   static const int deviceBusy = 0x2019;
   static const int invalidParameter = 0x201D;
   static const int sessionAlreadyOpen = 0x201E;
+  static const int transactionCancelled = 0x201F;
 
   static String nameOf(int code) {
     return switch (code) {
@@ -79,6 +80,7 @@ abstract final class PtpResponseCodes {
       deviceBusy => 'DeviceBusy',
       invalidParameter => 'InvalidParameter',
       sessionAlreadyOpen => 'SessionAlreadyOpen',
+      transactionCancelled => 'TransactionCancelled',
       _ => '0x${code.toRadixString(16).padLeft(4, '0').toUpperCase()}',
     };
   }

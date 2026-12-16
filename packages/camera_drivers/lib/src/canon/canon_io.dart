@@ -48,6 +48,7 @@ Future<CanonCcapiSession> connectCanonCcapiWifi({
   final session = CanonCcapiSession(
     baseUri: Uri.parse('http://$host:$port/'),
     requestHandler: ioHttpRequestHandler,
+    streamRequestHandler: ioHttpStreamRequestHandler,
     connectionKind: CameraConnectionKind.wifiHttp,
   );
   await session.connect();

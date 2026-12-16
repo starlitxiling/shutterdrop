@@ -65,6 +65,15 @@ class ResumablePartHandle {
   final int resumeOffset;
 }
 
+/// Computes a safe page-aligned resume offset by rewinding 64 KiB from the
+/// on-disk partial length so torn tail sectors never corrupt `.MOV` `mdat` boxes.
+int computeSafeResumeOffset(int existingBytes, int expectedSize) {
+  if (existingBytes <= 65536 || expectedSize <= 0) return 0;
+  final clamped = existingBytes > expectedSize ? expectedSize : existingBytes;
+  if (clamped <= 65536) return 0;
+  return (clamped - 65536) & ~4095;
+}
+
 class DirectGalleryStreamTarget {
   DirectGalleryStreamTarget({
     required this.uri,
@@ -136,6 +145,12 @@ Future<bool> stampJpegExifMetadata({
   String? dateTimeOriginal,
   String? make,
   String? model,
+  String? lensModel,
+  String? focalLength,
+  String? aperture,
+  String? shutterSpeed,
+  int? iso,
+  bool stripGps = false,
 }) async =>
     false;
 
@@ -174,6 +189,7 @@ Future<String> publishFileToGallery({
   required String mimeType,
   int? capturedAtMillis,
   bool deleteSourceOnSuccess = false,
+  bool deleteSourceOnFailure = true,
 }) async =>
     '内存校验通过';
 
@@ -183,5 +199,12 @@ Future<String> saveAndShareMediaBytes({
   required String mimeType,
   String? shareText,
 }) async {
+  if (bytes.isEmpty) {
+    throw ArgumentError.value(
+      bytes,
+      'bytes',
+      'Cannot save or share empty (0 B) media bytes for $filename',
+    );
+  }
   return '已生成 ${(bytes.length / 1024).toStringAsFixed(0)} KB 水印成片 ($filename)';
 }

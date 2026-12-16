@@ -844,6 +844,26 @@ LUT_1D_SIZE 3
       expect(transport.getObjectInfoCalls, 10);
     });
 
+    test('listMediaPage skips 0x3001 association folder handles without returning short pages or shifting offsets', () async {
+      final transport = _FakePropListFallbackTransport(
+        mode: 'large_card',
+        handleCount: 160,
+        associationHandles: const {0x0001009E, 0x00010095, 0x00010085},
+      );
+      final engine = PtpEngine(transport);
+      await engine.connectAndOpenSession();
+
+      final page1 = await engine.listMediaPage(offset: 0, limit: 15);
+      final page2 = await engine.listMediaPage(offset: 15, limit: 15);
+      expect(page1.length, 15);
+      expect(page2.length, 15);
+      expect(
+        page1.map((m) => m.id).toSet().intersection(page2.map((m) => m.id).toSet()),
+        isEmpty,
+      );
+      expect(transport.getObjectHandlesCalls, 1);
+    });
+
     test('BuiltInFilterPresets ships 45 unique presets across expanded categories', () {
       expect(BuiltInFilterPresets.all.length, 45);
       final ids = BuiltInFilterPresets.all.map((p) => p.id).toSet();
@@ -1735,6 +1755,112 @@ LUT_1D_SIZE 3
       expect(exif.iso, 125);
     });
   });
+
+  group('PTP/IP cancel wake-up & 0x9805 bulk prop list tail pagination', () {
+    test('PtpIpTransport.sendCommandStreaming wakes immediately on cancelToken during stalled read', () async {
+      final server = await ServerSocket.bind('127.0.0.1', 0);
+      final cancelSeen = Completer<int>();
+      final sockets = <Socket>[];
+      server.listen((sock) {
+        sockets.add(sock);
+        final decoder = PtpIpFrameDecoder();
+        sock.listen((chunk) {
+          decoder.addChunk(chunk);
+          for (final pkt in decoder.drainPackets()) {
+            if (pkt is InitCommandRequestPacket) {
+              sock.add(
+                InitCommandAckPacket(
+                  connectionNumber: 1,
+                  cameraGuid: Uint8List(16),
+                  cameraName: 'StallCam',
+                ).encode(),
+              );
+            } else if (pkt is InitEventRequestPacket) {
+              sock.add(const InitEventAckPacket().encode());
+            } else if (pkt is CmdRequestPacket) {
+              // Intentionally stall: send nothing until CancelTransaction arrives!
+            } else if (pkt is CancelTransactionPacket) {
+              if (!cancelSeen.isCompleted) {
+                cancelSeen.complete(pkt.transactionId);
+              }
+              sock.add(
+                CmdResponsePacket(
+                  responseCode: PtpResponseCodes.transactionCancelled,
+                  transactionId: pkt.transactionId,
+                ).encode(),
+              );
+            }
+          }
+        });
+      });
+
+      final transport = PtpIpTransport(
+        host: '127.0.0.1',
+        port: server.port,
+      );
+      try {
+        await transport.connect();
+        final token = CancelToken();
+        final sw = Stopwatch()..start();
+        Timer(const Duration(milliseconds: 80), token.cancel);
+
+        await expectLater(
+          transport.sendCommandStreaming(
+            PtpOpcodes.getObject,
+            params: [0x00010001],
+            onDataChunk: (_, __) {},
+            cancelToken: token,
+            timeout: const Duration(seconds: 60),
+          ),
+          throwsA(isA<PtpException>()),
+        );
+        sw.stop();
+        // Must wake in well under 2 seconds rather than blocking for 60s timeout.
+        expect(sw.elapsedMilliseconds, lessThan(2000));
+        expect(
+          await cancelSeen.future.timeout(const Duration(seconds: 1)),
+          greaterThan(0),
+        );
+      } finally {
+        await transport.disconnect();
+        for (final s in sockets) {
+          s.destroy();
+        }
+        await server.close();
+      }
+    });
+
+    test('PtpEngine.listMediaPage does not fall through to GetObjectInfo on empty 0x9805 tail page and refreshes on offset 0', () async {
+      // 1 photo + 2 association handles = 3 handles total (<= 150)
+      final transport = _FakePropListFallbackTransport(
+        mode: 'nikon_z5_unlisted_proplist',
+        handleCount: 3,
+        associationHandles: const {0x00010002, 0x00010003},
+      );
+      final engine = PtpEngine(transport);
+      await engine.openSession();
+
+      // Page 0: returns 1 photo from 0x9805 without GetObjectInfo
+      final page0 = await engine.listMediaPage(offset: 0, limit: 36);
+      expect(page0.length, 1);
+      expect(page0.first.filename, 'DSC_2875.JPG');
+      expect(transport.propListCalls, 1);
+      expect(transport.getObjectInfoCalls, 0);
+
+      // Tail page (offset=1 < handles.length=3): 0x9805 returns [] and MUST NOT
+      // fall through into per-handle GetObjectInfo loop!
+      final page1 = await engine.listMediaPage(offset: 1, limit: 36);
+      expect(page1, isEmpty);
+      expect(transport.propListCalls, 1);
+      expect(transport.getObjectInfoCalls, 0);
+
+      // Manual reload (offset=0): must forceRefresh 0x9805 cache!
+      final refreshed = await engine.listMediaPage(offset: 0, limit: 36);
+      expect(refreshed.length, 1);
+      expect(transport.propListCalls, 2);
+      expect(transport.getObjectInfoCalls, 0);
+    });
+  });
 }
 
 /// Appends an embedded thumbnail JPEG (`0xFF 0xD8 ... 0xFF 0xD9`) inside the
@@ -2131,12 +2257,18 @@ Uint8List _buildOlympusOrf({
 }
 
 class _FakePropListFallbackTransport implements PtpTransport {
-  _FakePropListFallbackTransport({required this.mode, this.handleCount = 1});
+  _FakePropListFallbackTransport({
+    required this.mode,
+    this.handleCount = 1,
+    this.associationHandles = const <int>{},
+  });
 
   final String mode;
   final int handleCount;
+  final Set<int> associationHandles;
   bool _connected = false;
   int getObjectInfoCalls = 0;
+  int getObjectHandlesCalls = 0;
   int propListCalls = 0;
 
   @override
@@ -2226,6 +2358,7 @@ class _FakePropListFallbackTransport implements PtpTransport {
           data: w.toBytes(),
         );
       case PtpOpcodes.getObjectHandles:
+        getObjectHandlesCalls++;
         final w = PtpWriter()
           ..writeUint32Array([
             for (var i = 0; i < handleCount; i++) 0x00010001 + i,
@@ -2296,11 +2429,16 @@ class _FakePropListFallbackTransport implements PtpTransport {
         );
       case PtpOpcodes.getObjectInfo:
         getObjectInfoCalls++;
+        final reqHandle = params.isNotEmpty ? params.first : 0x00010001;
+        final isAssoc = associationHandles.contains(reqHandle);
+        final seqNum = (reqHandle - 0x00010000).clamp(1, 9999);
         final w = PtpWriter()
           ..writeUint32(CameraProtocolConstants.slot1StorageId)
-          ..writeUint16(PtpObjectFormats.tiffEp)
+          ..writeUint16(
+            isAssoc ? PtpObjectFormats.association : PtpObjectFormats.tiffEp,
+          )
           ..writeUint16(0)
-          ..writeUint32(31457280)
+          ..writeUint32(isAssoc ? 0 : 31457280)
           ..writeUint16(PtpObjectFormats.jpeg)
           ..writeUint32(0)
           ..writeUint32(160)
@@ -2309,10 +2447,14 @@ class _FakePropListFallbackTransport implements PtpTransport {
           ..writeUint32(4016)
           ..writeUint32(24)
           ..writeUint32(0)
-          ..writeUint16(0)
+          ..writeUint16(isAssoc ? 1 : 0)
           ..writeUint32(0)
           ..writeUint32(0)
-          ..writePtpString('DSC_0001.NEF')
+          ..writePtpString(
+            isAssoc
+                ? '100NCZ_5'
+                : 'DSC_${seqNum.toString().padLeft(4, '0')}.NEF',
+          )
           ..writePtpString('20261205T102600')
           ..writePtpString('')
           ..writePtpString('');

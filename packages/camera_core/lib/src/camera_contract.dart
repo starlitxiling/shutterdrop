@@ -461,6 +461,10 @@ class CancelToken {
     }
     _listeners.add(listener);
   }
+
+  void removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
 }
 
 /// Brand-agnostic camera session implemented by USB, PTP/IP, CCAPI, Sony HTTP,

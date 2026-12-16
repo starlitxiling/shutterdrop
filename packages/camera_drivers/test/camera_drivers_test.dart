@@ -823,6 +823,302 @@ void main() {
       expect(transport.getObjectCalls, 0);
       await session.disconnect();
     });
+
+    test('downloadMediaFromOffset rejects unresolved 0xFFFFFFFF sentinel and downloadMedia falls back to GetObject', () async {
+      final videoPayload = Uint8List.fromList(
+        List<int>.generate(32 * 1024, (i) => (i * 11 + 5) & 0xFF),
+      );
+      final transport = _RejectGetObjectTransport(
+        videoPayload,
+        reportedSize32: 0xFFFFFFFF,
+        advertisePartial64: true,
+        allowGetObject: true,
+      );
+      final engine = PtpEngine(transport);
+      final session = PtpCameraSession(
+        engine: engine,
+        brand: CameraBrand.nikon,
+        connectionKind: CameraConnectionKind.wifiPtpIp,
+        capabilities: const CameraCapabilities(supportsResumableDownload: true),
+      );
+      await session.connect();
+      final media = await session.listMedia();
+      expect(media.first.sizeBytes, 0xFFFFFFFF);
+
+      // Resuming from mid-file offset against unresolved 0xFFFFFFFF must fail loudly
+      await expectLater(
+        session.downloadMediaFromOffset(
+          media.first.id,
+          startOffset: 4096,
+          expectedSize: 0xFFFFFFFF,
+          onChunk: (_) {},
+        ),
+        throwsA(isA<PtpException>()),
+      );
+      expect(transport.getPartialCalls, 0);
+
+      // Full download with unresolved 0xFFFFFFFF must bypass bounded GetPartialObject
+      // (even when 64-bit partial is advertised) and stream via GetObject instead.
+      final out = BytesBuilder(copy: false);
+      await session.downloadMedia(
+        media.first.id,
+        onChunk: (c) => out.add(c),
+      );
+      expect(out.takeBytes(), videoPayload);
+      expect(transport.getPartialCalls, 0);
+      expect(transport.getObjectCalls, 1);
+      await session.disconnect();
+    });
+  });
+
+  group('Streaming HTTP/CCAPI downloads & official Canon EOS CCAPI protocol', () {
+    test('ioHttpStreamRequestHandler streams chunks incrementally and aborts promptly on cancelToken', () async {
+      final releaseSecondChunk = Completer<void>();
+      final firstChunkReceived = Completer<void>();
+      final chunkA = Uint8List.fromList(List<int>.filled(16 * 1024, 0x41));
+      final chunkB = Uint8List.fromList(List<int>.filled(16 * 1024, 0x42));
+
+      final server = await HttpServer.bind('127.0.0.1', 0);
+      server.listen((req) async {
+        if (req.uri.path == '/stream') {
+          req.response.statusCode = 200;
+          req.response.contentLength = chunkA.length + chunkB.length;
+          req.response.add(chunkA);
+          await req.response.flush();
+          await releaseSecondChunk.future;
+          req.response.add(chunkB);
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/stall') {
+          req.response.statusCode = 200;
+          req.response.contentLength = 1024 * 1024;
+          req.response.add(chunkA);
+          await req.response.flush();
+          // Intentionally keep open to verify cancelToken immediately tears down socket.
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      try {
+        // 1. Verify chunkA reaches onChunk BEFORE server finishes sending chunkB.
+        final received = BytesBuilder(copy: false);
+        final streamFuture = ioHttpStreamRequestHandler(
+          method: 'GET',
+          uri: Uri.parse('http://127.0.0.1:${server.port}/stream'),
+          onChunk: (chunk, contentLength) {
+            expect(contentLength, chunkA.length + chunkB.length);
+            received.add(chunk);
+            if (!firstChunkReceived.isCompleted &&
+                received.length >= chunkA.length) {
+              firstChunkReceived.complete();
+            }
+          },
+        );
+        await firstChunkReceived.future.timeout(const Duration(seconds: 2));
+        expect(received.length, chunkA.length);
+        releaseSecondChunk.complete();
+        expect(await streamFuture, 200);
+        expect(received.takeBytes(), [...chunkA, ...chunkB]);
+
+        // 2. Verify CancelToken immediately cancels a stalled HTTP download.
+        final cancelToken = CancelToken();
+        final stallFirstChunk = Completer<void>();
+        final sw = Stopwatch()..start();
+        final cancelFuture = ioHttpStreamRequestHandler(
+          method: 'GET',
+          uri: Uri.parse('http://127.0.0.1:${server.port}/stall'),
+          cancelToken: cancelToken,
+          onChunk: (_, __) {
+            if (!stallFirstChunk.isCompleted) {
+              stallFirstChunk.complete();
+              cancelToken.cancel();
+            }
+          },
+        );
+        await expectLater(cancelFuture, throwsStateError);
+        sw.stop();
+        expect(sw.elapsedMilliseconds, lessThan(2000));
+      } finally {
+        await server.close(force: true);
+      }
+    });
+
+    test('CanonCcapiSession supports official devicestatus/storage, recursive contents paths, ?page=N pagination, and streaming download', () async {
+      final sampleCr3 = Uint8List.fromList(List<int>.generate(4096, (i) => i & 0xFF));
+      final sampleThumb = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xD9]);
+      final seenRequests = <String>[];
+
+      Future<({int statusCode, Uint8List body})> officialHandler({
+        required String method,
+        required Uri uri,
+        Uint8List? body,
+      }) async {
+        final key = uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path;
+        seenRequests.add(key);
+        Map<String, dynamic>? payload;
+        switch (key) {
+          case '/ccapi/ver100/deviceinformation':
+            payload = {'productname': 'Canon EOS R6 Mark II'};
+          case '/ccapi/ver110/devicestatus/storage':
+            payload = {
+              'storagelist': [
+                {
+                  'name': 'card1',
+                  'path': '/ccapi/ver110/contents/card1',
+                  'maxsize': 128000000000,
+                  'spacesize': 64000000000,
+                },
+                {
+                  'name': 'card2',
+                  'path': '/ccapi/ver110/contents/card2',
+                  'maxsize': 64000000000,
+                  'spacesize': 32000000000,
+                },
+              ],
+            };
+          case '/ccapi/ver110/contents/card1':
+            payload = {
+              'path': ['/ccapi/ver110/contents/card1/100CANON'],
+            };
+          case '/ccapi/ver110/contents/card2':
+            payload = {
+              'path': ['/ccapi/ver110/contents/card2/101CANON'],
+            };
+          case '/ccapi/ver110/contents/card1/100CANON?page=1':
+            payload = {
+              'path': [
+                '/ccapi/ver110/contents/card1/100CANON/IMG_0001.CR3',
+                '/ccapi/ver110/contents/card1/100CANON/IMG_0002.JPG',
+              ],
+            };
+          case '/ccapi/ver110/contents/card1/100CANON?page=2':
+            payload = {
+              'path': [
+                '/ccapi/ver110/contents/card1/100CANON/IMG_0003.CR3',
+              ],
+            };
+          case '/ccapi/ver110/contents/card1/100CANON?page=3':
+            return (statusCode: 404, body: Uint8List(0));
+          case '/ccapi/ver110/contents/card2/101CANON?page=1':
+            payload = {
+              'url': [
+                'http://192.168.1.2:8080/ccapi/ver110/contents/card2/101CANON/MVI_0004.MP4',
+              ],
+            };
+          case '/ccapi/ver110/contents/card2/101CANON?page=2':
+            payload = {'url': <String>[]};
+          case '/ccapi/ver110/contents/card1/100CANON/IMG_0001.CR3?kind=thumbnail':
+            return (statusCode: 200, body: sampleThumb);
+          default:
+            return (statusCode: 404, body: Uint8List(0));
+        }
+        return (
+          statusCode: 200,
+          body: Uint8List.fromList(utf8.encode(jsonEncode(payload))),
+        );
+      }
+
+      var streamHandlerInvoked = false;
+      final session = CanonCcapiSession(
+        baseUri: Uri.parse('http://192.168.1.2:8080/'),
+        requestHandler: officialHandler,
+        streamRequestHandler: ({
+          required String method,
+          required Uri uri,
+          required FutureOr<void> Function(Uint8List chunk, int? contentLength)
+              onChunk,
+          CancelToken? cancelToken,
+          Duration? chunkIdleTimeout,
+        }) async {
+          streamHandlerInvoked = true;
+          expect(uri.path, '/ccapi/ver110/contents/card1/100CANON/IMG_0001.CR3');
+          await onChunk(sampleCr3.sublist(0, 2048), sampleCr3.length);
+          await onChunk(sampleCr3.sublist(2048), sampleCr3.length);
+          return 200;
+        },
+      );
+
+      await session.connect();
+      expect(session.cameraModel, 'Canon EOS R6 Mark II');
+
+      final storages = await session.listStorages();
+      expect(storages.length, 2);
+      expect(storages[0].label, 'Card 1');
+      expect(storages[0].maxCapacityBytes, 128000000000);
+      expect(storages[1].id, '/ccapi/ver110/contents/card2');
+
+      final media = await session.listMedia();
+      expect(
+        media.map((m) => m.filename).toSet(),
+        {'IMG_0001.CR3', 'IMG_0002.JPG', 'IMG_0003.CR3', 'MVI_0004.MP4'},
+      );
+      expect(
+        media.firstWhere((m) => m.filename == 'IMG_0001.CR3').mediaKind,
+        MediaKind.raw,
+      );
+      expect(
+        media.firstWhere((m) => m.filename == 'MVI_0004.MP4').mediaKind,
+        MediaKind.video,
+      );
+
+      final cr3Item = media.firstWhere((m) => m.filename == 'IMG_0001.CR3');
+      final thumb = await session.getThumbnail(cr3Item.id);
+      expect(thumb, sampleThumb);
+
+      final progressEvents = <TransferProgress>[];
+      final out = BytesBuilder(copy: false);
+      await session.downloadMedia(
+        cr3Item.id,
+        onChunk: (c) => out.add(c),
+        onProgress: progressEvents.add,
+      );
+      expect(streamHandlerInvoked, isTrue);
+      expect(out.takeBytes(), sampleCr3);
+      expect(progressEvents.length, 2);
+      expect(progressEvents.last.bytesReceived, sampleCr3.length);
+      expect(progressEvents.last.totalBytes, sampleCr3.length);
+      expect(seenRequests, contains('/ccapi/ver110/devicestatus/storage'));
+      expect(
+        seenRequests,
+        contains('/ccapi/ver110/contents/card1/100CANON?page=2'),
+      );
+
+      // Also verify fallback when devicestatus/storage is 404 and /contents returns {"path": [...]}
+      final fallbackSession = CanonCcapiSession(
+        baseUri: Uri.parse('http://192.168.1.2:8080/'),
+        requestHandler: ({
+          required String method,
+          required Uri uri,
+          Uint8List? body,
+        }) async {
+          if (uri.path == '/ccapi/ver110/contents') {
+            return (
+              statusCode: 200,
+              body: Uint8List.fromList(
+                utf8.encode(
+                  jsonEncode({
+                    'path': [
+                      '/ccapi/ver110/contents/cfexpress',
+                      '/ccapi/ver110/contents/sd',
+                    ],
+                  }),
+                ),
+              ),
+            );
+          }
+          return (statusCode: 404, body: Uint8List(0));
+        },
+      );
+      final fallbackStorages = await fallbackSession.listStorages();
+      expect(fallbackStorages.map((s) => s.label), ['CFexpress', 'SD']);
+      expect(
+        fallbackStorages.map((s) => s.id),
+        ['/ccapi/ver110/contents/cfexpress', '/ccapi/ver110/contents/sd'],
+      );
+    });
   });
 }
 
@@ -832,12 +1128,18 @@ class _RejectGetObjectTransport implements PtpTransport {
     this.busyResponsesBeforeFirstChunk = 0,
     this.rejectPartialObject = false,
     this.maxPartialChunkBytes,
+    this.reportedSize32,
+    this.advertisePartial64 = false,
+    this.allowGetObject = false,
   });
 
   final Uint8List payload;
   final int busyResponsesBeforeFirstChunk;
   final bool rejectPartialObject;
   final int? maxPartialChunkBytes;
+  final int? reportedSize32;
+  final bool advertisePartial64;
+  final bool allowGetObject;
   bool _connected = false;
   int getObjectCalls = 0;
   int getPartialCalls = 0;
@@ -885,6 +1187,7 @@ class _RejectGetObjectTransport implements PtpTransport {
             PtpOpcodes.getObjectInfo,
             PtpOpcodes.getObject,
             PtpOpcodes.getPartialObject,
+            if (advertisePartial64) PtpOpcodes.getPartialObject64,
           ])
           ..writeUint16Array(const [])
           ..writeUint16Array(const [])
@@ -940,7 +1243,7 @@ class _RejectGetObjectTransport implements PtpTransport {
           ..writeUint32(0x00010001)
           ..writeUint16(0x300D)
           ..writeUint16(0)
-          ..writeUint32(payload.length)
+          ..writeUint32(reportedSize32 ?? payload.length)
           ..writeUint16(PtpObjectFormats.jpeg)
           ..writeUint32(0)
           ..writeUint32(160)
@@ -1016,7 +1319,7 @@ class _RejectGetObjectTransport implements PtpTransport {
     }
     if (opcode == PtpOpcodes.getObject) {
       getObjectCalls++;
-      if (!rejectPartialObject) {
+      if (!rejectPartialObject && !allowGetObject) {
         return PtpCommandResult(
           responseCode: PtpResponseCodes.operationNotSupported,
           params: const [],

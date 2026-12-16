@@ -11,6 +11,17 @@ typedef HttpRequestHandler = Future<({int statusCode, Uint8List body})> Function
   Uint8List? body,
 });
 
+/// Streaming HTTP handler used by Wi-Fi HTTP/CCAPI drivers so multi-gigabyte
+/// videos and RAWs stream directly to disk without buffering the entire body
+/// in Dart memory. Returns the HTTP status code.
+typedef HttpStreamRequestHandler = Future<int> Function({
+  required String method,
+  required Uri uri,
+  required FutureOr<void> Function(Uint8List chunk, int? contentLength) onChunk,
+  CancelToken? cancelToken,
+  Duration? chunkIdleTimeout,
+});
+
 /// Sony Camera Remote / Content Transfer HTTP+JSON-RPC driver (`CameraSession`).
 ///
 /// Works identically against a real `dart:io` HTTP server or an in-memory mock
@@ -19,6 +30,7 @@ class SonyHttpSession implements CameraSession {
   SonyHttpSession({
     required this.baseUri,
     required this.requestHandler,
+    this.streamRequestHandler,
     this.connectionKind = CameraConnectionKind.wifiHttp,
     String? customModel,
     String? customTransportLabel,
@@ -27,6 +39,7 @@ class SonyHttpSession implements CameraSession {
 
   final Uri baseUri;
   final HttpRequestHandler requestHandler;
+  final HttpStreamRequestHandler? streamRequestHandler;
   @override
   final CameraConnectionKind connectionKind;
 
@@ -252,7 +265,45 @@ class SonyHttpSession implements CameraSession {
     if (entry == null) {
       throw StateError('Unknown Sony mediaId: $mediaId');
     }
+    if (cancelToken?.isCancelled == true) {
+      throw StateError('Download cancelled');
+    }
     final sw = Stopwatch()..start();
+    final streamHandler = streamRequestHandler;
+    if (streamHandler != null) {
+      if (entry.origUrl.isEmpty) {
+        throw StateError('Failed downloading empty Sony URL for $mediaId');
+      }
+      final uri = baseUri.resolve(entry.origUrl);
+      var received = 0;
+      final statusCode = await streamHandler(
+        method: 'GET',
+        uri: uri,
+        cancelToken: cancelToken,
+        onChunk: (chunk, contentLength) async {
+          if (cancelToken?.isCancelled == true) {
+            throw StateError('Download cancelled');
+          }
+          await onChunk(chunk);
+          received += chunk.length;
+          final elapsedSec = sw.elapsedMicroseconds / 1e6;
+          final total = contentLength ??
+              (entry.item.sizeBytes > 0 ? entry.item.sizeBytes : received);
+          onProgress?.call(
+            TransferProgress(
+              bytesReceived: received,
+              totalBytes: total,
+              bytesPerSecond: elapsedSec > 0 ? received / elapsedSec : 0.0,
+            ),
+          );
+        },
+      );
+      if (statusCode < 200 || statusCode >= 300) {
+        throw StateError('Failed downloading ${entry.origUrl} (HTTP $statusCode)');
+      }
+      return;
+    }
+
     final bytes = await _getUrlBytes(entry.origUrl);
     if (bytes == null) {
       throw StateError('Failed downloading ${entry.origUrl}');

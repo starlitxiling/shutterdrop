@@ -435,7 +435,15 @@ class DirectGalleryStreamTarget {
         }
       }
     });
-    final commandPort = await ready.future.timeout(const Duration(seconds: 5));
+    final SendPort commandPort;
+    try {
+      commandPort = await ready.future.timeout(const Duration(seconds: 5));
+    } catch (_) {
+      isolate.kill(priority: Isolate.immediate);
+      await sub.cancel();
+      replyPort.close();
+      rethrow;
+    }
     target = DirectGalleryStreamTarget._(
       uri: uri,
       filename: filename,
@@ -494,6 +502,9 @@ class DirectGalleryStreamTarget {
       _finishCompleter = Completer<void>();
       _commandPort.send('finish');
       await _finishCompleter!.future.timeout(const Duration(seconds: 30));
+    } catch (_) {
+      _isolate.kill(priority: Isolate.immediate);
+      rethrow;
     } finally {
       await _replySub?.cancel();
       _replyPort.close();
@@ -756,12 +767,24 @@ Future<bool> stampJpegExifMetadata({
   String? dateTimeOriginal,
   String? make,
   String? model,
+  String? lensModel,
+  String? focalLength,
+  String? aperture,
+  String? shutterSpeed,
+  int? iso,
+  bool stripGps = false,
 }) async {
   return ShutterDropNative.instance.stampJpegExif(
     filePath: filePath,
     dateTimeOriginal: dateTimeOriginal,
     make: make,
     model: model,
+    lensModel: lensModel,
+    focalLength: focalLength,
+    aperture: aperture,
+    shutterSpeed: shutterSpeed,
+    iso: iso,
+    stripGps: stripGps,
   );
 }
 
@@ -922,6 +945,7 @@ Future<String> publishFileToGallery({
   required String mimeType,
   int? capturedAtMillis,
   bool deleteSourceOnSuccess = false,
+  bool deleteSourceOnFailure = true,
 }) async {
   final saved = await ShutterDropNative.instance.saveToGalleryOrNull(
     filePath: filePath,
@@ -935,7 +959,9 @@ Future<String> publishFileToGallery({
     return '本地文件已落盘 ($filename)';
   }
   if (!saved) {
-    await deleteTempFileSafely(filePath);
+    if (deleteSourceOnFailure) {
+      await deleteTempFileSafely(filePath);
+    }
     throw StateError('写入系统相册失败，请检查手机存储空间与相册权限');
   }
   if (deleteSourceOnSuccess) {
@@ -955,6 +981,13 @@ Future<String> saveAndShareMediaBytes({
   required String mimeType,
   String? shareText,
 }) async {
+  if (bytes.isEmpty) {
+    throw ArgumentError.value(
+      bytes,
+      'bytes',
+      'Cannot save or share empty (0 B) media bytes for $filename',
+    );
+  }
   final path = await resolveTempFilePath(filename);
   if (path == null) {
     return '已生成分享图 (${bytes.length} B)';

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -27,6 +28,87 @@ Future<({int statusCode, Uint8List body})> ioHttpRequestHandler({
     return (statusCode: resp.statusCode, body: bytes.takeBytes());
   } finally {
     client.close();
+  }
+}
+
+Future<int> ioHttpStreamRequestHandler({
+  required String method,
+  required Uri uri,
+  required FutureOr<void> Function(Uint8List chunk, int? contentLength) onChunk,
+  CancelToken? cancelToken,
+  Duration? chunkIdleTimeout,
+}) async {
+  final idleTimeout = chunkIdleTimeout ?? const Duration(seconds: 30);
+  if (cancelToken?.isCancelled == true) {
+    throw StateError('Download cancelled');
+  }
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+  var active = true;
+  void Function()? onCancel;
+  if (cancelToken != null) {
+    onCancel = () {
+      if (active) {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+      }
+    };
+    cancelToken.addListener(onCancel);
+  }
+  try {
+    final req = await client.openUrl(method, uri).timeout(idleTimeout);
+    if (cancelToken?.isCancelled == true) {
+      throw StateError('Download cancelled');
+    }
+    final resp = await req.close().timeout(idleTimeout);
+    final statusCode = resp.statusCode;
+    if (statusCode < 200 || statusCode >= 300) {
+      try {
+        await resp.drain<void>().timeout(const Duration(seconds: 5));
+      } catch (_) {}
+      return statusCode;
+    }
+    final contentLength = resp.contentLength > 0 ? resp.contentLength : null;
+    final iter = StreamIterator<List<int>>(resp);
+    var completedNormally = false;
+    try {
+      while (await iter.moveNext().timeout(idleTimeout)) {
+        if (cancelToken?.isCancelled == true) {
+          throw StateError('Download cancelled');
+        }
+        final raw = iter.current;
+        if (raw.isEmpty) continue;
+        final chunk = raw is Uint8List ? raw : Uint8List.fromList(raw);
+        await onChunk(chunk, contentLength);
+      }
+      completedNormally = true;
+    } finally {
+      if (!completedNormally) {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+      }
+      try {
+        await iter.cancel().timeout(const Duration(seconds: 1));
+      } catch (_) {}
+    }
+    if (cancelToken?.isCancelled == true) {
+      throw StateError('Download cancelled');
+    }
+    return statusCode;
+  } catch (_) {
+    if (cancelToken?.isCancelled == true) {
+      throw StateError('Download cancelled');
+    }
+    rethrow;
+  } finally {
+    active = false;
+    if (onCancel != null) {
+      cancelToken?.removeListener(onCancel);
+    }
+    try {
+      client.close(force: true);
+    } catch (_) {}
   }
 }
 
@@ -76,6 +158,7 @@ Future<SonyHttpSession> connectSonyHttpWifi({
   final session = SonyHttpSession(
     baseUri: Uri.parse('http://$host:$port/'),
     requestHandler: ioHttpRequestHandler,
+    streamRequestHandler: ioHttpStreamRequestHandler,
     connectionKind: CameraConnectionKind.wifiHttp,
   );
   await session.connect();

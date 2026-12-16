@@ -238,9 +238,10 @@ class PtpCameraSession
     return _trackOp(() async {
       final handle = PtpEngine.parseHandleId(mediaId);
       final totalSize = expectedSize ?? _itemCache[mediaId]?.sizeBytes ?? 0;
-      if (totalSize <= 0) {
+      if (totalSize <= 0 || totalSize == 0xFFFFFFFF) {
         throw PtpException(
-          'Cannot resume transfer without known total object size',
+          'Cannot resume transfer without known exact total object size '
+          '(size=$totalSize)',
           opcode: PtpOpcodes.getPartialObject,
         );
       }
@@ -335,9 +336,10 @@ class PtpCameraSession
         // 64-bit 0x95C1 support — stream via GetObject (0x1009) instead so
         // 32-bit offsets can never wrap around to byte 0.
         const largeChunkedThresholdBytes = 64 * 1024 * 1024;
-        const max32BitPartialSize = 0xFFFFFFFF;
-        final requires64BitPartial = expectedSize >= max32BitPartialSize;
-        final canSafelyPartial = engine.supportsGetPartialObject &&
+        final isUnresolvedSentinel = expectedSize == 0xFFFFFFFF;
+        final requires64BitPartial = expectedSize >= 0x100000000;
+        final canSafelyPartial = !isUnresolvedSentinel &&
+            engine.supportsGetPartialObject &&
             (!requires64BitPartial || engine.supportsGetPartialObject64);
         final preferChunkedPartial = expectedSize > 0 &&
             canSafelyPartial &&

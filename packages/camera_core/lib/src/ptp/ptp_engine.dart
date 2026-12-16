@@ -26,10 +26,14 @@ class PtpEngine {
   bool? _propValue64Supported;
   Map<int, CameraMediaItem>? _bulkPropListCache;
   final Map<int, CameraMediaItem> _objectItemCache = {};
+  final Map<int, List<int>> _handlesByStorageCache = {};
+  final Set<int> _associationHandles = {};
 
   void invalidateCatalogCache() {
     _bulkPropListCache = null;
     _objectItemCache.clear();
+    _handlesByStorageCache.clear();
+    _associationHandles.clear();
   }
 
   bool get isSessionOpen => _sessionOpen;
@@ -80,6 +84,8 @@ class PtpEngine {
     _propValue64Supported = null;
     _bulkPropListCache = null;
     _objectItemCache.clear();
+    _handlesByStorageCache.clear();
+    _associationHandles.clear();
     await transport.disconnect();
   }
 
@@ -97,6 +103,8 @@ class PtpEngine {
     _propValue64Supported = null;
     _bulkPropListCache = null;
     _objectItemCache.clear();
+    _handlesByStorageCache.clear();
+    _associationHandles.clear();
     final res = await transport.sendCommand(
       PtpOpcodes.openSession,
       params: [_sessionId],
@@ -168,27 +176,45 @@ class PtpEngine {
     return PtpReader(res.data).readUint32Array();
   }
 
+  Future<List<int>> _getCachedOrLoadHandles({
+    required int storageId,
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh) {
+      final cached = _handlesByStorageCache[storageId];
+      if (cached != null) return cached;
+    }
+    final fresh = await getObjectHandles(storageId: storageId);
+    _handlesByStorageCache[storageId] = fresh;
+    return fresh;
+  }
+
   Future<List<CameraMediaItem>> listMediaPage({
     int storageId = CameraProtocolConstants.allStorages,
     int offset = 0,
     int limit = 60,
     bool newestFirst = true,
   }) async {
+    if (limit <= 0) return const [];
+    if (offset == 0) {
+      _handlesByStorageCache.clear();
+    }
     if (_storageLabelCache.isEmpty) {
       try {
         await getStorages();
       } catch (_) {}
     }
 
-    var handles = await getObjectHandles(storageId: storageId);
+    var handles = await _getCachedOrLoadHandles(
+      storageId: storageId,
+      forceRefresh: offset == 0,
+    );
     if (newestFirst) {
       handles = handles.reversed.toList(growable: false);
     }
-    if (offset >= handles.length || limit <= 0) {
+    if (offset >= handles.length) {
       return const [];
     }
-    final end = (offset + limit).clamp(0, handles.length);
-    final pageHandles = handles.sublist(offset, end);
 
     // Real Nikon Z bodies (e.g. Z 5 V1.50) omit 0x9805 from GetDeviceInfo
     // operationsSupported yet still serve the full catalog in one 0x9805 call.
@@ -196,6 +222,9 @@ class PtpEngine {
     // whole-card 0x9805 dumps on large cards (>150 objects) so the camera's
     // storage lamp isn't saturated on initial connect.
     const maxHandlesForWholeCardBulkPropList = 150;
+    if (offset == 0 && handles.length > maxHandlesForWholeCardBulkPropList) {
+      _bulkPropListCache = null;
+    }
     if (_bulkPropListSupported != false &&
         (_bulkPropListCache != null ||
             handles.length <= maxHandlesForWholeCardBulkPropList)) {
@@ -205,8 +234,9 @@ class PtpEngine {
         offset: offset,
         limit: limit,
         newestFirst: newestFirst,
+        forceRefresh: offset == 0,
       );
-      if (bulk != null && bulk.isNotEmpty) {
+      if (bulk != null) {
         return bulk;
       }
     }
@@ -221,18 +251,33 @@ class PtpEngine {
       final merged = await _listMergedMultiStoragePage(
         offset: offset,
         limit: limit,
+        forceRefreshHandles: offset == 0,
       );
       if (merged != null) {
         return merged;
       }
     }
 
+    // Count offset and limit strictly in valid non-association media items so
+    // DCIM / 100NCZ_5 folder handles (0x3001) never return a short page (< limit)
+    // that prematurely terminates lazy pagination or shifts item offsets.
     final items = <CameraMediaItem>[];
-    for (final handle in pageHandles) {
-      final item = await _loadObjectItem(handle);
-      if (item != null) {
-        items.add(item);
+    var validSeen = 0;
+    for (final handle in handles) {
+      if (_associationHandles.contains(handle)) continue;
+      if (validSeen < offset && _objectItemCache.containsKey(handle)) {
+        validSeen++;
+        continue;
       }
+      final item = await _loadObjectItem(handle);
+      if (item == null) continue;
+      if (validSeen < offset) {
+        validSeen++;
+        continue;
+      }
+      items.add(item);
+      validSeen++;
+      if (items.length >= limit) break;
     }
     return items;
   }
@@ -245,15 +290,19 @@ class PtpEngine {
   }) async {
     if (forceRefresh) {
       _objectItemCache.remove(handle);
+      _associationHandles.remove(handle);
+      _handlesByStorageCache.clear();
     }
     return _loadObjectItem(handle);
   }
 
   Future<CameraMediaItem?> _loadObjectItem(int handle) async {
+    if (_associationHandles.contains(handle)) return null;
     final cached = _objectItemCache[handle];
     if (cached != null) return cached;
     final info = await getObjectInfo(handle);
     if (info.objectFormat == PtpObjectFormats.association) {
+      _associationHandles.add(handle);
       return null;
     }
     var sizeBytes = info.objectCompressedSize;
@@ -285,21 +334,29 @@ class PtpEngine {
   Future<List<CameraMediaItem>?> _listMergedMultiStoragePage({
     required int offset,
     required int limit,
+    bool forceRefreshHandles = false,
   }) async {
     final windowSize = offset + limit;
     if (windowSize <= 0) return const [];
     final candidates = <CameraMediaItem>[];
+    final seenHandles = <int>{};
     var activeSlots = 0;
     for (final sid in _storageLabelCache.keys) {
-      final slotHandles = await getObjectHandles(storageId: sid);
+      final slotHandles = await _getCachedOrLoadHandles(
+        storageId: sid,
+        forceRefresh: forceRefreshHandles,
+      );
       if (slotHandles.isEmpty) continue;
       activeSlots++;
-      final rev = slotHandles.reversed.toList(growable: false);
-      final takeCount = rev.length < windowSize ? rev.length : windowSize;
-      for (var i = 0; i < takeCount; i++) {
-        final item = await _loadObjectItem(rev[i]);
+      final rev = slotHandles.reversed;
+      var slotCollected = 0;
+      for (final h in rev) {
+        if (!seenHandles.add(h)) continue;
+        final item = await _loadObjectItem(h);
         if (item != null) {
           candidates.add(item);
+          slotCollected++;
+          if (slotCollected >= windowSize) break;
         }
       }
     }
@@ -396,6 +453,11 @@ class PtpEngine {
         cached = <int, CameraMediaItem>{
           for (final item in parsed) parseHandleId(item.id): item,
         };
+        if (cached.isEmpty && allHandles.isNotEmpty) {
+          _bulkPropListSupported = false;
+          _bulkPropListCache = null;
+          return null;
+        }
         _bulkPropListCache = cached;
         _bulkPropListSupported = true;
       }

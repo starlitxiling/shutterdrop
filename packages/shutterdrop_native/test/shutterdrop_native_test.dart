@@ -1127,5 +1127,96 @@ void main() {
         'deviceId': 'AA:BB:CC:DD:EE:FF',
       });
     });
+
+    test('getStringListStrict and setStringListStrict propagate PlatformException while falling back on MissingPluginException', () async {
+      // Without a plugin handler registered (MissingPluginException), safe defaults apply.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, null);
+      expect(
+        await ShutterDropNative.instance.getStringListStrict('ledger_key'),
+        isEmpty,
+      );
+      await ShutterDropNative.instance.setStringListStrict('ledger_key', ['a']);
+
+      // When native channel throws PlatformException, strict variants propagate it.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        if (call.method == 'getStringList' || call.method == 'setStringList') {
+          throw PlatformException(code: 'IO_ERR', message: 'disk busy');
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(cameraChannel, null);
+      });
+
+      await expectLater(
+        ShutterDropNative.instance.getStringListStrict('ledger_key'),
+        throwsA(isA<PlatformException>()),
+      );
+      await expectLater(
+        ShutterDropNative.instance.setStringListStrict('ledger_key', ['a']),
+        throwsA(isA<PlatformException>()),
+      );
+
+      // Normal return values work cleanly.
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        calls.add(call);
+        if (call.method == 'getStringList') return <Object?>['k1', 'k2'];
+        return null;
+      });
+      expect(
+        await ShutterDropNative.instance.getStringListStrict('ledger_key'),
+        ['k1', 'k2'],
+      );
+      await ShutterDropNative.instance.setStringListStrict('ledger_key', ['k3']);
+      expect(calls.map((c) => c.method), ['getStringList', 'setStringList']);
+      expect(calls[1].arguments, {'key': 'ledger_key', 'values': ['k3']});
+    });
+
+    test('stampJpegExif forwards full exposure EXIF fields and stripGps flag', () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(cameraChannel, (call) async {
+        calls.add(call);
+        if (call.method == 'stampJpegExif') return true;
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(cameraChannel, null);
+      });
+
+      final ok = await ShutterDropNative.instance.stampJpegExif(
+        filePath: '/tmp/graded.jpg',
+        dateTimeOriginal: '2026:12:12 19:31:02',
+        make: 'NIKON CORPORATION',
+        model: 'NIKON Z 5',
+        lensModel: 'NIKKOR Z 50mm f/1.8 S',
+        focalLength: '50mm',
+        aperture: 'f/1.8',
+        shutterSpeed: '1/1000s',
+        iso: 400,
+        stripGps: true,
+      );
+      expect(ok, isTrue);
+      expect(calls.length, 1);
+      expect(calls.first.method, 'stampJpegExif');
+      expect(calls.first.arguments, {
+        'filePath': '/tmp/graded.jpg',
+        'dateTimeOriginal': '2026:12:12 19:31:02',
+        'make': 'NIKON CORPORATION',
+        'model': 'NIKON Z 5',
+        'lensModel': 'NIKKOR Z 50mm f/1.8 S',
+        'focalLength': '50mm',
+        'aperture': 'f/1.8',
+        'shutterSpeed': '1/1000s',
+        'iso': 400,
+        'stripGps': true,
+      });
+    });
   });
 }

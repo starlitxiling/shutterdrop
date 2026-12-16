@@ -285,6 +285,7 @@ class ShutterDropNativePlugin :
         nativeUploader.cancelAll()
         wifiBinder.unbind()
         wifiBinder.unbindCellularInternet()
+        bleManager.setGpsSyncEnabled(false)
         bleManager.disconnect()
         bleManager.cleanupClassicPairing()
         ioExecutor.shutdownNow()
@@ -348,6 +349,7 @@ class ShutterDropNativePlugin :
         hotspotManager.stopHotspot()
         wifiBinder.unbind()
         wifiBinder.unbindCellularInternet()
+        bleManager.setGpsSyncEnabled(false)
         return dispatchedSleep
     }
 
@@ -1265,12 +1267,24 @@ class ShutterDropNativePlugin :
                 val dateTimeOriginal = call.argument<String>("dateTimeOriginal")
                 val make = call.argument<String>("make")
                 val model = call.argument<String>("model")
+                val lensModel = call.argument<String>("lensModel")
+                val focalLength = call.argument<String>("focalLength")
+                val aperture = call.argument<String>("aperture")
+                val shutterSpeed = call.argument<String>("shutterSpeed")
+                val iso = call.argument<Number>("iso")?.toInt()
+                val stripGps = call.argument<Boolean>("stripGps") ?: false
                 imageExecutor.execute {
                     val ok = NativeImageCompressor.stampBasicExif(
                         filePath = filePath,
                         dateTimeOriginal = dateTimeOriginal,
                         make = make,
                         model = model,
+                        lensModel = lensModel,
+                        focalLength = focalLength,
+                        aperture = aperture,
+                        shutterSpeed = shutterSpeed,
+                        iso = iso,
+                        stripGps = stripGps,
                     )
                     replyMain(result, ok)
                 }
@@ -1739,6 +1753,7 @@ class ShutterDropNativePlugin :
                                     "deviceId" to device.deviceName,
                                     "vendorId" to device.vendorId,
                                     "productId" to device.productId,
+                                    "wasActiveSession" to wasActive,
                                 ),
                             )
                         }

@@ -8,8 +8,11 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.math.BigDecimal
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Fast native JPEG encoder & downscaler for Guest Drop 5G delivery.
@@ -461,37 +464,202 @@ object NativeImageCompressor {
         }
     }
 
+    internal fun positiveDoubleToRational(value: Double): String? {
+        if (!value.isFinite() || value <= 0.0) return null
+        val roundedInt = value.roundToLong()
+        if (roundedInt > 0L && abs(value - roundedInt.toDouble()) < 1e-6) {
+            return "$roundedInt/1"
+        }
+        var den = 10L
+        while (den <= 10_000L) {
+            val scaled = value * den
+            val num = scaled.roundToLong()
+            if (num > 0L && abs(scaled - num.toDouble()) < 1e-4) {
+                return "$num/$den"
+            }
+            den *= 10L
+        }
+        if (value < 1.0) {
+            val inv = (1.0 / value).roundToLong().coerceAtLeast(1L)
+            return "1/$inv"
+        }
+        val num = (value * 1000.0).roundToLong().coerceAtLeast(1L)
+        return "$num/1000"
+    }
+
+    private fun parseRationalOrDecimal(cleaned: String): String? {
+        if (cleaned.isEmpty()) return null
+        val slash = cleaned.indexOf('/')
+        if (slash > 0 && slash < cleaned.length - 1) {
+            val numRaw = cleaned.substring(0, slash).trim().toDoubleOrNull()
+            val denRaw = cleaned.substring(slash + 1).trim().toDoubleOrNull()
+            if (numRaw != null && denRaw != null &&
+                numRaw.isFinite() && denRaw.isFinite() &&
+                numRaw > 0.0 && denRaw > 0.0
+            ) {
+                val numInt = numRaw.roundToLong()
+                val denInt = denRaw.roundToLong()
+                if (numInt > 0L && denInt > 0L &&
+                    abs(numRaw - numInt.toDouble()) < 1e-6 &&
+                    abs(denRaw - denInt.toDouble()) < 1e-6
+                ) {
+                    return "$numInt/$denInt"
+                }
+                return positiveDoubleToRational(numRaw / denRaw)
+            }
+            return null
+        }
+        val d = cleaned.toDoubleOrNull() ?: return null
+        return positiveDoubleToRational(d)
+    }
+
+    private fun parsePositiveDouble(cleaned: String): Double? {
+        if (cleaned.isEmpty()) return null
+        val slash = cleaned.indexOf('/')
+        if (slash > 0 && slash < cleaned.length - 1) {
+            val numRaw = cleaned.substring(0, slash).trim().toDoubleOrNull()
+            val denRaw = cleaned.substring(slash + 1).trim().toDoubleOrNull()
+            if (numRaw != null && denRaw != null &&
+                numRaw.isFinite() && denRaw.isFinite() &&
+                numRaw > 0.0 && denRaw > 0.0
+            ) {
+                val ratio = numRaw / denRaw
+                return if (ratio.isFinite() && ratio > 0.0) ratio else null
+            }
+            return null
+        }
+        val d = cleaned.toDoubleOrNull() ?: return null
+        return if (d.isFinite() && d > 0.0) d else null
+    }
+
+    internal fun formatDecimalForExif(value: Double): String? {
+        if (!value.isFinite() || value <= 0.0) return null
+        return BigDecimal.valueOf(value).stripTrailingZeros().toPlainString()
+    }
+
+    internal fun parseFocalLengthRational(raw: String?): String? {
+        val cleaned = raw?.trim()
+            ?.replace(Regex("mm$", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            .orEmpty()
+        return parseRationalOrDecimal(cleaned)
+    }
+
     /**
-     * Stamps basic photographic APP1 EXIF (`DateTimeOriginal`, `DateTime`, `Make`,
-     * `Model`) in-place onto a saved JPEG file (e.g., Nikon `0x90C4` 2K preview
-     * streams which omit APP1) so gallery apps & social platforms sort chronologically.
+     * Parses aperture strings (e.g. `"f/1.8"`, `"F/2"`, `"28/10"`, `"2.8"`) into a
+     * US-locale decimal string parseable by `Double.parseDouble`, as required by AOSP
+     * `android.media.ExifInterface.setAttribute` for `TAG_F_NUMBER`.
+     */
+    internal fun parseApertureDecimal(raw: String?): String? {
+        val cleaned = raw?.trim()
+            ?.replace(Regex("^f/?", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            .orEmpty()
+        val value = parsePositiveDouble(cleaned) ?: return null
+        return formatDecimalForExif(value)
+    }
+
+    /**
+     * Parses shutter speed strings (e.g. `"1/1000s"`, `"1/1600s"`, `"0.5s"`, `"2\""`)
+     * into a US-locale decimal string parseable by `Double.parseDouble`, as required by
+     * AOSP `android.media.ExifInterface.setAttribute` for `TAG_EXPOSURE_TIME`.
+     * Clamps sub-`1/10000s` exposures to `0.0001` so AOSP's `(long)(d * 10000L)`
+     * conversion never truncates fast electronic shutters to `0/10000`.
+     */
+    internal fun parseExposureTimeDecimal(raw: String?): String? {
+        val cleaned = raw?.trim()
+            ?.replace(Regex("(sec|s|\")$", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            .orEmpty()
+        val value = parsePositiveDouble(cleaned) ?: return null
+        return formatDecimalForExif(value.coerceAtLeast(0.0001))
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun buildStampExifTags(
+        dateTimeOriginal: String? = null,
+        make: String? = null,
+        model: String? = null,
+        lensModel: String? = null,
+        focalLength: String? = null,
+        aperture: String? = null,
+        shutterSpeed: String? = null,
+        iso: Int? = null,
+    ): Map<String, String> {
+        val tags = linkedMapOf<String, String>()
+        val dt = dateTimeOriginal?.trim().orEmpty()
+        if (dt.isNotEmpty()) {
+            tags[ExifInterface.TAG_DATETIME_ORIGINAL] = dt
+            tags[ExifInterface.TAG_DATETIME] = dt
+        }
+        val cleanMake = make?.trim().orEmpty()
+        if (cleanMake.isNotEmpty()) {
+            tags[ExifInterface.TAG_MAKE] = cleanMake
+        }
+        val cleanModel = model?.trim().orEmpty()
+        if (cleanModel.isNotEmpty()) {
+            tags[ExifInterface.TAG_MODEL] = cleanModel
+        }
+        val cleanLens = lensModel?.trim().orEmpty()
+        if (cleanLens.isNotEmpty()) {
+            tags[TAG_LENS_MODEL_STR] = cleanLens
+        }
+        parseFocalLengthRational(focalLength)?.let {
+            tags[ExifInterface.TAG_FOCAL_LENGTH] = it
+        }
+        parseApertureDecimal(aperture)?.let {
+            tags[ExifInterface.TAG_F_NUMBER] = it
+        }
+        parseExposureTimeDecimal(shutterSpeed)?.let {
+            tags[ExifInterface.TAG_EXPOSURE_TIME] = it
+        }
+        if (iso != null && iso > 0) {
+            tags[TAG_PHOTOGRAPHIC_SENSITIVITY_STR] = iso.toString()
+            tags[ExifInterface.TAG_ISO_SPEED_RATINGS] = iso.coerceAtMost(65535).toString()
+        }
+        return tags
+    }
+
+    /**
+     * Stamps photographic APP1 EXIF (`DateTimeOriginal`, `DateTime`, `Make`, `Model`,
+     * `LensModel`, rational `FocalLength` / `FNumber` / `ExposureTime`, `PhotographicSensitivity`)
+     * in-place onto a saved JPEG file, and optionally strips GPS tags when [stripGps] is true.
      */
     fun stampBasicExif(
         filePath: String,
         dateTimeOriginal: String? = null,
         make: String? = null,
         model: String? = null,
+        lensModel: String? = null,
+        focalLength: String? = null,
+        aperture: String? = null,
+        shutterSpeed: String? = null,
+        iso: Int? = null,
+        stripGps: Boolean = false,
     ): Boolean {
         val file = File(filePath)
         if (!file.exists() || !file.isFile) return false
         return try {
             val exif = ExifInterface(file.absolutePath)
-            val dt = dateTimeOriginal?.trim().orEmpty()
-            if (dt.isNotEmpty()) {
-                if (exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL).isNullOrBlank()) {
-                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dt)
-                }
-                if (exif.getAttribute(ExifInterface.TAG_DATETIME).isNullOrBlank()) {
-                    exif.setAttribute(ExifInterface.TAG_DATETIME, dt)
+            val tags = buildStampExifTags(
+                dateTimeOriginal = dateTimeOriginal,
+                make = make,
+                model = model,
+                lensModel = lensModel,
+                focalLength = focalLength,
+                aperture = aperture,
+                shutterSpeed = shutterSpeed,
+                iso = iso,
+            )
+            for ((tag, value) in tags) {
+                if (exif.getAttribute(tag).isNullOrBlank()) {
+                    exif.setAttribute(tag, value)
                 }
             }
-            val cleanMake = make?.trim().orEmpty()
-            if (cleanMake.isNotEmpty() && exif.getAttribute(ExifInterface.TAG_MAKE).isNullOrBlank()) {
-                exif.setAttribute(ExifInterface.TAG_MAKE, cleanMake)
-            }
-            val cleanModel = model?.trim().orEmpty()
-            if (cleanModel.isNotEmpty() && exif.getAttribute(ExifInterface.TAG_MODEL).isNullOrBlank()) {
-                exif.setAttribute(ExifInterface.TAG_MODEL, cleanModel)
+            if (stripGps) {
+                for (gpsTag in GPS_EXIF_TAGS) {
+                    exif.setAttribute(gpsTag, null)
+                }
             }
             exif.saveAttributes()
             true

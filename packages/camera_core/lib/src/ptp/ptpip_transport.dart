@@ -415,6 +415,7 @@ class PtpIpTransport implements PtpTransport, PtpDisconnectNotifiable {
           return;
         }
         final pkt = await _nextCmdPacket(remaining);
+        if (pkt == null) continue;
         if (pkt is PingPacket) {
           try {
             _cmdSocket?.add(const PongPacket().encode());
@@ -462,12 +463,16 @@ class PtpIpTransport implements PtpTransport, PtpDisconnectNotifiable {
     }
   }
 
-  Future<PtpIpPacket> _nextCmdPacket(
+  Future<PtpIpPacket?> _nextCmdPacket(
     Duration timeout, {
     Future<void>? stallFuture,
     bool Function()? isStalled,
+    bool Function()? isCancelled,
   }) async {
     while (true) {
+      if (isCancelled?.call() == true) {
+        return null;
+      }
       if (_readyPackets.isNotEmpty) {
         final pkt = _readyPackets.removeFirst();
         _releaseQueuedBytes(pkt);
@@ -492,6 +497,9 @@ class PtpIpTransport implements PtpTransport, PtpDisconnectNotifiable {
       final waiter = _packetArrived ??= Completer<void>();
       if (stallFuture != null) {
         await Future.any<void>([waiter.future, stallFuture]);
+        if (isCancelled?.call() == true) {
+          return null;
+        }
         if (_readyPackets.isEmpty &&
             _queueError == null &&
             !_queueClosed &&
@@ -631,6 +639,20 @@ class PtpIpTransport implements PtpTransport, PtpDisconnectNotifiable {
       var lastActivityMs = 0;
       final timeoutMs = timeout.inMilliseconds;
       final stallCompleter = Completer<void>();
+      final cancelCompleter = Completer<void>();
+      var cancelListenerActive = true;
+      void Function()? onCancel;
+      if (cancelToken != null) {
+        onCancel = () {
+          if (cancelListenerActive && !cancelCompleter.isCompleted) {
+            cancelCompleter.complete();
+          }
+        };
+        cancelToken.addListener(onCancel);
+      }
+      final wakeFuture = cancelToken != null
+          ? Future.any<void>([stallCompleter.future, cancelCompleter.future])
+          : stallCompleter.future;
       final watchdog = Timer.periodic(
         const Duration(milliseconds: 500),
         (_) {
@@ -650,17 +672,21 @@ class PtpIpTransport implements PtpTransport, PtpDisconnectNotifiable {
               socket.add(CancelTransactionPacket(transactionId: txId).encode());
               await socket.flush();
             } catch (_) {}
-            if (enteredDataPhase) {
-              await _drainAbortedTransaction(txId);
-            }
+            await _drainAbortedTransaction(txId);
             throw PtpException('Transfer cancelled', opcode: opcode);
           }
 
           final pkt = await _nextCmdPacket(
             timeout,
-            stallFuture: stallCompleter.future,
+            stallFuture: wakeFuture,
             isStalled: () => timedOut,
+            isCancelled:
+                cancelToken == null ? null : () => cancelToken.isCancelled,
           );
+          if (pkt == null) {
+            // Woken immediately by cancelToken; loop back to send CancelTransactionPacket.
+            continue;
+          }
           lastActivityMs = activitySw.elapsedMilliseconds;
           if (pkt is PingPacket) {
             socket.add(const PongPacket().encode());
@@ -733,6 +759,10 @@ class PtpIpTransport implements PtpTransport, PtpDisconnectNotifiable {
         }
         rethrow;
       } finally {
+        cancelListenerActive = false;
+        if (onCancel != null) {
+          cancelToken?.removeListener(onCancel);
+        }
         watchdog.cancel();
         _discardBufferedForTx(txId);
       }

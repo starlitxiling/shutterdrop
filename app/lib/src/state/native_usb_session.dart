@@ -67,8 +67,10 @@ class NativeUsbCameraSession
     await _nativeSub?.cancel();
     _nativeSub = _native.nativeEvents.listen((event) {
       if (event.type == 'usb_detached') {
+        final wasActiveSession = event.payload['wasActiveSession'] == true;
         final detachedId = event.payload['deviceId']?.toString();
-        if (detachedId == null ||
+        if (wasActiveSession ||
+            detachedId == null ||
             detachedId.isEmpty ||
             detachedId == _device.deviceId) {
           if (_connected) {

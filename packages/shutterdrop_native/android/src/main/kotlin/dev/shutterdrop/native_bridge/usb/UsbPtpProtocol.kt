@@ -68,6 +68,10 @@ class UsbPtpProtocol(
     private var activeTxId: Int = 0
 
     private var supportedOperations: Set<Int> = emptySet()
+    private var cachedStorageIds: List<Int>? = null
+    private val handlesByStorageCache = HashMap<Int, List<Int>>()
+    private val objectInfoCache = HashMap<Int, UsbMediaRecord>()
+    private val associationHandles = HashSet<Int>()
 
     val supportsGetPartialObject: Boolean
         get() = supportedOperations.isEmpty() || supportedOperations.contains(OP_GET_PARTIAL_OBJECT)
@@ -83,6 +87,9 @@ class UsbPtpProtocol(
 
     val supportsNikonLargeThumb: Boolean
         get() = supportedOperations.isEmpty() || supportedOperations.contains(OP_NIKON_GET_LARGE_THUMB)
+
+    val supportsNikonGetObjectSize: Boolean
+        get() = supportedOperations.contains(OP_NIKON_GET_OBJECT_SIZE)
 
     /**
      * Allocates a monotonic generation token for an upcoming transfer before enqueueing on
@@ -113,6 +120,10 @@ class UsbPtpProtocol(
             carryOffset = 0
             carryLen = 0
             cancelledUpToSeq.set(0L)
+            cachedStorageIds = null
+            handlesByStorageCache.clear()
+            objectInfoCache.clear()
+            associationHandles.clear()
         }
         val res = sendCommand(OP_OPEN_SESSION, intArrayOf(sessionId))
         if (res.responseCode != RESP_OK && res.responseCode != RESP_SESSION_ALREADY_OPEN) {
@@ -141,7 +152,7 @@ class UsbPtpProtocol(
     fun getStorageIds(): List<Int> {
         val res = sendCommand(OP_GET_STORAGE_IDS)
         assertOk(res, OP_GET_STORAGE_IDS)
-        return readUint32Array(res.data)
+        return readUint32Array(res.data).also { cachedStorageIds = it }
     }
 
     @Throws(IOException::class)
@@ -178,17 +189,51 @@ class UsbPtpProtocol(
 
     @Throws(IOException::class)
     fun getObjectInfo(handle: Int): UsbMediaRecord? {
+        handlesByStorageCache.clear()
         val res = sendCommandWithBusyRetry(OP_GET_OBJECT_INFO, intArrayOf(handle))
         if (res.responseCode != RESP_OK) return null
         var record = parseObjectInfo(handle, res.data) ?: return null
-        if (record.formatCode == FORMAT_ASSOCIATION) return null
+        if (record.formatCode == FORMAT_ASSOCIATION) {
+            associationHandles.add(handle)
+            return null
+        }
         if (record.sizeBytes == 0xFFFFFFFFL) {
             val size64 = queryObjectSize64(handle)
             if (size64 != null && size64 > 0L) {
                 record = record.copy(sizeBytes = size64)
             }
         }
+        objectInfoCache[handle] = record
         return record
+    }
+
+    @Throws(IOException::class)
+    private fun getCachedOrLoadObjectInfo(handle: Int): UsbMediaRecord? {
+        if (associationHandles.contains(handle)) return null
+        objectInfoCache[handle]?.let { return it }
+        val res = sendCommandWithBusyRetry(OP_GET_OBJECT_INFO, intArrayOf(handle))
+        if (res.responseCode != RESP_OK) return null
+        var record = parseObjectInfo(handle, res.data) ?: return null
+        if (record.formatCode == FORMAT_ASSOCIATION) {
+            associationHandles.add(handle)
+            return null
+        }
+        if (record.sizeBytes == 0xFFFFFFFFL) {
+            val size64 = queryObjectSize64(handle)
+            if (size64 != null && size64 > 0L) {
+                record = record.copy(sizeBytes = size64)
+            }
+        }
+        objectInfoCache[handle] = record
+        return record
+    }
+
+    @Throws(IOException::class)
+    private fun getCachedOrLoadHandles(storageId: Int, forceRefresh: Boolean): List<Int> {
+        if (!forceRefresh) {
+            handlesByStorageCache[storageId]?.let { return it }
+        }
+        return getObjectHandles(storageId).also { handlesByStorageCache[storageId] = it }
     }
 
     @Throws(IOException::class)
@@ -197,29 +242,119 @@ class UsbPtpProtocol(
         offset: Int = 0,
         limit: Int = 120,
     ): List<UsbMediaRecord> {
-        val handles = getObjectHandles(storageId).asReversed()
-        if (offset >= handles.size || limit <= 0) return emptyList()
-        val end = minOf(offset + limit, handles.size)
-        val page = handles.subList(offset, end)
-        val results = ArrayList<UsbMediaRecord>(page.size)
-        for (handle in page) {
-            val record = getObjectInfo(handle) ?: continue
+        if (limit <= 0) return emptyList()
+        val forceRefresh = offset == 0
+        if (forceRefresh) {
+            handlesByStorageCache.clear()
+        }
+
+        // Dual-slot cameras (e.g. Nikon Z 5 Slot 1 + Slot 2) queried with allStorages (0xFFFFFFFF)
+        // return all Slot 1 handles before Slot 2 handles; merge per-slot newest windows sorted by
+        // captureTimestampMs descending so newest captures across both cards always appear first.
+        if (storageId == 0xFFFFFFFF.toInt()) {
+            val sids = cachedStorageIds ?: try {
+                getStorageIds()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (sids.size > 1) {
+                val windowSize = offset + limit
+                val candidates = ArrayList<UsbMediaRecord>(windowSize * sids.size)
+                val seenHandles = HashSet<Int>(windowSize * sids.size)
+                var activeSlots = 0
+                for (sid in sids) {
+                    val slotHandles = getCachedOrLoadHandles(sid, forceRefresh)
+                    if (slotHandles.isEmpty()) continue
+                    var collected = 0
+                    for (i in slotHandles.indices.reversed()) {
+                        val h = slotHandles[i]
+                        if (!seenHandles.add(h)) continue
+                        val rec = getCachedOrLoadObjectInfo(h) ?: continue
+                        candidates.add(rec)
+                        collected++
+                        if (collected >= windowSize) break
+                    }
+                    if (collected > 0) {
+                        activeSlots++
+                    }
+                }
+                if (activeSlots > 1) {
+                    candidates.sortWith { a, b ->
+                        val ta = a.captureTimestampMs
+                        val tb = b.captureTimestampMs
+                        when {
+                            ta != null && tb != null && ta != tb -> tb.compareTo(ta)
+                            ta != null && tb == null -> -1
+                            ta == null && tb != null -> 1
+                            else -> {
+                                val stemCmp = b.filename.substringBeforeLast('.')
+                                    .compareTo(a.filename.substringBeforeLast('.'))
+                                if (stemCmp != 0) {
+                                    stemCmp
+                                } else {
+                                    (b.handle.toLong() and 0xFFFFFFFFL)
+                                        .compareTo(a.handle.toLong() and 0xFFFFFFFFL)
+                                }
+                            }
+                        }
+                    }
+                    if (offset >= candidates.size) return emptyList()
+                    val end = minOf(offset + limit, candidates.size)
+                    return ArrayList(candidates.subList(offset, end))
+                }
+                if (candidates.isNotEmpty()) {
+                    if (offset >= candidates.size) return emptyList()
+                    val end = minOf(offset + limit, candidates.size)
+                    return ArrayList(candidates.subList(offset, end))
+                }
+            }
+        }
+
+        // Count offset and limit strictly in valid non-association media records so folder
+        // association handles (0x3001) never shrink a page below limit or shift item offsets.
+        val handles = getCachedOrLoadHandles(storageId, forceRefresh)
+        if (offset >= handles.size) return emptyList()
+        val results = ArrayList<UsbMediaRecord>(minOf(limit, handles.size))
+        var validSeen = 0
+        for (i in handles.indices.reversed()) {
+            val h = handles[i]
+            if (associationHandles.contains(h)) continue
+            if (validSeen < offset && objectInfoCache.containsKey(h)) {
+                validSeen++
+                continue
+            }
+            val record = getCachedOrLoadObjectInfo(h) ?: continue
+            if (validSeen < offset) {
+                validSeen++
+                continue
+            }
             results.add(record)
+            validSeen++
+            if (results.size >= limit) break
         }
         return results
     }
 
     private fun queryObjectSize64(handle: Int): Long? {
-        return try {
+        try {
             val res = sendCommand(OP_GET_OBJECT_PROP_VALUE, intArrayOf(handle, PROP_OBJECT_SIZE))
             if (res.responseCode == RESP_OK && res.data.size >= 8) {
-                ByteBuffer.wrap(res.data, 0, 8).order(ByteOrder.LITTLE_ENDIAN).long
-            } else {
-                null
+                val size = ByteBuffer.wrap(res.data, 0, 8).order(ByteOrder.LITTLE_ENDIAN).long
+                if (size > 0L) return size
             }
         } catch (_: Exception) {
-            null
         }
+        if (supportsNikonGetObjectSize) {
+            try {
+                val res = sendCommand(OP_NIKON_GET_OBJECT_SIZE, intArrayOf(handle))
+                if (res.responseCode == RESP_OK && res.data.size >= 8) {
+                    val size = ByteBuffer.wrap(res.data, 0, 8).order(ByteOrder.LITTLE_ENDIAN).long
+                    if (size > 0L) return size
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
     }
 
     @Throws(IOException::class)
@@ -271,16 +406,22 @@ class UsbPtpProtocol(
             -1L
         }
 
+        // ISO 15740 uses 0xFFFFFFFF (4 GiB - 1) as the overflow sentinel when
+        // 64-bit size queries (0x9803 / Nikon 0x9421) are unsupported. Never use
+        // bounded GetPartialObject against an unresolved sentinel or >=4 GiB files
+        // will be silently truncated at 4,294,967,295 bytes.
+        val isUnresolvedSizeSentinel = resolvedSize == 0xFFFFFFFFL
         // Standard 32-bit GetPartialObject (0x101B) supports unsigned offsets up to 4 GiB;
         // 64-bit extensions are preferred above 2 GiB when advertised and mandatory >= 4 GiB.
         val requires64Bit = resolvedSize >= 0x100000000L || startOffset > 0xFFFFFFFFL
-        val canSafelyPartial = supportsGetPartialObject &&
+        val canSafelyPartial = !isUnresolvedSizeSentinel &&
+            supportsGetPartialObject &&
             (!requires64Bit || supportsGetPartialObject64)
         val usePartial = resolvedSize > 0L &&
             canSafelyPartial &&
             (startOffset > 0L || resolvedSize >= PARTIAL_THRESHOLD_BYTES)
 
-        if (startOffset > 0L && (!usePartial || resolvedSize <= 0L)) {
+        if (startOffset > 0L && (!usePartial || resolvedSize <= 0L || isUnresolvedSizeSentinel)) {
             throw IOException(
                 "Camera does not support resumable partial read at offset=$startOffset (size=$resolvedSize)",
             )
@@ -307,7 +448,13 @@ class UsbPtpProtocol(
         ) { buf, off, len, total ->
             out.write(buf, off, len)
             totalWritten += len
-            val reportedTotal = if (total > 0L) total else maxOf(resolvedSize, totalWritten)
+            val reportedTotal = if (total > 0L) {
+                total
+            } else if (isUnresolvedSizeSentinel) {
+                -1L
+            } else {
+                maxOf(resolvedSize, totalWritten)
+            }
             onProgress?.invoke(len.toLong(), reportedTotal)
         }
         assertOk(res, OP_GET_OBJECT)
@@ -515,6 +662,7 @@ class UsbPtpProtocol(
             }
 
             val headerBytes = ByteArray(UsbPtpContainer.HEADER_SIZE)
+            var sawDataForCurrentTx = false
             try {
                 while (true) {
                     readFullyFromStream(headerBytes, 0, UsbPtpContainer.HEADER_SIZE, allowBoundaryZlp = true)
@@ -532,6 +680,23 @@ class UsbPtpProtocol(
 
                     when (type) {
                         UsbPtpContainer.TYPE_DATA -> {
+                            if (respTxId in 1 until txId && !isIndeterminateData) {
+                                // Late bounded DATA container from an earlier cancelled transaction:
+                                // drain and discard its payload without delivering to caller.
+                                val staleBytes = totalLength - UsbPtpContainer.HEADER_SIZE
+                                drainBoundedDataPayload(
+                                    expectedDataBytes = staleBytes,
+                                    txId = txId,
+                                    cancellable = cancellable,
+                                    transferToken = transferToken,
+                                )
+                                continue
+                            }
+                            if (respTxId != txId) {
+                                abortInFlightTransaction(txId)
+                                throw IOException("Transaction ID mismatch in USB DATA: expected=$txId got=$respTxId")
+                            }
+                            sawDataForCurrentTx = true
                             try {
                                 if (isIndeterminateData) {
                                     // Indeterminate >=4 GiB single-container stream: drain until
@@ -627,6 +792,11 @@ class UsbPtpProtocol(
                             } else {
                                 ByteArray(0)
                             }
+                            if (respTxId in 1 until txId && !sawDataForCurrentTx) {
+                                // Discard delayed RESPONSE (e.g. 0x201F Transaction Cancelled) from an
+                                // earlier aborted transaction so the current transaction stays aligned.
+                                continue
+                            }
                             if (respTxId != txId) {
                                 throw IOException("Transaction ID mismatch: expected=$txId got=$respTxId")
                             }
@@ -653,6 +823,62 @@ class UsbPtpProtocol(
                 }
             } finally {
                 activeTxId = 0
+            }
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun drainBoundedDataPayload(
+        expectedDataBytes: Long,
+        txId: Int,
+        cancellable: Boolean,
+        transferToken: Long,
+    ) {
+        var totalDrained = 0L
+        var consecutiveZlps = 0
+        while (totalDrained < expectedDataBytes) {
+            if (cancellable && isTransferCancelled(transferToken)) {
+                abortInFlightTransaction(txId)
+                throw UsbTransferCancelledException()
+            }
+            val remaining = expectedDataBytes - totalDrained
+            if (carryOffset < carryLen) {
+                val take = minOf(remaining, (carryLen - carryOffset).toLong()).toInt()
+                carryOffset += take
+                totalDrained += take
+                consecutiveZlps = 0
+                if (carryOffset >= carryLen) {
+                    carryOffset = 0
+                    carryLen = 0
+                }
+                continue
+            }
+            val n = channel.bulkIn(carryBuf, alignedReadChunkSize)
+            if (n < 0) {
+                abortInFlightTransaction(txId)
+                throw IOException(
+                    "USB bulkIn failed ($n) while draining stale USB DATA at $totalDrained/$expectedDataBytes",
+                )
+            }
+            if (n == 0) {
+                consecutiveZlps++
+                if (consecutiveZlps > 2) {
+                    abortInFlightTransaction(txId)
+                    throw IOException(
+                        "Unexpected repeated ZLP draining stale USB DATA at $totalDrained/$expectedDataBytes",
+                    )
+                }
+                continue
+            }
+            consecutiveZlps = 0
+            val take = minOf(remaining, n.toLong()).toInt()
+            totalDrained += take
+            if (take < n) {
+                carryOffset = take
+                carryLen = n
+            } else {
+                carryOffset = 0
+                carryLen = 0
             }
         }
     }
@@ -757,6 +983,9 @@ class UsbPtpProtocol(
                 continue
             }
             val n = channel.bulkIn(carryBuf, alignedReadChunkSize)
+            if (n < 0) {
+                throw IOException("USB bulkIn failed ($n) (written=$written/$length)")
+            }
             if (n == 0) {
                 if (allowBoundaryZlp && written == 0 && consecutiveZlps < 2) {
                     consecutiveZlps++
@@ -798,6 +1027,7 @@ class UsbPtpProtocol(
         const val OP_GET_THUMB = 0x100A
         const val OP_GET_PARTIAL_OBJECT = 0x101B
         const val OP_NIKON_GET_LARGE_THUMB = 0x90C4
+        const val OP_NIKON_GET_OBJECT_SIZE = 0x9421
         const val OP_NIKON_GET_PARTIAL_OBJECT_EX = 0x9431
         const val OP_GET_PARTIAL_OBJECT_64 = 0x95C1
         const val OP_GET_OBJECT_PROP_VALUE = 0x9803

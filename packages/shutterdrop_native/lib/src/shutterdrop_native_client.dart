@@ -701,6 +701,12 @@ class ShutterDropNative {
     String? dateTimeOriginal,
     String? make,
     String? model,
+    String? lensModel,
+    String? focalLength,
+    String? aperture,
+    String? shutterSpeed,
+    int? iso,
+    bool stripGps = false,
   }) async {
     if (filePath.trim().isEmpty) return false;
     final ok = await _invokeSafe<bool>('stampJpegExif', {
@@ -709,6 +715,16 @@ class ShutterDropNative {
         'dateTimeOriginal': dateTimeOriginal.trim(),
       if (make != null && make.trim().isNotEmpty) 'make': make.trim(),
       if (model != null && model.trim().isNotEmpty) 'model': model.trim(),
+      if (lensModel != null && lensModel.trim().isNotEmpty)
+        'lensModel': lensModel.trim(),
+      if (focalLength != null && focalLength.trim().isNotEmpty)
+        'focalLength': focalLength.trim(),
+      if (aperture != null && aperture.trim().isNotEmpty)
+        'aperture': aperture.trim(),
+      if (shutterSpeed != null && shutterSpeed.trim().isNotEmpty)
+        'shutterSpeed': shutterSpeed.trim(),
+      if (iso != null && iso > 0) 'iso': iso,
+      if (stripGps) 'stripGps': true,
     });
     return ok == true;
   }
@@ -724,6 +740,38 @@ class ShutterDropNative {
       'key': key,
       'values': values,
     });
+  }
+
+  /// Strict variant of [getStringList] that catches [MissingPluginException]
+  /// only (returning `const []` in unit tests without a native channel) while
+  /// letting [PlatformException] and other native channel errors propagate.
+  Future<List<String>> getStringListStrict(String key) async {
+    if (kIsWeb) return const [];
+    try {
+      final list = await _method.invokeMethod<List<Object?>>(
+        'getStringList',
+        {'key': key},
+      );
+      if (list == null) return const [];
+      return list.map((e) => e.toString()).toList(growable: false);
+    } on MissingPluginException {
+      return const [];
+    }
+  }
+
+  /// Strict variant of [setStringList] that catches [MissingPluginException]
+  /// only (no-op in unit tests without a native channel) while letting
+  /// [PlatformException] and other native channel errors propagate.
+  Future<void> setStringListStrict(String key, List<String> values) async {
+    if (kIsWeb) return;
+    try {
+      await _method.invokeMethod<void>('setStringList', {
+        'key': key,
+        'values': values,
+      });
+    } on MissingPluginException {
+      return;
+    }
   }
 
   // --- App Version & External Browser ---
