@@ -125,13 +125,6 @@ jobs:
           flutter analyze
           flutter test
 
-      - name: Run Android native unit tests
-        run: |
-          cd app
-          flutter build apk --config-only --target-platform android-arm64
-          cd android
-          ./gradlew :shutterdrop_native:testDebugUnitTest
-
       - name: Build production arm64-v8a Release APK
         run: |
           cd app
@@ -141,6 +134,11 @@ jobs:
             --split-debug-info=build/app/outputs/symbols-prod \
             --obfuscate \
             --dart-define=ENABLE_DEMO_SIM=false
+
+      - name: Run Android native unit tests
+        run: |
+          cd app/android
+          ./gradlew :shutterdrop_native:testDebugUnitTest
 
       - name: Audit built APK
         run: |
