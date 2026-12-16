@@ -62,16 +62,13 @@ List<GalleryDayGroup> groupMediaByCaptureDay(
 
   for (var i = 0; i < items.length; i++) {
     final item = items[i];
+    final key = CameraSessionController.captureDayKeyOf(item);
     final dt = (item.captureDate ?? item.exif?.dateTaken)?.toLocal();
-    final String key;
     final String label;
     if (dt == null) {
-      key = 'unknown';
       label = '未知日期';
     } else {
       final d = DateTime(dt.year, dt.month, dt.day);
-      key =
-          '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
       if (d == today) {
         label = '今天 · ${d.month}月${d.day}日';
       } else if (d == yesterday) {
@@ -282,6 +279,16 @@ class _GalleryScreenState extends State<GalleryScreen> {
     _autoScrollVelocity = 0.0;
   }
 
+  void _resetDragSelectSilently() {
+    if (!_isDragSelecting && _autoScrollTimer == null) return;
+    _stopEdgeAutoScroll();
+    _lastDragGlobalPos = null;
+    _isDragSelecting = false;
+    _dragAnchorIndex = -1;
+    _dragLastIndex = -1;
+    _dragVisibleItems = const <CameraMediaItem>[];
+  }
+
   void _endDragSelect() {
     if (!_isDragSelecting) return;
     _stopEdgeAutoScroll();
@@ -298,6 +305,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
     BuildContext context,
     CameraSessionController controller,
   ) async {
+    await controller.waitForPendingDaySelections();
+    if (!context.mounted) return;
     final selectedItems = controller.allMedia
         .where((m) => controller.selectedIds.contains(m.id))
         .toList(growable: false);
@@ -489,6 +498,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
     final c = context.sdColors;
     final controller = widget.controller;
     if (!controller.isConnected) {
+      _resetDragSelectSilently();
+      _selectionMode = false;
       _syncSelectionBarVisibility(false);
       return DecoratedBox(
         decoration: BoxDecoration(
@@ -598,8 +609,12 @@ class _GalleryScreenState extends State<GalleryScreen> {
     }
 
     final items = controller.filteredMedia;
+    if (controller.isLoadingMedia || items.isEmpty) {
+      _resetDragSelectSilently();
+    }
     final untransferredCount =
-        controller.allMedia.where((m) => !controller.isTransferred(m)).length;
+        items.where(controller.isUntransferredForCurrentMode).length;
+    final countSuffix = controller.hasMoreMedia ? '+' : '';
     final selectedCount = controller.selectedIds.length;
     final isMultiSelectActive = _selectionMode || selectedCount > 0;
     _syncSelectionBarVisibility(isMultiSelectActive);
@@ -702,7 +717,12 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                     InkWell(
                                       key: const Key(
                                           'btn_select_all_untransferred'),
-                                      onTap: controller.selectAllUntransferred,
+                                      onTap: controller.isExpandingUntransferred
+                                          ? null
+                                          : () => unawaited(
+                                                controller
+                                                    .selectAllUntransferred(),
+                                              ),
                                       borderRadius: BorderRadius.circular(999),
                                       child: Container(
                                         height: 30,
@@ -718,9 +738,11 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                             color: const Color(0x36FFFFFF),
                                           ),
                                         ),
-                                        child: const Text(
-                                          '全选未导入',
-                                          style: TextStyle(
+                                        child: Text(
+                                          controller.isExpandingUntransferred
+                                              ? '扫描未导入…'
+                                              : '全选未导入',
+                                          style: const TextStyle(
                                             fontSize: 12,
                                             fontWeight: FontWeight.w700,
                                             color: Color(0xFFFFF8EA),
@@ -734,7 +756,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   children: [
                                     Expanded(
                                       child: Text(
-                                        '${items.length} 张 · 未导入 $untransferredCount',
+                                        '${items.length}$countSuffix 张 · 未导入 $untransferredCount$countSuffix',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
@@ -751,10 +773,22 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                     const SizedBox(width: 8),
                                     _ViewModeSegmentedPill(
                                       isContactSheet: _isContactSheetView,
-                                      onSelectGrid: () => setState(
-                                          () => _isContactSheetView = false),
-                                      onSelectContactSheet: () => setState(
-                                          () => _isContactSheetView = true),
+                                      onSelectGrid: () {
+                                        _endDragSelect();
+                                        if (_isContactSheetView) {
+                                          setState(
+                                            () => _isContactSheetView = false,
+                                          );
+                                        }
+                                      },
+                                      onSelectContactSheet: () {
+                                        _endDragSelect();
+                                        if (!_isContactSheetView) {
+                                          setState(
+                                            () => _isContactSheetView = true,
+                                          );
+                                        }
+                                      },
                                     ),
                                     const SizedBox(width: 8),
                                     Tooltip(
@@ -979,40 +1013,82 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     ),
                   )
                 : items.isEmpty
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.photo_library_outlined,
-                                size: 36,
-                                color: c.textMuted,
+                    ? controller.isScanningFilteredMedia
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 24,
+                                    height: 24,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.2,
+                                      color: c.accent,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    '正在扫描更早照片…',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textSecondary,
+                                    ),
+                                  ),
+                                  if (hasActiveFilter) ...[
+                                    const SizedBox(height: 14),
+                                    OutlinedButton(
+                                      onPressed: () {
+                                        controller.setStorageFilter(null);
+                                        controller.setMediaFilter(
+                                          MediaFilter.all,
+                                        );
+                                      },
+                                      child: const Text('重置筛选'),
+                                    ),
+                                  ],
+                                ],
                               ),
-                              const SizedBox(height: 10),
-                              Text(
-                                '当前筛选条件下没有媒体文件',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w500,
-                                  color: c.textSecondary,
-                                ),
+                            ),
+                          )
+                        : Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.photo_library_outlined,
+                                    size: 36,
+                                    color: c.textMuted,
+                                  ),
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    '当前筛选条件下没有媒体文件',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.textSecondary,
+                                    ),
+                                  ),
+                                  if (hasActiveFilter) ...[
+                                    const SizedBox(height: 14),
+                                    OutlinedButton(
+                                      onPressed: () {
+                                        controller.setStorageFilter(null);
+                                        controller.setMediaFilter(
+                                          MediaFilter.all,
+                                        );
+                                      },
+                                      child: const Text('重置筛选'),
+                                    ),
+                                  ],
+                                ],
                               ),
-                              if (hasActiveFilter) ...[
-                                const SizedBox(height: 14),
-                                OutlinedButton(
-                                  onPressed: () {
-                                    controller.setStorageFilter(null);
-                                    controller.setMediaFilter(MediaFilter.all);
-                                  },
-                                  child: const Text('重置筛选'),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      )
+                            ),
+                          )
                     : RefreshIndicator(
                         color: c.accent,
                         onRefresh: controller.reloadMedia,
@@ -1120,7 +1196,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Text(
-                                    '已选 $selectedCount 项',
+                                    controller.isExpandingDaySelection
+                                        ? '全选加载 $selectedCount+ 项'
+                                        : '已选 $selectedCount 项',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
@@ -1251,13 +1329,16 @@ class _GalleryScreenState extends State<GalleryScreen> {
                               child: InkWell(
                                 key: const Key('btn_batch_guest_drop'),
                                 borderRadius: BorderRadius.circular(13),
-                                onTap: () {
+                                onTap: () async {
+                                  await controller.waitForPendingDaySelections();
+                                  if (!mounted) return;
                                   final selectedItems = controller.allMedia
                                       .where(
                                         (m) =>
                                             controller.selectedIds.contains(m.id),
                                       )
                                       .toList(growable: false);
+                                  if (selectedItems.isEmpty) return;
                                   _exitSelectionModeAndClear();
                                   widget.onOpenGuestDrop!(selectedItems);
                                 },
@@ -1303,14 +1384,23 @@ class _GalleryScreenState extends State<GalleryScreen> {
                           constraints: const BoxConstraints(maxWidth: 112),
                           child: _CompactBatchImportButton(
                             key: const Key('btn_batch_import_originals'),
-                            label: controller.importQualityMode ==
-                                    ImportQualityMode.fast2k
-                                ? '2K 导 $selectedCount 张'
-                                : '导入 $selectedCount 张',
+                            isLoading: controller.isExpandingDaySelection,
+                            label: controller.isExpandingDaySelection
+                                ? (controller.isExpandingUntransferred
+                                    ? '扫描未导入…'
+                                    : '加载当天…')
+                                : (controller.importQualityMode ==
+                                        ImportQualityMode.fast2k
+                                    ? '2K 导 $selectedCount 张'
+                                    : '导入 $selectedCount 张'),
                             tone: c.isDark
                                 ? WildlightButtonTone.ember
                                 : WildlightButtonTone.amber,
-                            onPressed: () {
+                            onPressed: () async {
+                              await controller.waitForPendingDaySelections();
+                              if (!mounted || controller.selectedIds.isEmpty) {
+                                return;
+                              }
                               controller.enqueueSelected();
                               if (_selectionMode) {
                                 setState(() => _selectionMode = false);
@@ -1426,11 +1516,15 @@ class _GalleryScreenState extends State<GalleryScreen> {
             SliverToBoxAdapter(
               child: _DaySectionHeader(
                 group: group,
-                allSelected: group.items
-                    .every((m) => controller.selectedIds.contains(m.id)),
+                isFullyLoaded: controller.isDayFullyLoaded(group.dayKey),
+                isExpanding: controller.isDayExpanding(group.dayKey),
+                allSelected: controller.isDayFullyLoaded(group.dayKey) &&
+                    group.items.isNotEmpty &&
+                    group.items
+                        .every((m) => controller.selectedIds.contains(m.id)),
                 onToggleSelectDay: () {
                   HapticFeedback.selectionClick();
-                  controller.toggleSelectionGroup(group.items.map((m) => m.id));
+                  unawaited(controller.toggleDaySelection(group.dayKey));
                 },
               ),
             ),
@@ -1479,6 +1573,36 @@ class _GalleryScreenState extends State<GalleryScreen> {
               ),
             ),
           ],
+          if (controller.isScanningFilteredMedia ||
+              controller.isLoadingMoreMedia)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.8,
+                        color: c.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      controller.isScanningFilteredMedia
+                          ? '正在扫描更早照片…'
+                          : '正在加载更多照片…',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           SliverToBoxAdapter(child: SizedBox(height: bottomPad)),
         ],
       ),
@@ -1670,17 +1794,25 @@ class _FilterCapsule extends StatelessWidget {
 class _DaySectionHeader extends StatelessWidget {
   const _DaySectionHeader({
     required this.group,
+    required this.isFullyLoaded,
+    required this.isExpanding,
     required this.allSelected,
     required this.onToggleSelectDay,
   });
 
   final GalleryDayGroup group;
+  final bool isFullyLoaded;
+  final bool isExpanding;
   final bool allSelected;
   final VoidCallback onToggleSelectDay;
 
   @override
   Widget build(BuildContext context) {
     final c = context.sdColors;
+    final actionColor = (allSelected || isExpanding)
+        ? c.textSecondary
+        : (c.isDark ? ShutterDropPalette.honey : ShutterDropPalette.moss);
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 12, 12, 6),
       child: Row(
@@ -1703,7 +1835,7 @@ class _DaySectionHeader extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 Text(
-                  '${group.items.length} 张',
+                  '${group.items.length}${isFullyLoaded ? '' : '+'} 张',
                   style: TextStyle(
                     fontSize: 11.5,
                     fontFamily: 'monospace',
@@ -1720,17 +1852,31 @@ class _DaySectionHeader extends StatelessWidget {
             borderRadius: BorderRadius.circular(999),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              child: Text(
-                allSelected ? '取消当天' : '全选当天',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: allSelected
-                      ? c.textSecondary
-                      : (c.isDark
-                          ? ShutterDropPalette.honey
-                          : ShutterDropPalette.moss),
-                ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (isExpanding) ...[
+                    SizedBox(
+                      width: 11,
+                      height: 11,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.7,
+                        color: c.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                  ],
+                  Text(
+                    isExpanding
+                        ? '加载当天…'
+                        : (allSelected ? '取消当天' : '全选当天'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: actionColor,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -2271,11 +2417,13 @@ class _CompactBatchImportButton extends StatelessWidget {
     required this.label,
     required this.tone,
     required this.onPressed,
+    this.isLoading = false,
   });
 
   final String label;
   final WildlightButtonTone tone;
   final VoidCallback onPressed;
+  final bool isLoading;
 
   @override
   Widget build(BuildContext context) {
@@ -2324,7 +2472,17 @@ class _CompactBatchImportButton extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.download_rounded, size: 17, color: fgColor),
+                if (isLoading)
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: fgColor,
+                    ),
+                  )
+                else
+                  Icon(Icons.download_rounded, size: 17, color: fgColor),
                 const SizedBox(width: 6),
                 Text(
                   label,

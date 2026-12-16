@@ -224,27 +224,29 @@ class _TransferSheetState extends State<TransferSheet> {
       builder: (context, _) {
         final c = context.sdColors;
         final batch = controller.transferBatch;
-        final tasks = controller.tasks;
+        final visibleTasks = controller.tasks
+            .where((t) => t.status != TransferStatus.cancelled)
+            .toList(growable: false);
         final cleanModel = formatCleanCameraModel(
           controller.cameraModel,
           controller.activeBrand,
         );
 
-        final activeDownloading = tasks
+        final activeDownloading = visibleTasks
             .where(
               (t) =>
                   t.status == TransferStatus.downloading &&
                   !t.isPublishingToGallery,
             )
             .toList(growable: false);
-        final activePublishing = tasks
+        final activePublishing = visibleTasks
             .where(
               (t) =>
                   t.status == TransferStatus.downloading &&
                   t.isPublishingToGallery,
             )
             .toList(growable: false);
-        final activeQueued = tasks.reversed
+        final activeQueued = visibleTasks.reversed
             .where((t) => t.status == TransferStatus.queued)
             .toList(growable: false);
         final activeTasks = <TransferTaskItem>[
@@ -252,12 +254,17 @@ class _TransferSheetState extends State<TransferSheet> {
           ...activePublishing,
           ...activeQueued,
         ];
-        final failedTasks = tasks
+        final failedTasks = visibleTasks
             .where((t) => t.status == TransferStatus.failed)
             .toList(growable: false);
-        final completedTasks = tasks
+        final completedTasks = visibleTasks
             .where((t) => t.status == TransferStatus.completed)
             .toList(growable: false);
+        final showCompletedHeader =
+            (batch.isCompleted && failedTasks.isEmpty) ||
+            (activeTasks.isEmpty &&
+                failedTasks.isEmpty &&
+                completedTasks.isNotEmpty);
 
         return Container(
           key: const Key('sheet_transfer_progress'),
@@ -298,14 +305,20 @@ class _TransferSheetState extends State<TransferSheet> {
                   ),
                 ),
                 const SizedBox(height: 14),
-                if (batch.isCompleted && failedTasks.isEmpty)
-                  _buildCompletedHeader(context, c, batch)
-                else if (tasks.isEmpty)
+                if (visibleTasks.isEmpty)
                   _buildEmptyHeader(c)
+                else if (showCompletedHeader)
+                  _buildCompletedHeader(
+                    context,
+                    c,
+                    batch.isCompleted
+                        ? batch
+                        : _synthesizeCompletedSnapshot(completedTasks),
+                  )
                 else
                   _buildProgressOrFailureHeader(context, c, batch, cleanModel),
 
-                if (tasks.isNotEmpty) ...[
+                if (visibleTasks.isNotEmpty) ...[
                   const SizedBox(height: 14),
                   InkWell(
                     key: const Key('btn_transfer_expand_handle'),
@@ -318,8 +331,8 @@ class _TransferSheetState extends State<TransferSheet> {
                         children: [
                           Text(
                             _expanded
-                                ? '收起列表 (${tasks.length} 项)'
-                                : '全部 ${tasks.length} 项',
+                                ? '收起列表 (${visibleTasks.length} 项)'
+                                : '全部 ${visibleTasks.length} 项',
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w700,
@@ -343,7 +356,7 @@ class _TransferSheetState extends State<TransferSheet> {
                   ),
                 ],
 
-                if (_expanded && tasks.isNotEmpty) ...[
+                if (_expanded && visibleTasks.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Divider(height: 1, color: c.border),
                   const SizedBox(height: 12),
@@ -433,11 +446,44 @@ class _TransferSheetState extends State<TransferSheet> {
     );
   }
 
+  TransferBatchSnapshot _synthesizeCompletedSnapshot(
+    List<TransferTaskItem> completedTasks,
+  ) {
+    var totalBytes = 0;
+    for (final t in completedTasks) {
+      if (t.isFast2kStill && t.bytesReceived > 0) {
+        totalBytes += t.bytesReceived;
+      } else {
+        totalBytes += t.item.sizeBytes > 0 ? t.item.sizeBytes : t.bytesReceived;
+      }
+    }
+    return TransferBatchSnapshot(
+      batchId: 0,
+      totalCount: completedTasks.length,
+      completedCount: completedTasks.length,
+      failedCount: 0,
+      activeCount: 0,
+      currentIndex: completedTasks.length,
+      currentTask: null,
+      totalBytes: totalBytes,
+      transferredBytes: totalBytes,
+      overallProgress: 1.0,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      elapsed: Duration.zero,
+      completedAt: null,
+      failureSummary: null,
+    );
+  }
+
   Widget _buildCompletedHeader(
     BuildContext context,
     ShutterDropPalette c,
     TransferBatchSnapshot batch,
   ) {
+    final summaryText = batch.elapsed > Duration.zero
+        ? '共 ${formatTransferBytes(batch.totalBytes)} · 用时 ${formatTransferElapsedZh(batch.elapsed)}'
+        : '共 ${formatTransferBytes(batch.totalBytes)}';
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -475,7 +521,7 @@ class _TransferSheetState extends State<TransferSheet> {
         ),
         const SizedBox(height: 5),
         Text(
-          '共 ${formatTransferBytes(batch.totalBytes)} · 用时 ${formatTransferElapsedZh(batch.elapsed)}',
+          summaryText,
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 12,
@@ -639,7 +685,11 @@ class _TransferSheetState extends State<TransferSheet> {
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          formatTransferBytes(currentTask.item.sizeBytes),
+                          currentTask.isFast2kStill
+                              ? (currentTask.bytesReceived > 0
+                                  ? '2K · ${formatTransferBytes(currentTask.bytesReceived)}'
+                                  : '极速 2K')
+                              : formatTransferBytes(currentTask.item.sizeBytes),
                           style: TextStyle(
                             fontSize: 12,
                             fontFamily: 'monospace',
@@ -874,81 +924,102 @@ class _TransferSheetState extends State<TransferSheet> {
     );
   }
 
+  static String _friendlyShareError(Object error) {
+    final raw = error.toString().trim();
+    const badStatePrefix = 'Bad state: ';
+    if (raw.startsWith(badStatePrefix)) {
+      return raw.substring(badStatePrefix.length);
+    }
+    return raw.isEmpty ? '分享失败，请重试' : raw;
+  }
+
   Future<void> _shareCompletedTask(
     BuildContext context,
     TransferTaskItem task,
   ) async {
-    if (!task.item.isRaw) {
-      await widget.controller.shareCompletedTask(task);
-      return;
-    }
-    final choice = await showModalBottomSheet<bool>(
-      context: context,
-      useSafeArea: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetCtx) {
-        final sc = sheetCtx.sdColors;
-        return EditorialModalSheetScaffold(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: sc.borderStrong,
-                      borderRadius: BorderRadius.circular(999),
+    try {
+      if (!task.item.isRaw || task.isFast2kStill) {
+        await widget.controller.shareCompletedTask(task);
+        return;
+      }
+      final choice = await showModalBottomSheet<bool>(
+        context: context,
+        useSafeArea: true,
+        backgroundColor: Colors.transparent,
+        builder: (sheetCtx) {
+          final sc = sheetCtx.sdColors;
+          return EditorialModalSheetScaffold(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: sc.borderStrong,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  '分享 ${task.item.filename}',
-                  style: TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w800,
-                    fontFamilyFallback: ShutterDropPalette.serifFontFallback,
-                    color: sc.textPrimary,
+                  const SizedBox(height: 14),
+                  Text(
+                    '分享 ${task.item.filename}',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w800,
+                      fontFamilyFallback: ShutterDropPalette.serifFontFallback,
+                      color: sc.textPrimary,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                TactileSurfaceCard(
-                  radius: 16,
-                  child: Column(
-                    children: [
-                      ListTile(
-                        key: const Key('btn_share_raw_original'),
-                        leading: Icon(Icons.raw_on_rounded, color: sc.accent),
-                        title: Text('分享原格式 RAW (.${task.item.formatTag})'),
-                        subtitle: const Text('保留完整原始传感器数据'),
-                        onTap: () => Navigator.of(sheetCtx).pop(true),
-                      ),
-                      Divider(height: 1, indent: 56, color: sc.border),
-                      ListTile(
-                        key: const Key('btn_share_raw_preview'),
-                        leading: Icon(Icons.image_outlined, color: sc.accent),
-                        title: const Text('分享高清预览 JPEG'),
-                        subtitle: const Text('适合直接发给朋友或社交平台'),
-                        onTap: () => Navigator.of(sheetCtx).pop(false),
-                      ),
-                    ],
+                  const SizedBox(height: 12),
+                  TactileSurfaceCard(
+                    radius: 16,
+                    child: Column(
+                      children: [
+                        ListTile(
+                          key: const Key('btn_share_raw_original'),
+                          leading:
+                              Icon(Icons.raw_on_rounded, color: sc.accent),
+                          title: Text('分享原格式 RAW (.${task.item.formatTag})'),
+                          subtitle: const Text('保留完整原始传感器数据'),
+                          onTap: () => Navigator.of(sheetCtx).pop(true),
+                        ),
+                        Divider(height: 1, indent: 56, color: sc.border),
+                        ListTile(
+                          key: const Key('btn_share_raw_preview'),
+                          leading:
+                              Icon(Icons.image_outlined, color: sc.accent),
+                          title: const Text('分享高清预览 JPEG'),
+                          subtitle: const Text('适合直接发给朋友或社交平台'),
+                          onTap: () => Navigator.of(sheetCtx).pop(false),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        );
-      },
-    );
-    if (choice != null) {
-      await widget.controller.shareCompletedTask(
-        task,
-        preferOriginalRaw: choice,
+          );
+        },
       );
+      if (choice != null) {
+        await widget.controller.shareCompletedTask(
+          task,
+          preferOriginalRaw: choice,
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        showWildlightSnackBar(
+          context,
+          _friendlyShareError(e),
+          isError: true,
+        );
+      }
     }
   }
 
@@ -962,7 +1033,11 @@ class _TransferSheetState extends State<TransferSheet> {
         task.status == TransferStatus.queued;
     final isFailed = task.status == TransferStatus.failed;
     final isCompleted = task.status == TransferStatus.completed;
-    final sizeText = formatTransferBytes(task.item.sizeBytes);
+    final sizeText = task.isFast2kStill
+        ? (task.bytesReceived > 0
+            ? '2K · ${formatTransferBytes(task.bytesReceived)}'
+            : '极速 2K')
+        : formatTransferBytes(task.item.sizeBytes);
     final pct = (task.progress * 100).round().clamp(0, 100);
 
     Widget rowContent = InkWell(

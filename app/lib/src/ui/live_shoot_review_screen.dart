@@ -587,25 +587,52 @@ class _LiveShootReviewScreenState extends State<LiveShootReviewScreen> {
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    child: WildlightGradientButton(
-                      key: const Key('btn_live_review_save_original'),
-                      label: item != null && cam.isTransferred(item)
-                          ? '已保存原片'
-                          : '存原片',
-                      icon: const Icon(Icons.download_rounded, size: 18),
-                      tone: WildlightButtonTone.ember,
-                      height: 46,
-                      onPressed: item == null || !cam.isConnected
-                          ? null
-                          : () {
-                              cam.enqueueItems([item]);
-                              showWildlightSnackBar(
-                                context,
-                                '已加入原片导入队列：${item.filename}',
-                                bottomMargin: 24,
-                              );
-                              widget.onStartedTransfer?.call();
-                            },
+                    child: Builder(
+                      builder: (context) {
+                        final alreadyImported =
+                            item != null && cam.isTransferred(item);
+                        final activeTask = item == null
+                            ? null
+                            : cam.tasks
+                                .where(
+                                  (t) =>
+                                      t.item.id == item.id &&
+                                      (t.status == TransferStatus.downloading ||
+                                          t.status == TransferStatus.queued),
+                                )
+                                .firstOrNull;
+                        final isImportingThis = activeTask != null;
+                        final saveLabel = isImportingThis
+                            ? '导入中 ${(activeTask.progress * 100).round().clamp(0, 99)}%'
+                            : (alreadyImported ? '✓ 已保存原片' : '存原片');
+                        final disabled = item == null ||
+                            !cam.isConnected ||
+                            alreadyImported ||
+                            isImportingThis;
+
+                        return WildlightGradientButton(
+                          key: const Key('btn_live_review_save_original'),
+                          label: saveLabel,
+                          icon: Icon(
+                            alreadyImported
+                                ? Icons.check_rounded
+                                : Icons.download_rounded,
+                            size: 18,
+                          ),
+                          tone: WildlightButtonTone.ember,
+                          height: 46,
+                          onPressed: disabled
+                              ? null
+                              : () {
+                                  cam.enqueueItems([item]);
+                                  showWildlightSnackBar(
+                                    context,
+                                    '已加入原片导入队列：${item.filename}',
+                                    bottomMargin: 24,
+                                  );
+                                },
+                        );
+                      },
                     ),
                   ),
                 ],

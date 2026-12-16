@@ -57,6 +57,17 @@ final Uint8List _tinyPng1x1 = Uint8List.fromList(
   ),
 );
 
+Future<void> _waitForTransferIdle(
+  CameraSessionController cam, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while ((cam.isProcessingTransferQueue || cam.activeTransferCount > 0) &&
+      DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
 class _V060MockCameraSession
     implements CameraSession, CameraResumableDownloader, CameraSingleItemFetcher {
   _V060MockCameraSession({
@@ -64,13 +75,19 @@ class _V060MockCameraSession
     this.connectionKind = CameraConnectionKind.wifiPtpIp,
     this.largePreviewById = const {},
     this.failFirstDownloadAtBytes,
-  });
+    Set<String>? failFirstDownloadIds,
+    this.downloadGate,
+    this.streamSizeOverrideById = const {},
+  }) : _failOnceRemaining = Set<String>.of(failFirstDownloadIds ?? const {});
 
   final List<CameraMediaItem> items;
   @override
   final CameraConnectionKind connectionKind;
   final Map<String, Uint8List> largePreviewById;
   final int? failFirstDownloadAtBytes;
+  final Set<String> _failOnceRemaining;
+  final Completer<void>? downloadGate;
+  final Map<String, int> streamSizeOverrideById;
 
   final StreamController<CameraSessionEvent> _events =
       StreamController<CameraSessionEvent>.broadcast();
@@ -133,7 +150,12 @@ class _V060MockCameraSession
     int limit = 120,
   }) async {
     listMediaCalls++;
-    return items;
+    final scoped = storageId == null
+        ? items
+        : items.where((m) => m.storageId == storageId).toList(growable: false);
+    if (offset >= scoped.length || limit <= 0) return const [];
+    final end = (offset + limit).clamp(0, scoped.length);
+    return scoped.sublist(offset, end);
   }
 
   @override
@@ -191,8 +213,15 @@ class _V060MockCameraSession
     void Function(TransferProgress progress)? onProgress,
   }) async {
     _downloadAttempts++;
+    final gate = downloadGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
+    if (_failOnceRemaining.remove(mediaId)) {
+      throw const SocketException('Simulated transient item drop');
+    }
     final item = items.firstWhere((m) => m.id == mediaId);
-    final total = item.sizeBytes;
+    final total = streamSizeOverrideById[mediaId] ?? item.sizeBytes;
     final failAt =
         (_downloadAttempts == 1) ? failFirstDownloadAtBytes : null;
     const step = 256 * 1024;
@@ -352,7 +381,7 @@ void main() {
       await cam.connectBrandSimulator(CameraBrand.nikon);
 
       cam.enqueueItems([rawGood, rawBadThumb], mode: ImportQualityMode.fast2k);
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+      await _waitForTransferIdle(cam);
 
       // Good RAW succeeded as 2K preview: marked in preview2k ledger ONLY, NOT original ledger!
       expect(cam.isPreview2kTransferred(rawGood), isTrue);
@@ -384,9 +413,13 @@ void main() {
       await cam.connectBrandSimulator(CameraBrand.nikon);
 
       cam.enqueueItems([mov], mode: ImportQualityMode.fast2k);
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+      await _waitForTransferIdle(cam);
 
-      expect(session.fullDownloadCalls, 1);
+      expect(
+        session.fullDownloadCalls,
+        1,
+        reason: 'tasks=${cam.tasks.map((t) => '${t.status}:${t.errorMessage}').toList()}',
+      );
       expect(cam.isTransferred(mov), isTrue);
     });
   });
@@ -421,7 +454,7 @@ void main() {
       await cam.connectBrandSimulator(CameraBrand.nikon);
 
       cam.enqueueItems([bigMov]);
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await _waitForTransferIdle(cam);
 
       // First run failed at 512 KiB and preserved the .part file in resumable/
       final failedTask = cam.tasks.firstWhere((t) => t.item.id == bigMov.id);
@@ -430,7 +463,7 @@ void main() {
 
       // Retry resumes via downloadMediaFromOffset with safe 64 KiB rewind
       cam.retryFailedTransfers();
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await _waitForTransferIdle(cam);
 
       expect(session.resumedStartOffsetSeen, greaterThan(0));
       expect(session.resumedStartOffsetSeen % 4096, 0);
@@ -438,6 +471,348 @@ void main() {
       expect(doneTask.status, TransferStatus.completed);
       expect(doneTask.resumedFromPartial, isTrue);
       expect(cam.isTransferred(bigMov), isTrue);
+    });
+  });
+
+  group('Audit Fixes: Timestamp Clamping, Lazy Filter Scan, selectAllUntransferred & Queue Integrity', () {
+    test('P0: same-second burst gets +1ms tie-breaker, while retrying 12/10 after 12/14 preserves 12/10 timestamp & EXIF', () async {
+      final good2k = _buildFakeJpegWithDimensions(
+        width: 1620,
+        height: 1080,
+        totalBytes: 120 * 1024,
+      );
+      final oldDec10 = CameraMediaItem(
+        id: 'old_1210',
+        storageId: 's1',
+        storageLabel: 'SD 1',
+        filename: 'DSC_1210.JPG',
+        mediaKind: MediaKind.jpeg,
+        formatTag: 'JPG',
+        sizeBytes: 128 * 1024,
+        captureDate: DateTime(2026, 12, 10, 9, 15, 0),
+      );
+      final burstA = CameraMediaItem(
+        id: 'burst_a',
+        storageId: 's1',
+        storageLabel: 'SD 1',
+        filename: 'DSC_1214_A.JPG',
+        mediaKind: MediaKind.jpeg,
+        formatTag: 'JPG',
+        sizeBytes: 128 * 1024,
+        captureDate: DateTime(2026, 12, 14, 18, 0, 0),
+      );
+      final burstB = CameraMediaItem(
+        id: 'burst_b',
+        storageId: 's1',
+        storageLabel: 'SD 1',
+        filename: 'DSC_1214_B.JPG',
+        mediaKind: MediaKind.jpeg,
+        formatTag: 'JPG',
+        sizeBytes: 128 * 1024,
+        // Intentionally null captureDate to verify fallback to exif.dateTaken!
+        exif: CameraExifInfo(dateTaken: DateTime(2026, 12, 14, 18, 0, 0)),
+      );
+      final oldDec08Fast2k = CameraMediaItem(
+        id: 'old_1208_2k',
+        storageId: 's1',
+        storageLabel: 'SD 1',
+        filename: 'DSC_1208.NEF',
+        mediaKind: MediaKind.raw,
+        formatTag: 'NEF',
+        sizeBytes: 24 * 1024 * 1024,
+        captureDate: DateTime(2026, 12, 8, 7, 30, 0),
+      );
+
+      // Verify sortItemsForChronologicalImport honors exif.dateTaken fallback.
+      final sorted = CameraSessionController.sortItemsForChronologicalImport([
+        burstB,
+        oldDec10,
+        oldDec08Fast2k,
+      ]);
+      expect(sorted.map((m) => m.id).toList(), [
+        'old_1208_2k',
+        'old_1210',
+        'burst_b',
+      ]);
+
+      final session = _V060MockCameraSession(
+        items: [burstB, burstA, oldDec10, oldDec08Fast2k],
+        largePreviewById: {oldDec08Fast2k.id: good2k},
+        failFirstDownloadIds: {oldDec10.id},
+      );
+      final cam = CameraSessionController(simulatorStarter: (_) async => session);
+      addTearDown(cam.dispose);
+      await cam.init();
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+
+      // Batch 1: 12/10 fails transiently while 12/14 burstA & burstB succeed.
+      cam.enqueueItems([burstB, burstA, oldDec10]);
+      await _waitForTransferIdle(cam);
+
+      final doneA = cam.tasks.firstWhere((t) => t.item.id == burstA.id);
+      final doneB = cam.tasks.firstWhere((t) => t.item.id == burstB.id);
+      final burstBaseMs = DateTime(2026, 12, 14, 18, 0, 0).millisecondsSinceEpoch;
+      expect(doneA.effectiveCapturedAtMillis, burstBaseMs);
+      expect(doneB.effectiveCapturedAtMillis, burstBaseMs + 1);
+
+      // Retry failed 12/10 item via retryFailedTransfers(): MUST keep 12/10!
+      cam.retryFailedTransfers();
+      await _waitForTransferIdle(cam);
+
+      final retriedOld = cam.tasks.firstWhere((t) => t.item.id == oldDec10.id);
+      final oldBaseMs = DateTime(2026, 12, 10, 9, 15, 0).millisecondsSinceEpoch;
+      expect(retriedOld.status, TransferStatus.completed);
+      expect(
+        retriedOld.effectiveCapturedAtMillis,
+        inInclusiveRange(oldBaseMs, oldBaseMs + 999),
+      );
+
+      // Now enqueue older 12/08 photo in Fast 2K mode: EXIF DateTimeOriginal
+      // MUST stamp genuine 2026:12:08 07:30:00, never 2026:12:14!
+      cam.enqueueItems([oldDec08Fast2k], mode: ImportQualityMode.fast2k);
+      await _waitForTransferIdle(cam);
+
+      final done2k = cam.tasks.firstWhere((t) => t.item.id == oldDec08Fast2k.id);
+      final dec08BaseMs = DateTime(2026, 12, 8, 7, 30, 0).millisecondsSinceEpoch;
+      expect(done2k.status, TransferStatus.completed);
+      expect(
+        done2k.effectiveCapturedAtMillis,
+        inInclusiveRange(dec08BaseMs, dec08BaseMs + 999),
+      );
+      expect(exifStamps.isNotEmpty, isTrue);
+      expect(exifStamps.last['dateTimeOriginal'], '2026:12:08 07:30:00');
+    });
+
+    test('Lazy filter auto-scan finds videos past first 36 JPEGs instead of dead-ending empty', () async {
+      final items = <CameraMediaItem>[
+        for (var i = 0; i < 45; i++)
+          CameraMediaItem(
+            id: 'jpg_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'DSC_$i.JPG',
+            mediaKind: MediaKind.jpeg,
+            formatTag: 'JPG',
+            sizeBytes: 300 * 1024,
+            captureDate: DateTime(2026, 12, 14, 12, 0).subtract(Duration(minutes: i)),
+          ),
+        for (var i = 0; i < 3; i++)
+          CameraMediaItem(
+            id: 'vid_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'DSC_V$i.MOV',
+            mediaKind: MediaKind.video,
+            formatTag: 'MOV',
+            sizeBytes: 5 * 1024 * 1024,
+            captureDate: DateTime(2026, 12, 13, 18, 0).subtract(Duration(minutes: i)),
+          ),
+      ];
+      final session = _V060MockCameraSession(items: items);
+      final cam = CameraSessionController(simulatorStarter: (_) async => session);
+      addTearDown(cam.dispose);
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+
+      // Initially only first 36 JPEGs are loaded (0 videos in first page).
+      expect(cam.allMedia.length, CameraSessionController.mediaPageSize);
+      expect(cam.hasMoreMedia, isTrue);
+
+      cam.setMediaFilter(MediaFilter.video);
+      final deadline = DateTime.now().add(const Duration(seconds: 3));
+      while ((cam.isScanningFilteredMedia || cam.filteredMedia.length < 3) &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      expect(cam.isScanningFilteredMedia, isFalse);
+      expect(cam.filteredMedia.map((m) => m.id).toList(), ['vid_0', 'vid_1', 'vid_2']);
+    });
+
+    test('selectAllUntransferred expands lazy pages, stops after 72-item transferred tail, and honors Fast 2K ledger', () async {
+      final items = <CameraMediaItem>[
+        // 50 brand-new untransferred photos (spans >1 lazy page of 36)
+        for (var i = 0; i < 50; i++)
+          CameraMediaItem(
+            id: 'new_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'NEW_$i.JPG',
+            mediaKind: MediaKind.jpeg,
+            formatTag: 'JPG',
+            sizeBytes: 300 * 1024,
+            captureDate: DateTime(2026, 12, 14, 15, 0).subtract(Duration(minutes: i)),
+          ),
+        // 1 video that is NOT in original ledger
+        CameraMediaItem(
+          id: 'new_vid',
+          storageId: 's1',
+          storageLabel: 'SD 1',
+          filename: 'NEW_VID.MOV',
+          mediaKind: MediaKind.video,
+          formatTag: 'MOV',
+          sizeBytes: 2 * 1024 * 1024,
+          captureDate: DateTime(2026, 12, 14, 14, 0),
+        ),
+        // 90 old already-transferred photos (>72 consecutive stop threshold)
+        for (var i = 0; i < 90; i++)
+          CameraMediaItem(
+            id: 'old_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'OLD_$i.JPG',
+            mediaKind: MediaKind.jpeg,
+            formatTag: 'JPG',
+            sizeBytes: 300 * 1024,
+            captureDate: DateTime(2026, 12, 10, 12, 0).subtract(Duration(minutes: i)),
+          ),
+        // 40 ancient items past the 72-item tail (should not require full card scan)
+        for (var i = 0; i < 40; i++)
+          CameraMediaItem(
+            id: 'ancient_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'ANC_$i.JPG',
+            mediaKind: MediaKind.jpeg,
+            formatTag: 'JPG',
+            sizeBytes: 300 * 1024,
+            captureDate: DateTime(2026, 11, 1, 12, 0).subtract(Duration(minutes: i)),
+          ),
+      ];
+
+      // Pre-populate original transferred ledger for old_0..89,
+      // and preview2k ledger for new_0..4.
+      fakePrefs['shutterdrop_transferred_keys_v1'] = [
+        for (var i = 0; i < 90; i++) 's1:OLD_$i.JPG:${300 * 1024}',
+      ];
+      fakePrefs['shutterdrop_preview2k_keys_v1'] = [
+        for (var i = 0; i < 5; i++) 's1:NEW_$i.JPG:${300 * 1024}',
+      ];
+
+      final session = _V060MockCameraSession(items: items);
+      final cam = CameraSessionController(simulatorStarter: (_) async => session);
+      addTearDown(cam.dispose);
+      await cam.init();
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+
+      // In Original mode: selects all 50 new JPEGs + 1 video = 51 items!
+      await cam.selectAllUntransferred();
+      expect(cam.selectedIds.length, 51);
+      expect(cam.selectedIds.contains('new_0'), isTrue);
+      expect(cam.selectedIds.contains('new_49'), isTrue);
+      expect(cam.selectedIds.contains('new_vid'), isTrue);
+      expect(cam.selectedIds.contains('old_0'), isFalse);
+
+      // Switch to Fast 2K mode & clear selection: skips new_0..4 (already in preview2k),
+      // keeps new_5..49 (45 stills) + new_vid (video) = 46 items!
+      cam.clearSelection();
+      await cam.setImportQualityMode(ImportQualityMode.fast2k);
+      await cam.selectAllUntransferred();
+      expect(cam.selectedIds.length, 46);
+      expect(cam.selectedIds.contains('new_0'), isFalse);
+      expect(cam.selectedIds.contains('new_4'), isFalse);
+      expect(cam.selectedIds.contains('new_5'), isTrue);
+      expect(cam.selectedIds.contains('new_vid'), isTrue);
+    });
+
+    test('Cancelling queued tasks removes them and single-item retryTask preserves sibling failed tasks in transferBatch', () async {
+      final a = CameraMediaItem(
+        id: 'fail_a',
+        storageId: 's1',
+        storageLabel: 'SD 1',
+        filename: 'DSC_A.JPG',
+        mediaKind: MediaKind.jpeg,
+        formatTag: 'JPG',
+        sizeBytes: 64 * 1024,
+        captureDate: DateTime(2026, 12, 14, 10, 0, 0),
+      );
+      final b = CameraMediaItem(
+        id: 'fail_b',
+        storageId: 's1',
+        storageLabel: 'SD 1',
+        filename: 'DSC_B.JPG',
+        mediaKind: MediaKind.jpeg,
+        formatTag: 'JPG',
+        sizeBytes: 64 * 1024,
+        captureDate: DateTime(2026, 12, 14, 10, 1, 0),
+      );
+      final session = _V060MockCameraSession(
+        items: [b, a],
+        failFirstDownloadIds: {a.id, b.id},
+      );
+      final cam = CameraSessionController(simulatorStarter: (_) async => session);
+      addTearDown(cam.dispose);
+      await cam.init();
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+
+      cam.enqueueItems([a, b]);
+      await _waitForTransferIdle(cam);
+      expect(cam.transferBatch.hasPartialFailure, isTrue);
+      expect(cam.transferBatch.failedCount, 2);
+
+      // Single-item retry of `a`: `a` succeeds while `b` remains failed in the SAME batch!
+      final taskA = cam.tasks.firstWhere((t) => t.item.id == a.id);
+      cam.retryTask(taskA);
+      await _waitForTransferIdle(cam);
+
+      expect(cam.transferBatch.hasPartialFailure, isTrue);
+      expect(cam.transferBatch.failedCount, 1);
+      expect(cam.transferBatch.completedCount, 1);
+      expect(cam.transferBatch.isCompleted, isFalse);
+
+      // Verify cancelling a queued task removes it from cam.tasks cleanly.
+      final gate = Completer<void>();
+      final gatedSession = _V060MockCameraSession(
+        items: [b, a],
+        downloadGate: gate,
+      );
+      final cam2 = CameraSessionController(simulatorStarter: (_) async => gatedSession);
+      addTearDown(cam2.dispose);
+      await cam2.init();
+      await cam2.connectBrandSimulator(CameraBrand.nikon);
+
+      cam2.enqueueItems([a, b]);
+      // `a` starts downloading (blocked on gate); `b` stays queued.
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final queuedB = cam2.tasks.firstWhere((t) => t.item.id == b.id);
+      expect(queuedB.status, TransferStatus.queued);
+      cam2.cancelTask(queuedB);
+      expect(cam2.tasks.any((t) => t.item.id == b.id), isFalse);
+
+      cam2.cancelActiveTransfers();
+      gate.complete();
+      await _waitForTransferIdle(cam2);
+      expect(
+        cam2.tasks.where((t) => t.status == TransferStatus.cancelled),
+        isEmpty,
+      );
+    });
+
+    test('0xFFFFFFFF unresolved >=4 GiB sentinel skips resumable .part and streams via full downloadMedia', () async {
+      final sentinelMov = CameraMediaItem(
+        id: 'mov_4g_sentinel',
+        storageId: 's1',
+        storageLabel: 'SD 1',
+        filename: 'DSC_4G.MOV',
+        mediaKind: MediaKind.video,
+        formatTag: 'MOV',
+        sizeBytes: 0xFFFFFFFF,
+        captureDate: DateTime(2026, 12, 14, 16, 0, 0),
+      );
+      final session = _V060MockCameraSession(
+        items: [sentinelMov],
+        streamSizeOverrideById: {sentinelMov.id: 128 * 1024},
+      );
+      final cam = CameraSessionController(simulatorStarter: (_) async => session);
+      addTearDown(cam.dispose);
+      await cam.init();
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+
+      cam.enqueueItems([sentinelMov]);
+      await _waitForTransferIdle(cam);
+
+      expect(session.fullDownloadCalls, 1);
+      expect(session.resumedStartOffsetSeen, -1);
+      expect(cam.isTransferred(sentinelMov), isTrue);
     });
   });
 
@@ -564,6 +939,183 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(BatchGradeExportSheet), findsOneWidget);
       expect(find.textContaining('已自动跳过 1 个视频'), findsOneWidget);
+    });
+
+    testWidgets('全选当天 expands lazy-loaded pages to select all 110 photos of that day and stops before old tail', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 800));
+      final items = <CameraMediaItem>[
+        // 110 photos on 2026-12-12 (spans >3 lazy pages of 36)
+        for (var i = 0; i < 110; i++)
+          CameraMediaItem(
+            id: 'd12_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'DSC_${(1000 + i).toString()}.JPG',
+            mediaKind: MediaKind.jpeg,
+            formatTag: 'JPG',
+            sizeBytes: 500 * 1024,
+            captureDate: DateTime(2026, 12, 12, 18, 0).subtract(Duration(minutes: i)),
+          ),
+        // 40 older photos on 2026-12-10
+        for (var i = 0; i < 40; i++)
+          CameraMediaItem(
+            id: 'd10_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'DSC_${(2000 + i).toString()}.JPG',
+            mediaKind: MediaKind.jpeg,
+            formatTag: 'JPG',
+            sizeBytes: 500 * 1024,
+            captureDate: DateTime(2026, 12, 10, 15, 0).subtract(Duration(minutes: i)),
+          ),
+        // 40 even older photos on 2026-12-01 (should NOT need to be fetched!)
+        for (var i = 0; i < 40; i++)
+          CameraMediaItem(
+            id: 'd01_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'DSC_${(3000 + i).toString()}.JPG',
+            mediaKind: MediaKind.jpeg,
+            formatTag: 'JPG',
+            sizeBytes: 500 * 1024,
+            captureDate: DateTime(2026, 12, 1, 12, 0).subtract(Duration(minutes: i)),
+          ),
+      ];
+
+      final session = _V060MockCameraSession(
+        items: items,
+        connectionKind: CameraConnectionKind.simulator,
+      );
+      final cam = CameraSessionController(simulatorStarter: (_) async => session);
+      final flt = FilterLibraryController();
+      addTearDown(() {
+        cam.dispose();
+        flt.dispose();
+      });
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+
+      // Initially only the first 36 items are loaded via lazy pagination.
+      expect(cam.allMedia.length, CameraSessionController.mediaPageSize);
+      expect(cam.hasMoreMedia, isTrue);
+      expect(cam.isDayFullyLoaded('2026-12-12'), isFalse);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildShutterDropTheme(),
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: cam,
+              builder: (_, __) => GalleryScreen(
+                controller: cam,
+                filterController: flt,
+                onGoConnect: () {},
+                onGoTransfers: () {},
+                onOpenGuestDrop: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Header honestly indicates lazy-truncated count (`36+ 张`) before expansion.
+      expect(find.text('36+ 张'), findsOneWidget);
+      expect(find.text('全选当天'), findsOneWidget);
+
+      // Tap 全选当天: must automatically load remaining pages of 2026-12-12 and select ALL 110!
+      await tester.tap(find.byKey(const Key('btn_day_select_2026-12-12')));
+      await tester.pumpAndSettle();
+
+      expect(cam.selectedIds.length, 110);
+      expect(
+        cam.selectedIds.every((id) => id.startsWith('d12_')),
+        isTrue,
+      );
+      expect(cam.isDayFullyLoaded('2026-12-12'), isTrue);
+      // Bounded expansion stops once crossing into 2026-12-10 without scanning the 2026-12-01 tail.
+      expect(cam.allMedia.length, lessThan(190));
+      expect(find.text('110 张'), findsOneWidget);
+      expect(find.text('取消当天'), findsOneWidget);
+      expect(find.text('导入 110 张'), findsOneWidget);
+
+      // Tapping 取消当天 deselects all 110 items cleanly.
+      await tester.tap(find.byKey(const Key('btn_day_select_2026-12-12')));
+      await tester.pumpAndSettle();
+      expect(cam.selectedIds, isEmpty);
+      expect(find.text('全选当天'), findsOneWidget);
+    });
+
+    test('toggleDaySelection honors active RAW filter across lazy pages and auto-selects out-of-order stragglers until manual uncheck', () async {
+      final items = <CameraMediaItem>[
+        // 80 photos on 2026-12-12 alternating RAW and JPEG (40 RAW + 40 JPEG)
+        for (var i = 0; i < 80; i++)
+          CameraMediaItem(
+            id: 'mix_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: i.isEven ? 'DSC_$i.NEF' : 'DSC_$i.JPG',
+            mediaKind: i.isEven ? MediaKind.raw : MediaKind.jpeg,
+            formatTag: i.isEven ? 'NEF' : 'JPG',
+            sizeBytes: 1024 * 1024,
+            captureDate: DateTime(2026, 12, 12, 16, 0).subtract(Duration(minutes: i)),
+          ),
+        // 25 older photos on 2026-12-10
+        for (var i = 0; i < 25; i++)
+          CameraMediaItem(
+            id: 'older_$i',
+            storageId: 's1',
+            storageLabel: 'SD 1',
+            filename: 'OLD_$i.NEF',
+            mediaKind: MediaKind.raw,
+            formatTag: 'NEF',
+            sizeBytes: 1024 * 1024,
+            captureDate: DateTime(2026, 12, 10, 12, 0).subtract(Duration(minutes: i)),
+          ),
+        // 1 out-of-order straggler RAW from 2026-12-12 sitting at the very end of the card!
+        CameraMediaItem(
+          id: 'straggler_raw_12',
+          storageId: 's1',
+          storageLabel: 'SD 1',
+          filename: 'DSC_9999.NEF',
+          mediaKind: MediaKind.raw,
+          formatTag: 'NEF',
+          sizeBytes: 1024 * 1024,
+          captureDate: DateTime(2026, 12, 12, 9, 0),
+        ),
+      ];
+
+      final session = _V060MockCameraSession(items: items);
+      final cam = CameraSessionController(simulatorStarter: (_) async => session);
+      addTearDown(cam.dispose);
+      await cam.connectBrandSimulator(CameraBrand.nikon);
+
+      cam.setMediaFilter(MediaFilter.raw);
+      // Initially only 18 RAWs (from first 36 items) are visible.
+      expect(cam.filteredMedia.length, 18);
+
+      await cam.toggleDaySelection('2026-12-12');
+      // All 40 contiguous RAWs of 2026-12-12 are loaded and selected (0 JPEGs, 0 older RAWs).
+      expect(
+        cam.selectedIds.where((id) => id.startsWith('mix_')).length,
+        40,
+      );
+      expect(
+        cam.selectedIds.every(
+          (id) => id == 'straggler_raw_12' || int.parse(id.split('_').last).isEven,
+        ),
+        isTrue,
+      );
+
+      // Load the remaining tail page containing the out-of-order straggler: Layer 2 auto-selects it!
+      while (cam.hasMoreMedia) {
+        await cam.loadMoreMedia();
+      }
+      expect(cam.selectedIds.contains('straggler_raw_12'), isTrue);
+      expect(cam.selectedIds.length, 41);
+
+      // Unchecking 1 item flips the day back to non-full-selected.
+      cam.toggleSelection('mix_0');
+      expect(cam.selectedIds.length, 40);
     });
   });
 

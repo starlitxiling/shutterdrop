@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:camera_core/camera_core.dart';
@@ -326,6 +327,21 @@ class CameraSessionController extends ChangeNotifier {
   String? _selectedStorageId;
   MediaFilter _mediaFilter = MediaFilter.all;
   final Set<String> _selectedIds = {};
+  final Set<String> _activeFullSelectedDays = {};
+  final Set<String> _expandingDayKeys = {};
+  final Set<String> _confirmedCompleteDayKeys = {};
+  final Map<String, Future<void>> _dayExpansionFutures = {};
+  final Map<String, int> _dayExpansionGeneration = {};
+  Future<bool>? _inFlightPageLoad;
+  int _daySelectionEpoch = 0;
+  bool _isExpandingUntransferred = false;
+  Future<void>? _untransferredExpansionFuture;
+  bool _isScanningFilteredMedia = false;
+  int _filterScanGeneration = 0;
+  static const int _dayBoundaryConfirmCount = 12;
+  static const int _untransferredStopTailCount = 72;
+  static const int _maxDayAutoExpandPages = 30;
+  static const int _ptpUnresolvedSizeSentinel = 0xFFFFFFFF;
 
   final List<TransferTaskItem> _tasks = [];
   final List<TransferTaskItem> _batchTasks = [];
@@ -342,6 +358,14 @@ class CameraSessionController extends ChangeNotifier {
     if (_importQualityMode == mode) return;
     _importQualityMode = mode;
     _safeNotify();
+    if (_mediaFilter == MediaFilter.untransferred &&
+        _hasMoreMedia &&
+        filteredMedia.length < mediaPageSize &&
+        isConnected &&
+        !_isLoadingMedia) {
+      _filterScanGeneration++;
+      unawaited(_scanFilteredMediaPages(_filterScanGeneration));
+    }
     try {
       await _native.setStringList(_importModePrefKey, [mode.name]);
     } catch (_) {}
@@ -350,7 +374,7 @@ class CameraSessionController extends ChangeNotifier {
   Future<void> _publishChain = Future<void>.value();
   final Queue<Future<void>> _inFlightPublishes = Queue<Future<void>>();
   TransferTaskItem? _activeDownloadTask;
-  int? _lastAssignedCaptureMillis;
+  final Map<int, int> _lastAssignedMillisBySecond = <int, int>{};
   int? _connectedWifiFrequencyMhz;
   int? _connectedWifiLinkSpeedMbps;
   WifiProtocol? _lastWifiProtocol;
@@ -458,6 +482,71 @@ class CameraSessionController extends ChangeNotifier {
   String? get selectedStorageId => _selectedStorageId;
   MediaFilter get mediaFilter => _mediaFilter;
   Set<String> get selectedIds => Set.unmodifiable(_selectedIds);
+  bool get isExpandingDaySelection =>
+      _expandingDayKeys.isNotEmpty || _isExpandingUntransferred;
+  bool get isExpandingUntransferred => _isExpandingUntransferred;
+  bool get isScanningFilteredMedia => _isScanningFilteredMedia;
+  bool isDayExpanding(String dayKey) => _expandingDayKeys.contains(dayKey);
+
+  static DateTime? _captureDateOf(CameraMediaItem item) =>
+      item.captureDate ?? item.exif?.dateTaken;
+
+  /// Canonical local capture-day key (`YYYY-MM-DD`, or `'unknown'`) shared by
+  /// gallery per-day grouping and full-day selection across lazy pagination.
+  static String captureDayKeyOf(CameraMediaItem item) {
+    final dt = _captureDateOf(item)?.toLocal();
+    if (dt == null) return 'unknown';
+    return '${dt.year.toString().padLeft(4, '0')}-'
+        '${dt.month.toString().padLeft(2, '0')}-'
+        '${dt.day.toString().padLeft(2, '0')}';
+  }
+
+  /// Waits for any in-flight full-day or untransferred lazy expansion
+  /// before starting batch import / graded export / guest drop.
+  Future<void> waitForPendingDaySelections() async {
+    while (!_disposed &&
+        (_dayExpansionFutures.isNotEmpty ||
+            _untransferredExpansionFuture != null)) {
+      final pending = <Future<void>>[
+        ..._dayExpansionFutures.values,
+        if (_untransferredExpansionFuture != null)
+          _untransferredExpansionFuture!,
+      ];
+      await Future.wait(pending);
+    }
+  }
+
+  /// True once we know no unloaded items of [dayKey] remain at the tail of the
+  /// newest-first media stream (either the entire catalog is loaded, or we have
+  /// already loaded comfortably past [dayKey] into older dates).
+  bool isDayFullyLoaded(String dayKey) {
+    if (!_hasMoreMedia) return true;
+    if (_confirmedCompleteDayKeys.contains(dayKey)) return true;
+    return _hasLoadedPastDayBoundary(dayKey);
+  }
+
+  bool _hasLoadedPastDayBoundary(String dayKey) {
+    if (dayKey == 'unknown' || _allMedia.isEmpty) return false;
+    var lastTargetOrNewerIdx = -1;
+    for (var i = 0; i < _allMedia.length; i++) {
+      final k = captureDayKeyOf(_allMedia[i]);
+      if (k != 'unknown' && k.compareTo(dayKey) >= 0) {
+        lastTargetOrNewerIdx = i;
+      }
+    }
+    if (lastTargetOrNewerIdx < 0) return false;
+    var olderCount = 0;
+    for (var i = lastTargetOrNewerIdx + 1; i < _allMedia.length; i++) {
+      final k = captureDayKeyOf(_allMedia[i]);
+      if (k != 'unknown' && k.compareTo(dayKey) < 0) {
+        olderCount++;
+        if (olderCount >= _dayBoundaryConfirmCount) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   List<TransferTaskItem> get tasks => List.unmodifiable(_tasks);
   int get totalTransferredBytes => _totalTransferredBytes;
   double get currentSpeedMBps => _currentSpeedBytesPerSec / (1024 * 1024);
@@ -715,8 +804,8 @@ class CameraSessionController extends ChangeNotifier {
     };
     final sorted = List<CameraMediaItem>.of(items);
     sorted.sort((a, b) {
-      final da = a.captureDate;
-      final db = b.captureDate;
+      final da = _captureDateOf(a);
+      final db = _captureDateOf(b);
       if (da != null && db != null && da != db) {
         return da.compareTo(db);
       }
@@ -1229,21 +1318,32 @@ class CameraSessionController extends ChangeNotifier {
     return null;
   }
 
-  List<CameraMediaItem> get filteredMedia {
-    return _allMedia.where((item) {
-      if (_selectedStorageId != null && item.storageId != _selectedStorageId) {
-        return false;
-      }
-      return switch (_mediaFilter) {
-        MediaFilter.all => true,
-        MediaFilter.picked => isPicked(item),
-        MediaFilter.jpeg => item.mediaKind == MediaKind.jpeg,
-        MediaFilter.raw => item.mediaKind == MediaKind.raw,
-        MediaFilter.video => item.mediaKind == MediaKind.video,
-        MediaFilter.untransferred => !isTransferred(item),
-      };
-    }).toList(growable: false);
+  bool isUntransferredForCurrentMode(CameraMediaItem item) {
+    if (isTransferred(item)) return false;
+    if (_importQualityMode == ImportQualityMode.fast2k &&
+        item.mediaKind != MediaKind.video &&
+        isPreview2kTransferred(item)) {
+      return false;
+    }
+    return true;
   }
+
+  bool _matchesActiveFilter(CameraMediaItem item) {
+    if (_selectedStorageId != null && item.storageId != _selectedStorageId) {
+      return false;
+    }
+    return switch (_mediaFilter) {
+      MediaFilter.all => true,
+      MediaFilter.picked => isPicked(item),
+      MediaFilter.jpeg => item.mediaKind == MediaKind.jpeg,
+      MediaFilter.raw => item.mediaKind == MediaKind.raw,
+      MediaFilter.video => item.mediaKind == MediaKind.video,
+      MediaFilter.untransferred => isUntransferredForCurrentMode(item),
+    };
+  }
+
+  List<CameraMediaItem> get filteredMedia =>
+      _allMedia.where(_matchesActiveFilter).toList(growable: false);
 
   Future<void> init() async {
     await _ledger.load();
@@ -1343,6 +1443,7 @@ class CameraSessionController extends ChangeNotifier {
         unawaited(reloadMedia());
       }
     } else if (event is DisconnectedEvent) {
+      _syncKeepScreenOn();
       _safeNotify();
     }
   }
@@ -1412,20 +1513,28 @@ class CameraSessionController extends ChangeNotifier {
           .where((id) => !_knownUsbHandles.contains(id))
           .toList(growable: false);
       if (newIds.isEmpty) return;
-      _knownUsbHandles.addAll(newIds);
-      // Only fetch the most recent <=4 handles if a burst happened between polls.
-      final tail = newIds.length > 4 ? newIds.sublist(newIds.length - 4) : newIds;
-      for (final id in tail) {
+      // Fetch at most 4 handles per idle poll (oldest-first so prepending keeps
+      // `_allMedia` newest-first) and mark each handle known ONLY after
+      // `fetchMediaItem(id)` succeeds — remaining burst handles stay queued for
+      // the next idle poll instead of vanishing or shifting pagination offsets.
+      final batch = newIds.length > 4 ? newIds.sublist(0, 4) : newIds;
+      var addedAny = false;
+      for (final id in batch) {
         if (_disposed || _processingQueue || !session.isConnected) break;
         final item = await session.fetchMediaItem(id);
-        if (item != null && !_disposed) {
+        if (_disposed || !identical(_session, session)) break;
+        if (item != null) {
+          _knownUsbHandles.add(id);
           _prependUniqueMediaItem(item);
+          addedAny = true;
           if (!_liveCaptureController.isClosed) {
             _liveCaptureController.add(item);
           }
         }
       }
-      _safeNotify();
+      if (addedAny) {
+        _safeNotify();
+      }
     } catch (_) {
     } finally {
       _usbPollInFlight = false;
@@ -3300,6 +3409,18 @@ class CameraSessionController extends ChangeNotifier {
     _isLoadingMoreMedia = false;
     _largePreviewCache.clear();
     _selectedIds.clear();
+    _activeFullSelectedDays.clear();
+    _expandingDayKeys.clear();
+    _confirmedCompleteDayKeys.clear();
+    _dayExpansionFutures.clear();
+    _dayExpansionGeneration.clear();
+    _isExpandingUntransferred = false;
+    _untransferredExpansionFuture = null;
+    _isScanningFilteredMedia = false;
+    _filterScanGeneration++;
+    _inFlightPageLoad = null;
+    _daySelectionEpoch++;
+    _lastAssignedMillisBySecond.clear();
     _selectedStorageId = null;
     _isPowerOffSession = false;
     _wakeupPhase = WakeupPhase.idle;
@@ -3342,15 +3463,39 @@ class CameraSessionController extends ChangeNotifier {
   Future<void> reloadMedia() async {
     final session = _session;
     if (session == null || !session.isConnected) return;
+    _daySelectionEpoch++;
+    _expandingDayKeys.clear();
+    _confirmedCompleteDayKeys.clear();
+    _dayExpansionFutures.clear();
+    _dayExpansionGeneration.clear();
+    _isExpandingUntransferred = false;
+    _untransferredExpansionFuture = null;
+    _isScanningFilteredMedia = false;
+    _filterScanGeneration++;
+    _inFlightPageLoad = null;
     _isLoadingMedia = true;
     _thumbFailedIds.clear();
+    const maxReloadLimit = _maxDayAutoExpandPages * mediaPageSize * 2;
+    final reloadLimit = _selectedIds.isNotEmpty
+        ? math.max(mediaPageSize, math.min(_allMedia.length, maxReloadLimit))
+        : mediaPageSize;
     notifyListeners();
     try {
       _allMedia = await session.listMedia(
         storageId: _selectedStorageId,
-        limit: mediaPageSize,
+        limit: reloadLimit,
       );
-      _hasMoreMedia = _allMedia.length >= mediaPageSize;
+      _hasMoreMedia = _allMedia.length >= reloadLimit;
+      if (_selectedIds.isNotEmpty || _activeFullSelectedDays.isNotEmpty) {
+        final loadedIds = _allMedia.map((m) => m.id).toSet();
+        _selectedIds.retainWhere(loadedIds.contains);
+        for (final item in _allMedia) {
+          if (_activeFullSelectedDays.contains(captureDayKeyOf(item)) &&
+              _matchesActiveFilter(item)) {
+            _selectedIds.add(item.id);
+          }
+        }
+      }
     } catch (e) {
       _statusError = '读取媒体列表失败: $e';
       _hasMoreMedia = false;
@@ -3358,45 +3503,95 @@ class CameraSessionController extends ChangeNotifier {
       _isLoadingMedia = false;
       notifyListeners();
     }
+    if (!_disposed &&
+        isConnected &&
+        _mediaFilter != MediaFilter.all &&
+        _hasMoreMedia &&
+        filteredMedia.length < mediaPageSize) {
+      unawaited(_scanFilteredMediaPages(_filterScanGeneration));
+    }
   }
 
   Future<void> loadMoreMedia() async {
+    await _loadNextPageSerialized(limit: mediaPageSize);
+  }
+
+  /// Serializes all forward media page requests (scroll lazy-loading and
+  /// `全选当天` full-day expansion) so concurrent callers never request the
+  /// same `offset` twice over a single PTP command channel.
+  Future<bool> _loadNextPageSerialized({required int limit}) {
+    final active = _inFlightPageLoad;
+    if (active != null) return active;
+
     final session = _session;
     if (_isLoadingMedia ||
-        _isLoadingMoreMedia ||
         !_hasMoreMedia ||
         session == null ||
         !session.isConnected) {
-      return;
+      return Future<bool>.value(false);
     }
-    _isLoadingMoreMedia = true;
-    notifyListeners();
-    try {
-      final nextPage = await session.listMedia(
-        storageId: _selectedStorageId,
-        offset: _allMedia.length,
-        limit: mediaPageSize,
-      );
-      if (_disposed || _session != session || !session.isConnected) return;
-      final seenIds = _allMedia.map((m) => m.id).toSet();
-      final appended = <CameraMediaItem>[
-        ..._allMedia,
-        for (final item in nextPage)
-          if (seenIds.add(item.id)) item,
-      ];
-      _allMedia = appended;
-      _hasMoreMedia = nextPage.length >= mediaPageSize;
-    } catch (_) {
-      // Keep already-loaded media visible; avoid noisy transient error banners.
-    } finally {
-      _isLoadingMoreMedia = false;
+
+    late final Future<bool> op;
+    op = () async {
+      _isLoadingMoreMedia = true;
       _safeNotify();
-    }
+      try {
+        final nextPage = await session.listMedia(
+          storageId: _selectedStorageId,
+          offset: _allMedia.length,
+          limit: limit,
+        );
+        if (_disposed || _session != session || !session.isConnected) {
+          return false;
+        }
+        final seenIds = _allMedia.map((m) => m.id).toSet();
+        final newlyAdded = <CameraMediaItem>[];
+        for (final item in nextPage) {
+          if (seenIds.add(item.id)) {
+            newlyAdded.add(item);
+          }
+        }
+        if (newlyAdded.isNotEmpty) {
+          _allMedia = <CameraMediaItem>[..._allMedia, ...newlyAdded];
+          if (_activeFullSelectedDays.isNotEmpty) {
+            for (final item in newlyAdded) {
+              if (_activeFullSelectedDays.contains(captureDayKeyOf(item)) &&
+                  _matchesActiveFilter(item)) {
+                _selectedIds.add(item.id);
+              }
+            }
+          }
+        }
+        _hasMoreMedia = nextPage.length >= limit;
+        return newlyAdded.isNotEmpty;
+      } catch (_) {
+        // Keep already-loaded media visible; avoid noisy transient error banners.
+        return false;
+      } finally {
+        if (identical(_inFlightPageLoad, op)) {
+          _inFlightPageLoad = null;
+        }
+        _isLoadingMoreMedia = false;
+        _safeNotify();
+      }
+    }();
+    _inFlightPageLoad = op;
+    return op;
   }
 
   void setStorageFilter(String? storageId) {
     if (_selectedStorageId == storageId) return;
     _selectedStorageId = storageId;
+    _daySelectionEpoch++;
+    _activeFullSelectedDays.clear();
+    _expandingDayKeys.clear();
+    _confirmedCompleteDayKeys.clear();
+    _dayExpansionFutures.clear();
+    _dayExpansionGeneration.clear();
+    _isExpandingUntransferred = false;
+    _untransferredExpansionFuture = null;
+    _isScanningFilteredMedia = false;
+    _filterScanGeneration++;
     notifyListeners();
     final session = _session;
     if (session != null && session.isConnected && _storages.length > 1) {
@@ -3405,13 +3600,75 @@ class CameraSessionController extends ChangeNotifier {
   }
 
   void setMediaFilter(MediaFilter filter) {
+    if (_mediaFilter == filter) return;
     _mediaFilter = filter;
+    _daySelectionEpoch++;
+    _activeFullSelectedDays.clear();
+    _expandingDayKeys.clear();
+    _dayExpansionFutures.clear();
+    _dayExpansionGeneration.clear();
+    _isExpandingUntransferred = false;
+    _untransferredExpansionFuture = null;
+    _isScanningFilteredMedia = false;
+    final scanGen = ++_filterScanGeneration;
     notifyListeners();
+    if (filter != MediaFilter.all &&
+        isConnected &&
+        !_isLoadingMedia &&
+        _hasMoreMedia &&
+        filteredMedia.length < mediaPageSize) {
+      unawaited(_scanFilteredMediaPages(scanGen));
+    }
+  }
+
+  /// Automatically scans forward through lazy-loaded pages when a non-`all`
+  /// filter yields fewer than one screen of results, preventing false empty
+  /// dead-ends when matching RAW/video/picked/untransferred shots sit past the
+  /// first 36 items.
+  Future<void> _scanFilteredMediaPages(int generation) async {
+    if (_disposed ||
+        generation != _filterScanGeneration ||
+        _mediaFilter == MediaFilter.all ||
+        !isConnected ||
+        !_hasMoreMedia ||
+        filteredMedia.length >= mediaPageSize) {
+      return;
+    }
+    _isScanningFilteredMedia = true;
+    _safeNotify();
+    try {
+      var pagesFetched = 0;
+      while (!_disposed &&
+          generation == _filterScanGeneration &&
+          isConnected &&
+          _hasMoreMedia &&
+          _mediaFilter != MediaFilter.all &&
+          filteredMedia.length < mediaPageSize &&
+          pagesFetched < _maxDayAutoExpandPages) {
+        final beforeLen = _allMedia.length;
+        final loaded = await _loadNextPageSerialized(limit: mediaPageSize);
+        pagesFetched++;
+        if (!loaded || _allMedia.length <= beforeLen) {
+          break;
+        }
+      }
+    } finally {
+      if (generation == _filterScanGeneration) {
+        _isScanningFilteredMedia = false;
+        _safeNotify();
+      }
+    }
   }
 
   void toggleSelection(String id) {
     if (_selectedIds.contains(id)) {
       _selectedIds.remove(id);
+      for (final item in _allMedia) {
+        if (item.id == id) {
+          _activeFullSelectedDays.remove(captureDayKeyOf(item));
+          break;
+        }
+      }
     } else {
       _selectedIds.add(id);
     }
@@ -3424,24 +3681,194 @@ class CameraSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void selectAllUntransferred() {
-    for (final item in filteredMedia) {
-      if (!isTransferred(item)) {
-        _selectedIds.add(item.id);
+  Future<void> selectAllUntransferred() async {
+    var consecutiveTransferred = 0;
+    for (final item in _allMedia) {
+      if (_selectedStorageId != null && item.storageId != _selectedStorageId) {
+        continue;
+      }
+      if (isUntransferredForCurrentMode(item)) {
+        consecutiveTransferred = 0;
+        if (_matchesActiveFilter(item)) {
+          _selectedIds.add(item.id);
+        }
+      } else {
+        consecutiveTransferred++;
+        if (consecutiveTransferred >= _untransferredStopTailCount) {
+          break;
+        }
       }
     }
-    notifyListeners();
+
+    if (!_hasMoreMedia ||
+        !isConnected ||
+        consecutiveTransferred >= _untransferredStopTailCount) {
+      _safeNotify();
+      return;
+    }
+
+    final existing = _untransferredExpansionFuture;
+    if (existing != null) {
+      await existing;
+      return;
+    }
+
+    _isExpandingUntransferred = true;
+    final epoch = _daySelectionEpoch;
+    _safeNotify();
+
+    late final Future<void> op;
+    op = () async {
+      try {
+        var pagesFetched = 0;
+        while (!_disposed &&
+            isConnected &&
+            _daySelectionEpoch == epoch &&
+            _hasMoreMedia &&
+            consecutiveTransferred < _untransferredStopTailCount &&
+            pagesFetched < _maxDayAutoExpandPages) {
+          final beforeLen = _allMedia.length;
+          final loaded = await _loadNextPageSerialized(
+            limit: mediaPageSize * 2,
+          );
+          pagesFetched++;
+          if (_disposed || _daySelectionEpoch != epoch) break;
+          if (!loaded || _allMedia.length <= beforeLen) {
+            break;
+          }
+          for (var i = beforeLen; i < _allMedia.length; i++) {
+            final item = _allMedia[i];
+            if (_selectedStorageId != null &&
+                item.storageId != _selectedStorageId) {
+              continue;
+            }
+            if (isUntransferredForCurrentMode(item)) {
+              consecutiveTransferred = 0;
+              if (_matchesActiveFilter(item)) {
+                _selectedIds.add(item.id);
+              }
+            } else {
+              consecutiveTransferred++;
+              if (consecutiveTransferred >= _untransferredStopTailCount) {
+                break;
+              }
+            }
+          }
+          _safeNotify();
+        }
+      } finally {
+        if (identical(_untransferredExpansionFuture, op)) {
+          _isExpandingUntransferred = false;
+          _untransferredExpansionFuture = null;
+        }
+        _safeNotify();
+      }
+    }();
+    _untransferredExpansionFuture = op;
+    await op;
   }
 
-  /// Toggles selection for a group of item IDs (e.g., all visible photos in a
-  /// single capture day): if every ID in [ids] is already selected, deselects
-  /// all of them; otherwise selects all of them.
+  /// Toggles selection for an entire capture day ([dayKey], e.g. `2026-12-12`),
+  /// automatically expanding lazy-loaded camera pages until all photos of that
+  /// day are loaded and selected (and keeping [dayKey] armed so any out-of-order
+  /// straggler loaded later is also selected).
+  Future<void> toggleDaySelection(String dayKey) async {
+    final matchingLoaded = filteredMedia
+        .where((m) => captureDayKeyOf(m) == dayKey)
+        .toList(growable: false);
+    final fullyLoaded = isDayFullyLoaded(dayKey);
+    final allLoadedSelected = matchingLoaded.isNotEmpty &&
+        matchingLoaded.every((m) => _selectedIds.contains(m.id));
+
+    if (_expandingDayKeys.contains(dayKey) ||
+        (fullyLoaded && allLoadedSelected)) {
+      _activeFullSelectedDays.remove(dayKey);
+      _expandingDayKeys.remove(dayKey);
+      _dayExpansionFutures.remove(dayKey);
+      _dayExpansionGeneration[dayKey] =
+          (_dayExpansionGeneration[dayKey] ?? 0) + 1;
+      for (final item in _allMedia) {
+        if (captureDayKeyOf(item) == dayKey) {
+          _selectedIds.remove(item.id);
+        }
+      }
+      _safeNotify();
+      return;
+    }
+
+    _activeFullSelectedDays.add(dayKey);
+    for (final item in matchingLoaded) {
+      _selectedIds.add(item.id);
+    }
+    if (fullyLoaded) {
+      _safeNotify();
+      return;
+    }
+
+    final existingOp = _dayExpansionFutures[dayKey];
+    if (existingOp != null) {
+      await existingOp;
+      return;
+    }
+
+    final dayGen = (_dayExpansionGeneration[dayKey] ?? 0) + 1;
+    _dayExpansionGeneration[dayKey] = dayGen;
+    _expandingDayKeys.add(dayKey);
+    final epoch = _daySelectionEpoch;
+    _safeNotify();
+
+    late final Future<void> op;
+    op = () async {
+      try {
+        var pagesFetched = 0;
+        while (!_disposed &&
+            isConnected &&
+            _daySelectionEpoch == epoch &&
+            _dayExpansionGeneration[dayKey] == dayGen &&
+            _activeFullSelectedDays.contains(dayKey) &&
+            !isDayFullyLoaded(dayKey) &&
+            pagesFetched < _maxDayAutoExpandPages) {
+          final beforeLen = _allMedia.length;
+          final loaded = await _loadNextPageSerialized(
+            limit: mediaPageSize * 2,
+          );
+          pagesFetched++;
+          if (!loaded || _allMedia.length == beforeLen) {
+            break;
+          }
+        }
+        if (!_disposed &&
+            _daySelectionEpoch == epoch &&
+            _dayExpansionGeneration[dayKey] == dayGen &&
+            (!_hasMoreMedia || _hasLoadedPastDayBoundary(dayKey))) {
+          _confirmedCompleteDayKeys.add(dayKey);
+        }
+      } finally {
+        if (identical(_dayExpansionFutures[dayKey], op)) {
+          _expandingDayKeys.remove(dayKey);
+          _dayExpansionFutures.remove(dayKey);
+        }
+        _safeNotify();
+      }
+    }();
+    _dayExpansionFutures[dayKey] = op;
+    await op;
+  }
+
+  /// Toggles selection for a group of item IDs: if every ID in [ids] is already
+  /// selected, deselects all of them; otherwise selects all of them.
   void toggleSelectionGroup(Iterable<String> ids) {
     final list = ids.toList(growable: false);
     if (list.isEmpty) return;
     final allSelected = list.every(_selectedIds.contains);
     if (allSelected) {
       _selectedIds.removeAll(list);
+      final removedSet = list.toSet();
+      for (final item in _allMedia) {
+        if (removedSet.contains(item.id)) {
+          _activeFullSelectedDays.remove(captureDayKeyOf(item));
+        }
+      }
     } else {
       _selectedIds.addAll(list);
     }
@@ -3456,10 +3883,25 @@ class CameraSessionController extends ChangeNotifier {
     _selectedIds
       ..clear()
       ..addAll(ids);
+    if (_activeFullSelectedDays.isNotEmpty) {
+      for (final item in filteredMedia) {
+        final k = captureDayKeyOf(item);
+        if (_activeFullSelectedDays.contains(k) && !ids.contains(item.id)) {
+          _activeFullSelectedDays.remove(k);
+        }
+      }
+    }
     notifyListeners();
   }
 
   void clearSelection() {
+    _daySelectionEpoch++;
+    _activeFullSelectedDays.clear();
+    _expandingDayKeys.clear();
+    _dayExpansionFutures.clear();
+    _dayExpansionGeneration.clear();
+    _isExpandingUntransferred = false;
+    _untransferredExpansionFuture = null;
     _selectedIds.clear();
     notifyListeners();
   }
@@ -3597,6 +4039,9 @@ class CameraSessionController extends ChangeNotifier {
     _lastShareFeedback = null;
     notifyListeners();
     try {
+      if (item.mediaKind == MediaKind.video) {
+        throw StateError('视频暂不支持套色成片导出，请使用「存原片」导入原视频');
+      }
       final preview = await fetchInstantPreview(item);
       if (preview == null) {
         throw StateError('无法提取可分享的预览图像');
@@ -3662,16 +4107,20 @@ class CameraSessionController extends ChangeNotifier {
     _isSharing = true;
     notifyListeners();
     try {
+      if (item.mediaKind == MediaKind.video) {
+        throw StateError('视频暂不支持套色成片导出，请使用「存原片」导入原视频');
+      }
       final preview = await fetchInstantPreview(item);
       if (preview == null) {
         throw StateError('无法提取可导出的图像预览');
       }
+      final exif = ExifParser.merge(preview.exif, item.exif);
       final rendered = await ExifWatermarkRenderer.renderCompositePng(
         sourceImageBytes: preview.jpegBytes,
         style: style,
         brand: activeBrand,
         filename: item.filename,
-        exif: preview.exif ?? item.exif,
+        exif: exif,
         filterPreset: filterPreset,
         filterIntensity: filterIntensity,
         crossBrandMatch: crossBrandMatch,
@@ -3680,13 +4129,14 @@ class CameraSessionController extends ChangeNotifier {
       final hasFilter = filterPreset != null &&
           !filterPreset.isIdentity &&
           filterIntensity > 0.001;
-      final isPlainJpg = style == WatermarkStyle.none && !hasFilter;
+      final hasFrame = style != WatermarkStyle.none;
+      final isPlainJpg = !hasFrame && !hasFilter;
       var outBytes = rendered;
       var outputIsJpeg = isPlainJpg;
       if (!isPlainJpg && !kIsWeb) {
         final encoded = await _native.encodeJpeg(
           bytes: rendered,
-          maxEdge: 4096,
+          maxEdge: hasFrame ? 4600 : 4096,
           quality: 92,
           skipReencodeMaxBytes: 0,
         );
@@ -3701,26 +4151,44 @@ class CameraSessionController extends ChangeNotifier {
       final outName = isPlainJpg
           ? '${baseName}_export.jpg'
           : (outputIsJpeg ? '${baseName}_graded.jpg' : '${baseName}_graded.png');
-      final path = await resolveTempFilePath(outName);
-      if (path == null) {
-        final kb = (outBytes.length / 1024).toStringAsFixed(0);
-        _lastShareFeedback = '成片已存入相册 ($kb KB · $outName)';
-        return _lastShareFeedback!;
-      }
+      final captureDate = item.captureDate ?? exif?.dateTaken;
+      final capturedAtMillis = captureDate?.millisecondsSinceEpoch;
       final target = await openDiskStreamTarget(outName);
       if (target != null) {
-        await target.addChunk(outBytes);
-        await target.finish();
-        final savedLocation = await publishFileToGallery(
-          filePath: target.path,
-          filename: outName,
-          mimeType: outputIsJpeg ? 'image/jpeg' : 'image/png',
-          capturedAtMillis: item.captureDate?.millisecondsSinceEpoch,
-        );
-        _lastShareFeedback = '已存入 $savedLocation ($outName)';
-        return _lastShareFeedback!;
+        try {
+          await target.addChunk(outBytes);
+          await target.finish();
+          if (outputIsJpeg) {
+            await stampJpegExifMetadata(
+              filePath: target.path,
+              dateTimeOriginal: captureDate != null
+                  ? _formatExifDateTime(captureDate)
+                  : null,
+              make: exif?.make ?? activeBrand.englishName,
+              model: exif?.model ?? cameraModel,
+              lensModel: exif?.lensModel,
+              focalLength: exif?.focalLength,
+              aperture: exif?.aperture,
+              shutterSpeed: exif?.shutterSpeed,
+              iso: exif?.iso,
+            );
+          }
+          final savedLocation = await publishFileToGallery(
+            filePath: target.path,
+            filename: outName,
+            mimeType: outputIsJpeg ? 'image/jpeg' : 'image/png',
+            capturedAtMillis: capturedAtMillis,
+            deleteSourceOnSuccess: true,
+          );
+          _lastShareFeedback = '已存入 $savedLocation ($outName)';
+          return _lastShareFeedback!;
+        } catch (_) {
+          await target.abort();
+          rethrow;
+        }
       }
-      _lastShareFeedback = '成片已存入相册 $outName';
+      final kb = (outBytes.length / 1024).toStringAsFixed(0);
+      _lastShareFeedback = '成片已存入相册 ($kb KB · $outName)';
       return _lastShareFeedback!;
     } finally {
       _isSharing = false;
@@ -3826,13 +4294,17 @@ class CameraSessionController extends ChangeNotifier {
           final hasFilter = filterPreset != null &&
               !filterPreset.isIdentity &&
               filterIntensity > 0.001;
-          final isPlainJpg = style == WatermarkStyle.none && !hasFilter;
+          final hasFrame = style != WatermarkStyle.none;
+          final isPlainJpg = !hasFrame && !hasFilter;
+          final encodeMaxEdge = hasFrame
+              ? (quality == BatchExportQuality.hd4k ? 4600 : 2400)
+              : maxEdge;
           var outBytes = rendered;
           var outputIsJpeg = isPlainJpg;
-          if (!isPlainJpg && !kIsWeb) {
+          if (!kIsWeb) {
             final encoded = await _native.encodeJpeg(
               bytes: rendered,
-              maxEdge: maxEdge,
+              maxEdge: encodeMaxEdge,
               quality: 92,
               skipReencodeMaxBytes: 0,
               stripGps: false,
@@ -3847,13 +4319,16 @@ class CameraSessionController extends ChangeNotifier {
           final baseName = item.filename.contains('.')
               ? item.filename.substring(0, item.filename.lastIndexOf('.'))
               : item.filename;
+          final qualityTag =
+              quality == BatchExportQuality.hd4k ? '4K' : '2K';
           final suffix = hasFilter
               ? '${filterPreset.id}_${style.name}'
-              : (style == WatermarkStyle.none ? '2K' : style.name);
+              : (style == WatermarkStyle.none ? qualityTag : style.name);
           final outName = outputIsJpeg
               ? '${baseName}_$suffix.jpg'
               : '${baseName}_$suffix.png';
-          final capturedAtMillis = item.captureDate?.millisecondsSinceEpoch;
+          final captureDate = item.captureDate ?? exif?.dateTaken;
+          final capturedAtMillis = captureDate?.millisecondsSinceEpoch;
           final target = await openDiskStreamTarget(
             'batch_${item.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}_$outName',
           );
@@ -3862,7 +4337,6 @@ class CameraSessionController extends ChangeNotifier {
               await target.addChunk(outBytes);
               await target.finish();
               if (outputIsJpeg) {
-                final captureDate = item.captureDate;
                 await stampJpegExifMetadata(
                   filePath: target.path,
                   dateTimeOriginal: captureDate != null
@@ -3870,6 +4344,11 @@ class CameraSessionController extends ChangeNotifier {
                       : null,
                   make: exif?.make ?? activeBrand.englishName,
                   model: exif?.model ?? cameraModel,
+                  lensModel: exif?.lensModel,
+                  focalLength: exif?.focalLength,
+                  aperture: exif?.aperture,
+                  shutterSpeed: exif?.shutterSpeed,
+                  iso: exif?.iso,
                 );
               }
               await publishFileToGallery(
@@ -3929,6 +4408,22 @@ class CameraSessionController extends ChangeNotifier {
         return _lastShareFeedback!;
       }
     }
+    if (preferOriginalRaw) {
+      final savedWhere = (task.savedLocation != null &&
+              task.savedLocation!.trim().isNotEmpty)
+          ? task.savedLocation!.trim()
+          : 'Download/ShutterDrop';
+      throw StateError(
+        '原格式 ${task.item.formatTag} 已存入「$savedWhere」，本地临时缓存已释放，请在系统相册或文件管理中直接分享原文件',
+      );
+    }
+    if (task.item.mediaKind == MediaKind.video) {
+      final savedWhere = (task.savedLocation != null &&
+              task.savedLocation!.trim().isNotEmpty)
+          ? task.savedLocation!.trim()
+          : 'Movies/ShutterDrop';
+      throw StateError('原视频已存入「$savedWhere」，请在系统相册中直接分享');
+    }
     return sharePreviewWithWatermark(
       item: task.item,
       style: WatermarkStyle.none,
@@ -3939,14 +4434,22 @@ class CameraSessionController extends ChangeNotifier {
     final items = _allMedia
         .where((m) => _selectedIds.contains(m.id))
         .toList(growable: false);
+    _daySelectionEpoch++;
+    _activeFullSelectedDays.clear();
+    _expandingDayKeys.clear();
+    _dayExpansionFutures.clear();
+    _dayExpansionGeneration.clear();
+    _isExpandingUntransferred = false;
+    _untransferredExpansionFuture = null;
     _selectedIds.clear();
     enqueueItems(items, mode: mode ?? _importQualityMode);
   }
 
   /// Re-sorts all remaining `queued` tasks in oldest-first chronological order
-  /// (so mid-batch additions still import oldest-first) and assigns strictly
-  /// monotonic `effectiveCapturedAtMillis` (+1 ms tie-breaker for same-second
-  /// high-speed bursts so SQLite `DATE_TAKEN` ordering is deterministic).
+  /// (so mid-batch additions still import oldest-first) and assigns `+1 ms`
+  /// tie-breakers ONLY within the same original 1-second bucket (capped at
+  /// `+999 ms` within that second) so retrying or appending older photos never
+  /// clamps their capture timestamp forward into a newer second or date.
   void _reorderQueuedTasksChronologically() {
     final queued = _tasks
         .where((t) => t.status == TransferStatus.queued)
@@ -3965,17 +4468,19 @@ class CameraSessionController extends ChangeNotifier {
         if (taskById.containsKey(item.id)) taskById[item.id]!,
     ];
 
-    // Establish floor timestamp from already-dispatched tasks in the current batch
-    // so same-second burst items stay strictly monotonic even across appends.
-    int? prevMs = _lastAssignedCaptureMillis;
+    final bucketMaxMs = Map<int, int>.of(_lastAssignedMillisBySecond);
     for (final task in orderedTasks) {
-      var ms = task.item.captureDate?.millisecondsSinceEpoch;
-      if (ms != null && ms > 0) {
-        if (prevMs != null && ms <= prevMs) {
-          ms = prevMs + 1;
+      final rawMs = _captureDateOf(task.item)?.millisecondsSinceEpoch;
+      if (rawMs != null && rawMs > 0) {
+        final sec = rawMs ~/ 1000;
+        final secCeiling = sec * 1000 + 999;
+        final prevInSec = bucketMaxMs[sec];
+        var assignedMs = rawMs;
+        if (prevInSec != null && assignedMs <= prevInSec) {
+          assignedMs = math.min(prevInSec + 1, secCeiling);
         }
-        prevMs = ms;
-        task.effectiveCapturedAtMillis = ms;
+        bucketMaxMs[sec] = assignedMs;
+        task.effectiveCapturedAtMillis = assignedMs;
       } else {
         task.effectiveCapturedAtMillis = null;
       }
@@ -4015,7 +4520,7 @@ class CameraSessionController extends ChangeNotifier {
       _batchId++;
       _batchStartedAt = DateTime.now();
       _batchEndedAt = null;
-      _lastAssignedCaptureMillis = null;
+      _lastAssignedMillisBySecond.clear();
     }
     for (final item in orderedItems) {
       final alreadyQueued = _tasks.any(
@@ -4117,6 +4622,8 @@ class CameraSessionController extends ChangeNotifier {
           }
           task.isPublishingToGallery = false;
           task.status = TransferStatus.cancelled;
+          _tasks.remove(task);
+          _batchTasks.remove(task);
           return;
         }
         if (directTarget != null) {
@@ -4131,6 +4638,7 @@ class CameraSessionController extends ChangeNotifier {
             mimeType: targetMimeType,
             capturedAtMillis: capturedAtMillis,
             deleteSourceOnSuccess: deleteTempAfterSave,
+            deleteSourceOnFailure: resumablePart == null,
           );
           if (resumablePart != null) {
             await deleteResumableMetaOnly(resumablePart);
@@ -4163,7 +4671,15 @@ class CameraSessionController extends ChangeNotifier {
             await deleteResumablePart(resumablePart);
           }
           task.status = TransferStatus.cancelled;
+          _tasks.remove(task);
+          _batchTasks.remove(task);
         } else {
+          if (resumablePart != null) {
+            final savedPartBytes =
+                await getLocalFileSize(resumablePart.partPath) ??
+                    task.bytesReceived;
+            task.resumableBytes = savedPartBytes;
+          }
           task.status = TransferStatus.failed;
           task.errorMessage = _formatTransferError(
             e,
@@ -4232,6 +4748,8 @@ class CameraSessionController extends ChangeNotifier {
   Future<void> _executeTask(TransferTaskItem task) async {
     if (task.cancelToken.isCancelled) {
       task.status = TransferStatus.cancelled;
+      _tasks.remove(task);
+      _batchTasks.remove(task);
       _safeNotify();
       return;
     }
@@ -4258,11 +4776,21 @@ class CameraSessionController extends ChangeNotifier {
     final uniqueTempName =
         '${task.item.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}_${task.item.filename}';
     try {
-      final capturedAtMillis = task.effectiveCapturedAtMillis ??
-          task.item.captureDate?.millisecondsSinceEpoch;
-      if (capturedAtMillis != null &&
-          capturedAtMillis > (_lastAssignedCaptureMillis ?? 0)) {
-        _lastAssignedCaptureMillis = capturedAtMillis;
+      final genuineCaptureDate = _captureDateOf(task.item);
+      final rawMs = genuineCaptureDate?.millisecondsSinceEpoch;
+      int? capturedAtMillis = task.effectiveCapturedAtMillis ?? rawMs;
+      if (rawMs != null && rawMs > 0) {
+        final sec = rawMs ~/ 1000;
+        final secCeiling = sec * 1000 + 999;
+        final prevInSec = _lastAssignedMillisBySecond[sec];
+        if (capturedAtMillis == null || (capturedAtMillis ~/ 1000) != sec) {
+          capturedAtMillis = rawMs;
+        }
+        if (prevInSec != null && capturedAtMillis <= prevInSec) {
+          capturedAtMillis = math.min(prevInSec + 1, secCeiling);
+        }
+        _lastAssignedMillisBySecond[sec] = capturedAtMillis;
+        task.effectiveCapturedAtMillis = capturedAtMillis;
       }
       final isVideo = task.item.mediaKind == MediaKind.video;
 
@@ -4273,6 +4801,8 @@ class CameraSessionController extends ChangeNotifier {
         final rawPreview = await session.getLargePreview(task.item.id);
         if (task.cancelToken.isCancelled) {
           task.status = TransferStatus.cancelled;
+          _tasks.remove(task);
+          _batchTasks.remove(task);
           _safeNotify();
           return;
         }
@@ -4342,16 +4872,19 @@ class CameraSessionController extends ChangeNotifier {
           try {
             await diskTarget.addChunk(outJpeg);
             await diskTarget.finish();
-            final captureDate = capturedAtMillis != null
-                ? DateTime.fromMillisecondsSinceEpoch(capturedAtMillis)
-                : task.item.captureDate;
-            final exifDate =
-                captureDate != null ? _formatExifDateTime(captureDate) : null;
+            final exifDate = genuineCaptureDate != null
+                ? _formatExifDateTime(genuineCaptureDate)
+                : null;
             await stampJpegExifMetadata(
               filePath: diskTarget.path,
               dateTimeOriginal: exifDate,
               make: task.item.exif?.make ?? activeBrand.englishName,
               model: task.item.exif?.model ?? cameraModel,
+              lensModel: task.item.exif?.lensModel,
+              focalLength: task.item.exif?.focalLength,
+              aperture: task.item.exif?.aperture,
+              shutterSpeed: task.item.exif?.shutterSpeed,
+              iso: task.item.exif?.iso,
             );
           } catch (_) {
             await diskTarget.abort();
@@ -4377,8 +4910,10 @@ class CameraSessionController extends ChangeNotifier {
       }
 
       final expectedSize = task.item.sizeBytes;
+      final hasExactExpectedSize =
+          expectedSize > 0 && expectedSize != _ptpUnresolvedSizeSentinel;
       const resumableThresholdBytes = 16 * 1024 * 1024;
-      final isResumableCandidate = expectedSize > 0 &&
+      final isResumableCandidate = hasExactExpectedSize &&
           (isVideo || expectedSize >= resumableThresholdBytes) &&
           session.capabilities.supportsResumableDownload;
       final captureTimestampSec =
@@ -4400,7 +4935,7 @@ class CameraSessionController extends ChangeNotifier {
             expectedSize: expectedSize,
             captureTimestampSec: captureTimestampSec,
           );
-        } else if (expectedSize > 0) {
+        } else if (hasExactExpectedSize) {
           final avail = await getAvailableStorageBytes();
           if (avail != null && avail < expectedSize + 64 * 1024 * 1024) {
             final needMb = ((expectedSize + 64 * 1024 * 1024) / (1024 * 1024)).ceil();
@@ -4427,20 +4962,21 @@ class CameraSessionController extends ChangeNotifier {
           _safeNotify();
         }
         final sw = Stopwatch()..start();
+        int? actualSize;
         try {
           final ok = await session.downloadDirectlyToFile(
             mediaId: task.item.id,
             targetPath: targetPath,
             startOffset: startOffset,
-            totalSize: expectedSize > 0 ? expectedSize : null,
+            totalSize: hasExactExpectedSize ? expectedSize : null,
             append: startOffset > 0,
             cancelToken: task.cancelToken,
           );
           if (!ok) {
             throw StateError('USB 读取原文件失败');
           }
-          final actualSize = await getLocalFileSize(targetPath);
-          if (expectedSize > 0 &&
+          actualSize = await getLocalFileSize(targetPath);
+          if (hasExactExpectedSize &&
               actualSize != null &&
               actualSize < expectedSize) {
             throw StateError(
@@ -4468,10 +5004,12 @@ class CameraSessionController extends ChangeNotifier {
           rethrow;
         }
         final elapsed = sw.elapsedMicroseconds / 1e6;
-        final deltaBytes =
-            (expectedSize - startOffset).clamp(0, expectedSize);
-        trackedBytes = expectedSize;
-        task.bytesReceived = expectedSize;
+        final finalBytes = hasExactExpectedSize
+            ? expectedSize
+            : (actualSize ?? trackedBytes);
+        final deltaBytes = (finalBytes - startOffset).clamp(0, finalBytes);
+        trackedBytes = finalBytes;
+        task.bytesReceived = finalBytes;
         task.speedBytesPerSec = elapsed > 0 ? deltaBytes / elapsed : 0.0;
         _enqueueBackgroundPublish(
           task: task,
@@ -4581,7 +5119,7 @@ class CameraSessionController extends ChangeNotifier {
             return;
           } else if (diskTarget != null) {
             await diskTarget.finish();
-            if (resumablePart != null && expectedSize > 0) {
+            if (resumablePart != null && hasExactExpectedSize) {
               final actualSize = await getLocalFileSize(diskTarget.path);
               if (actualSize != null && actualSize < expectedSize) {
                 throw StateError(
@@ -4637,6 +5175,8 @@ class CameraSessionController extends ChangeNotifier {
       );
       if (task.cancelToken.isCancelled) {
         task.status = TransferStatus.cancelled;
+        _tasks.remove(task);
+        _batchTasks.remove(task);
       } else {
         task.status = TransferStatus.failed;
         task.errorMessage = _formatTransferError(
@@ -4660,6 +5200,8 @@ class CameraSessionController extends ChangeNotifier {
     }
     if (task.status == TransferStatus.queued) {
       task.status = TransferStatus.cancelled;
+      _tasks.remove(task);
+      _batchTasks.remove(task);
       notifyListeners();
     } else if (task.status == TransferStatus.downloading) {
       notifyListeners();
@@ -4669,6 +5211,7 @@ class CameraSessionController extends ChangeNotifier {
   void cancelActiveTransfers() {
     var changed = false;
     var hasActiveDownload = false;
+    final queuedToRemove = <TransferTaskItem>[];
     for (final t in _tasks) {
       if (t.status == TransferStatus.queued ||
           t.status == TransferStatus.downloading) {
@@ -4678,9 +5221,14 @@ class CameraSessionController extends ChangeNotifier {
         t.cancelToken.cancel();
         if (t.status == TransferStatus.queued) {
           t.status = TransferStatus.cancelled;
+          queuedToRemove.add(t);
         }
         changed = true;
       }
+    }
+    for (final t in queuedToRemove) {
+      _tasks.remove(t);
+      _batchTasks.remove(t);
     }
     if (hasActiveDownload && _session is NativeUsbCameraSession) {
       unawaited(_native.usbCancelTransfer());
@@ -4710,7 +5258,7 @@ class CameraSessionController extends ChangeNotifier {
     if (_batchTasks.isEmpty) {
       _batchId++;
       _batchStartedAt = DateTime.now();
-      _lastAssignedCaptureMillis = null;
+      _lastAssignedMillisBySecond.clear();
     }
     _batchEndedAt = null;
     for (final item in retryItems) {
@@ -4731,7 +5279,31 @@ class CameraSessionController extends ChangeNotifier {
   void retryTask(TransferTaskItem task) {
     _tasks.remove(task);
     _batchTasks.remove(task);
-    enqueueItems([task.item], mode: task.importMode);
+    if (_batchTasks.isEmpty) {
+      _batchId++;
+      _batchStartedAt = DateTime.now();
+      _lastAssignedMillisBySecond.clear();
+    }
+    _batchEndedAt = null;
+    final alreadyQueued = _tasks.any(
+      (t) =>
+          t.item.id == task.item.id &&
+          (t.status == TransferStatus.queued ||
+              t.status == TransferStatus.downloading),
+    );
+    if (!alreadyQueued) {
+      final replacement = TransferTaskItem(
+        item: task.item,
+        importMode: task.importMode,
+      );
+      _tasks.insert(0, replacement);
+      _batchTasks.add(replacement);
+    }
+    _reorderQueuedTasksChronologically();
+    notifyListeners();
+    if (!_processingQueue) {
+      unawaited(_drainQueue());
+    }
   }
 
   static String _formatExifDateTime(DateTime dt) {
@@ -4752,6 +5324,9 @@ class CameraSessionController extends ChangeNotifier {
           t.status == TransferStatus.completed ||
           t.status == TransferStatus.cancelled,
     );
+    if (_tasks.isEmpty) {
+      _lastAssignedMillisBySecond.clear();
+    }
     notifyListeners();
   }
 

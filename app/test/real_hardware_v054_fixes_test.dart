@@ -857,9 +857,10 @@ void main() {
       final ts1 = savedRecords[1]['capturedAtMillis'] as int;
       final ts2 = savedRecords[2]['capturedAtMillis'] as int;
       expect(ts0, sameSecond.millisecondsSinceEpoch);
-      // Strictly monotonic (+1 ms disambiguation when timestamps would collide or invert)
-      expect(ts1, greaterThan(ts0));
-      expect(ts2, greaterThan(ts1));
+      // Mid-batch older photo preserves its genuine capture timestamp (never clamped forward),
+      // while same-second burst2 gets +1 ms tie-breaker over burst1 within the 18:30:00 bucket.
+      expect(ts1, earlierShot.millisecondsSinceEpoch);
+      expect(ts2, sameSecond.millisecondsSinceEpoch + 1);
     });
 
     test('video fetchInstantPreview skips 0x90C4 getLargePreview and 128KB fetchExifHeader (P1-3)', () async {

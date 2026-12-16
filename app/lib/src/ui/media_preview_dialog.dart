@@ -71,6 +71,14 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
     CameraSessionController cam,
     FilterLibraryController flt,
   ) {
+    if (widget.item.mediaKind == MediaKind.video) {
+      showWildlightSnackBar(
+        rootContext,
+        '视频不支持套色成片导出，请使用「存原片」导入原视频',
+        bottomMargin: 24,
+      );
+      return;
+    }
     final recipeName = flt.activePreset.isIdentity
         ? '原色直出'
         : '${flt.activePreset.name} ${(flt.intensity * 100).round()}%';
@@ -336,6 +344,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
         ? '${(widget.item.sizeBytes / 1024).toStringAsFixed(0)} KB'
         : '$sizeMb MB';
     final picked = cam.isPicked(widget.item);
+    final isVideo = widget.item.mediaKind == MediaKind.video;
 
     return AnimatedBuilder(
       animation: Listenable.merge([cam, flt]),
@@ -434,14 +443,15 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                 ),
                               ),
                               const SizedBox(width: 6),
-                              _QuietTogglePill(
-                                key: const Key('btn_compare_original'),
-                                label: '对比原图',
-                                selected: _compareOriginal,
-                                onTap: () => setState(
-                                  () => _compareOriginal = !_compareOriginal,
+                              if (!isVideo)
+                                _QuietTogglePill(
+                                  key: const Key('btn_compare_original'),
+                                  label: '对比原图',
+                                  selected: _compareOriginal,
+                                  onTap: () => setState(
+                                    () => _compareOriginal = !_compareOriginal,
+                                  ),
                                 ),
-                              ),
                               IconButton(
                                 tooltip: picked ? '取消精选' : '标记精选',
                                 onPressed: () async {
@@ -520,7 +530,9 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                   border: Border.all(color: c.border),
                                 ),
                                 child: Text(
-                                  '该文件无内嵌预览，可直接存原图',
+                                  isVideo
+                                      ? '该视频无内嵌缩略图，可直接存原片'
+                                      : '该文件无内嵌预览，可直接存原图',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
                                     fontSize: 13,
@@ -746,6 +758,56 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                         ),
                         const SizedBox(height: 10),
 
+                        if (isVideo)
+                          Container(
+                            key: const Key('banner_video_no_graded_export'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 12,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.surface,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: c.border),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(
+                                  Icons.videocam_outlined,
+                                  size: 18,
+                                  color: c.accent,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '视频暂不支持套色与画框导出',
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700,
+                                          color: c.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        '当前画面为机身视频缩略图，请点击下方「存原片」直接导入完整原视频至相册。',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          height: 1.45,
+                                          color: c.textSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        else ...[
                         // Active film recipe editorial header (Wildlight s07)
                         if (!hasWatermark) ...[
                           Row(
@@ -1069,6 +1131,7 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                             ),
                           ],
                         ),
+                        ],
                       ],
                     ),
                   ),
@@ -1162,14 +1225,20 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                               Expanded(
                                 child: WildlightGradientButton(
                                   key: const Key('btn_graded_actions'),
-                                  label: cam.isSharing ? '合成中…' : '成片 ···',
-                                  icon: const Icon(Icons.auto_awesome_rounded),
+                                  label: isVideo
+                                      ? '不支持套色成片'
+                                      : (cam.isSharing ? '合成中…' : '成片 ···'),
+                                  icon: Icon(
+                                    isVideo
+                                        ? Icons.videocam_off_outlined
+                                        : Icons.auto_awesome_rounded,
+                                  ),
                                   tone: c.isDark
                                       ? WildlightButtonTone.ember
                                       : WildlightButtonTone.moss,
                                   height: 44,
                                   borderRadius: 13,
-                                  onPressed: cam.isSharing
+                                  onPressed: (isVideo || cam.isSharing)
                                       ? null
                                       : () => _openGradedDestinationSheet(
                                             context,

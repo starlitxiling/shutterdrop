@@ -228,6 +228,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
 
   void _handleGoDarkroom() {
     if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
     _switchTab(1);
     final cam = widget.cameraController;
     final latestCompleted = cam.tasks
@@ -366,7 +367,8 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
         final cam = widget.cameraController;
         final batch = cam.transferBatch;
         final activeTransfers = cam.activeTransferCount > 0;
-        final hasAnyTransferTasks = cam.tasks.isNotEmpty;
+        final hasAnyTransferTasks =
+            cam.tasks.any((t) => t.status != TransferStatus.cancelled);
         final activeBrand = _resolvedBrand;
         final cleanModel =
             formatCleanCameraModel(cam.cameraModel, cam.activeBrand);
@@ -514,8 +516,6 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                         initialItems: items,
                         autoStart: true,
                       ),
-                      onStartedTransfer: () =>
-                          _openTransferSheet(startExpanded: false),
                     ),
                     onBrandRemembered: (brand) {
                       if (mounted && _activeBrand != brand) {
