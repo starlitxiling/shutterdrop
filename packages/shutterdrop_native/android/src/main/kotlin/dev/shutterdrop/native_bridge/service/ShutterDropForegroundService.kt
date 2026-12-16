@@ -148,7 +148,7 @@ class ShutterDropForegroundService : Service() {
         }
         val includeLocation = intent.getBooleanExtra(EXTRA_INCLUDE_LOCATION, false)
         val notification = buildNotification(this, spec)
-        startForegroundSafely(notification, includeLocation = includeLocation)
+        startForegroundSafely(notification, mode = mode, includeLocation = includeLocation)
         return START_NOT_STICKY
     }
 
@@ -284,11 +284,13 @@ class ShutterDropForegroundService : Service() {
 
     private fun startForegroundSafely(
         notification: Notification,
+        mode: String = MODE_TRANSFERRING,
         includeLocation: Boolean = false,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val serviceType = resolveSafeForegroundServiceType(
                 this,
+                mode = mode,
                 includeLocation = includeLocation,
             )
             try {
@@ -562,6 +564,7 @@ class ShutterDropForegroundService : Service() {
                     channelId = CHANNEL_CONNECTION_ID,
                     title = title,
                     text = text,
+                    bigText = bigText?.takeIf { it.isNotBlank() },
                     ongoing = true,
                 )
             }
@@ -811,41 +814,65 @@ class ShutterDropForegroundService : Service() {
             }
         }
 
+        internal fun computeForegroundServiceType(
+            sdkInt: Int,
+            mode: String = MODE_TRANSFERRING,
+            hasConnectedDevicePermission: Boolean,
+            includeLocation: Boolean = false,
+            hasLocationPermission: Boolean = false,
+        ): Int {
+            if (sdkInt < Build.VERSION_CODES.Q) return 0
+            if (sdkInt < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                return ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            var type = 0
+            if (hasConnectedDevicePermission) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            }
+            if (includeLocation && hasLocationPermission) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            // On Android 14/15+, avoid combining DATA_SYNC outside active transfers
+            // when CONNECTED_DEVICE or LOCATION is already active, so idle camera
+            // connections and all-day BLE GPS sync do not burn Android 15's 6h/24h
+            // dataSync FGS quota.
+            if (mode == MODE_TRANSFERRING || type == 0) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            return type
+        }
+
         internal fun resolveSafeForegroundServiceType(
             context: Context,
+            mode: String = MODE_TRANSFERRING,
             includeLocation: Boolean = false,
         ): Int {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
-            // dataSync only requires install-time FOREGROUND_SERVICE_DATA_SYNC and
-            // never fails with SecurityException when runtime BLE/Location perms are absent.
-            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val hasChangeNet = ContextCompat.checkSelfPermission(
+            val hasChangeNet = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CHANGE_NETWORK_STATE,
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasBtConnect = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasLocation = includeLocation && (
+                ContextCompat.checkSelfPermission(
                     context,
-                    Manifest.permission.CHANGE_NETWORK_STATE,
-                ) == PackageManager.PERMISSION_GRANTED
-                val hasBtConnect = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.BLUETOOTH_CONNECT,
-                ) == PackageManager.PERMISSION_GRANTED
-                if (hasChangeNet || hasBtConnect) {
-                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                }
-                if (includeLocation) {
-                    val hasLocation = ContextCompat.checkSelfPermission(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                ) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(
                         context,
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                    ) == PackageManager.PERMISSION_GRANTED ||
-                        ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.ACCESS_COARSE_LOCATION,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    if (hasLocation) {
-                        type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                    }
-                }
-            }
-            return type
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                    ) == PackageManager.PERMISSION_GRANTED
+                )
+            return computeForegroundServiceType(
+                sdkInt = Build.VERSION.SDK_INT,
+                mode = mode,
+                hasConnectedDevicePermission = hasChangeNet || hasBtConnect,
+                includeLocation = includeLocation,
+                hasLocationPermission = hasLocation,
+            )
         }
 
         private fun createLaunchActivityPendingIntent(

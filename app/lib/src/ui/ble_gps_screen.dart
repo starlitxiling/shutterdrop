@@ -24,6 +24,10 @@ class BleGpsScreen extends StatelessWidget {
                 : c.textMuted;
         final hasLocation =
             controller.hasRealLocationFix || controller.isSimulated;
+        final canSyncTimeAndGps =
+            controller.isConnected && controller.supportsCompanionTimeAndGps;
+        final showUnsupportedBrandNotice =
+            controller.isConnected && !controller.supportsCompanionTimeAndGps;
         final lastError = controller.lastError;
 
         return ListView(
@@ -264,10 +268,49 @@ class BleGpsScreen extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 8),
+                    if (showUnsupportedBrandNotice)
+                      Container(
+                        key: const Key('banner_ble_gps_unsupported_brand'),
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.surfaceElevated,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: c.border),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: Icon(
+                                Icons.info_outline_rounded,
+                                size: 16,
+                                color: c.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '当前已连 ${controller.connectedBrand.displayName} 相机暂不支持尼康 BLE 定位与时间同步，仍可使用下方 Wi-Fi 唤醒功能。',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  height: 1.45,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     SwitchListTile.adaptive(
                       contentPadding: EdgeInsets.zero,
                       value: controller.isGpsSyncEnabled,
-                      onChanged: controller.isConnected
+                      onChanged: canSyncTimeAndGps
                           ? controller.setGpsSyncEnabled
                           : null,
                       title: Text(
@@ -279,12 +322,15 @@ class BleGpsScreen extends StatelessWidget {
                         ),
                       ),
                       subtitle: Text(
-                        controller.isWaitingForLocationFix
-                            ? '正在获取 GPS 定位，定位成功后将自动写入相机（41B WGS-84）'
-                            : '仅连蓝牙外出拍摄时自动写入位置与时间；Wi-Fi 传图期间蓝牙可能暂休',
+                        showUnsupportedBrandNotice
+                            ? '仅尼康机身支持 0x2006 / 0x2007 蓝牙位置与时间同步'
+                            : controller.isWaitingForLocationFix
+                                ? '正在获取 GPS 定位，定位成功后将自动写入相机（41B WGS-84）'
+                                : '仅连蓝牙外出拍摄时自动写入位置与时间；Wi-Fi 传图期间蓝牙可能暂休',
                         style: TextStyle(
                           fontSize: 12,
-                          color: controller.isWaitingForLocationFix
+                          color: controller.isWaitingForLocationFix &&
+                                  !showUnsupportedBrandNotice
                               ? c.accent
                               : c.textSecondary,
                         ),
@@ -297,7 +343,7 @@ class BleGpsScreen extends StatelessWidget {
                       children: [
                         FilledButton.icon(
                           key: const Key('btn_push_gps'),
-                          onPressed: controller.isConnected
+                          onPressed: canSyncTimeAndGps
                               ? controller.pushGeoOnce
                               : null,
                           icon: const Icon(Icons.my_location_rounded, size: 17),
@@ -305,7 +351,7 @@ class BleGpsScreen extends StatelessWidget {
                         ),
                         OutlinedButton.icon(
                           key: const Key('btn_sync_time'),
-                          onPressed: controller.isConnected
+                          onPressed: canSyncTimeAndGps
                               ? controller.syncCameraClock
                               : null,
                           icon: const Icon(Icons.access_time_rounded, size: 17),
@@ -380,7 +426,7 @@ class BleGpsScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                     _HexPreviewRow(
-                      label: '0x2007 GEO  (26B)',
+                      label: '0x2007 GEO  (41B)',
                       hex: NikonBleCodec.formatHex(controller.latestGeoPayload),
                     ),
                     const Divider(height: 20),

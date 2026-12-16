@@ -949,6 +949,7 @@ class BleGattManager(
     fun isGattConnected(): Boolean = synchronized(gattLock) { activeGatt != null }
 
     fun disconnect(onComplete: (() -> Unit)? = null) {
+        setGpsSyncEnabled(false)
         cleanupClassicPairing()
         val gattToClose: BluetoothGatt?
         val pendingConnect: ((Boolean) -> Unit)?
@@ -1796,6 +1797,11 @@ class BleGattManager(
                 return
             }
             gpsEnabled = true
+            try {
+                lm.removeUpdates(locationListener)
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {
+            }
             var requestedAny = false
             var bestLastKnown: android.location.Location? = null
             val nowMs = System.currentTimeMillis()
@@ -2352,6 +2358,7 @@ class BleGattManager(
         const val CANON_WIFI_SERVICE_UUID = "00010000-0000-1000-0000-d8492fffa821"
         const val CANON_HANDSHAKE_SERVICE_UUID = "00020000-0000-1000-0000-d8492fffa821"
         const val SONY_CAMERA_CONTROL_SERVICE_UUID = "8000ff00-ff00-ffff-ffff-ffffffffffff"
+        const val SONY_REMOTE_CONTROL_SERVICE_UUID = "8000cc00-cc00-ffff-ffff-ffffffffffff"
         const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
         const val NIKON_MANUFACTURER_ID = 0x0399
         const val SONY_MANUFACTURER_ID = 0x012D
@@ -2472,7 +2479,9 @@ class BleGattManager(
                 when (raw.trim().lowercase()) {
                     NIKON_SMART_DEVICE_SERVICE_UUID -> return "Nikon Camera"
                     CANON_WIFI_SERVICE_UUID, CANON_HANDSHAKE_SERVICE_UUID -> return "Canon Camera"
-                    SONY_CAMERA_CONTROL_SERVICE_UUID -> return "Sony Camera"
+                    SONY_CAMERA_CONTROL_SERVICE_UUID,
+                    SONY_REMOTE_CONTROL_SERVICE_UUID,
+                    -> return "Sony Camera"
                 }
             }
             return null

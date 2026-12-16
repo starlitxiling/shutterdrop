@@ -95,6 +95,7 @@ class BleGpsController extends ChangeNotifier {
   bool _hasRealLocationFix = false;
   String? _connectedDeviceId;
   String? _connectedDeviceName;
+  CameraBrand? _connectedBrand;
   String? _lastError;
 
   String? _nikonAuthenticatedDeviceId;
@@ -136,6 +137,19 @@ class BleGpsController extends ChangeNotifier {
       _gpsSyncEnabled && !_hasRealLocationFix && !_simulatedBle;
   String? get connectedDeviceId => _connectedDeviceId;
   String? get connectedDeviceName => _connectedDeviceName;
+  CameraBrand get connectedBrand => _simulatedBle
+      ? CameraBrand.nikon
+      : (_connectedBrand ??
+          _inferBrandForDevice(
+            deviceId: _connectedDeviceId,
+            deviceName: _connectedDeviceName,
+          ));
+
+  /// Whether Nikon LSS `0x2006 TIME` / `0x2007 GEO` companion writes are
+  /// supported on the currently connected camera (Nikon bodies or simulated
+  /// BLE only).
+  bool get supportsCompanionTimeAndGps =>
+      _simulatedBle || connectedBrand == CameraBrand.nikon;
   String? get lastError => _lastError;
   double get latitude => _latitude ?? 0.0;
   double get longitude => _longitude ?? 0.0;
@@ -623,7 +637,7 @@ class BleGpsController extends ChangeNotifier {
         _hasRealLocationFix = true;
         _sentInvalidGeoOnce = false;
         _lastError = null;
-        if (_gpsSyncEnabled && _connected) {
+        if (_gpsSyncEnabled && _connected && supportsCompanionTimeAndGps) {
           unawaited(pushGeoOnce());
         } else {
           notifyListeners();
@@ -631,13 +645,20 @@ class BleGpsController extends ChangeNotifier {
       }
     } else if (event.type == 'ble_state' &&
         event.payload['state'] == 'disconnected') {
+      final wasSimulated = _simulatedBle;
       _connected = false;
+      _gpsSyncEnabled = false;
+      _sentInvalidGeoOnce = false;
       _connectedDeviceId = null;
       _connectedDeviceName = null;
+      _connectedBrand = null;
       _nikonAuthenticatedDeviceId = null;
       _nikonAuthSession = null;
       _initialTimeSyncedDeviceId = null;
       _att80RecoveryCount = 0;
+      if (!wasSimulated) {
+        unawaited(_native.bleSetGpsSyncEnabled(false));
+      }
       _failPendingCharWaiters('蓝牙连接已断开');
       notifyListeners();
     }
@@ -689,6 +710,7 @@ class BleGpsController extends ChangeNotifier {
     _connected = true;
     _connectedDeviceId = 'sim-ble-nikon-z5';
     _connectedDeviceName = 'Nikon Z 5 (BLE 模拟配对)';
+    _connectedBrand = CameraBrand.nikon;
     final idBytes = NikonBleCodec.buildClientDeviceName32('ShutterDrop');
     _appendLog(
       direction: 'TX',
@@ -1198,8 +1220,14 @@ class BleGpsController extends ChangeNotifier {
         _connected = true;
         _connectedDeviceId = device.deviceId;
         _connectedDeviceName = device.name;
+        _connectedBrand = inferredBrand;
         _nikonAuthenticatedDeviceId = null;
         _nikonAuthSession = null;
+        if (inferredBrand != CameraBrand.nikon && _gpsSyncEnabled) {
+          _gpsSyncEnabled = false;
+          _sentInvalidGeoOnce = false;
+          unawaited(_native.bleSetGpsSyncEnabled(false));
+        }
 
         final existingSavedName =
             _savedCameras?.forBrand(inferredBrand)?.bleDeviceName;
@@ -1268,7 +1296,9 @@ class BleGpsController extends ChangeNotifier {
                 _connectedDeviceName =
                     _preserveRealName(device.name, existingSavedName) ??
                         device.name;
+                _connectedBrand = CameraBrand.nikon;
                 _nikonAuthenticatedDeviceId = null;
+                _nikonAuthSession = null;
                 try {
                   final retryAuth = await _runNikonBlowfishAuth(
                     deferPostAuthReads: false,
@@ -1287,13 +1317,27 @@ class BleGpsController extends ChangeNotifier {
                 _connected = false;
                 _connectedDeviceId = null;
                 _connectedDeviceName = null;
+                _connectedBrand = null;
                 _nikonAuthenticatedDeviceId = null;
+                _nikonAuthSession = null;
                 _lastError ??=
                     '未能连接蓝牙设备「${device.name}」，请确认相机蓝牙已开启并处于可配对状态';
               }
             }
           }
-          if (alreadyClassicBonded && !_connected) {
+          if (!authSucceeded || !_connected) {
+            await _native.bleDisconnect();
+            _connected = false;
+            _connectedDeviceId = null;
+            _connectedDeviceName = null;
+            _connectedBrand = null;
+            _nikonAuthenticatedDeviceId = null;
+            _nikonAuthSession = null;
+            _initialTimeSyncedDeviceId = null;
+            _lastError ??=
+                '尼康蓝牙鉴权未完成，请在相机进入「连接到智能设备 → 配对(蓝牙) → 开始配对」，并关闭 SnapBridge 后重试';
+            _failPendingCharWaiters('尼康蓝牙鉴权未完成');
+            notifyListeners();
             return false;
           }
           if (authSucceeded && isAndroidUnbonded) {
@@ -1304,14 +1348,20 @@ class BleGpsController extends ChangeNotifier {
                 fallbackName: existingSavedName,
               );
               if (alreadyClassicBonded) {
+                var postBondAuthed = false;
                 try {
-                  await _runNikonBlowfishAuth(
+                  final reAuth = await _runNikonBlowfishAuth(
                     clientDeviceIdOverride: authClientDeviceId,
                     clientNonceOverride: authClientNonce,
                     deferPostAuthReads: false,
                     advertisedDeviceName: device.name,
                   );
+                  postBondAuthed = reAuth.authenticated;
+                  if (!postBondAuthed) {
+                    _lastError ??= '尼康蓝牙鉴权未完成，请保持相机蓝牙开启后重试';
+                  }
                 } catch (e) {
+                  _lastError ??= '尼康蓝牙鉴权未完成：$e';
                   _appendLog(
                     direction: 'ERR',
                     uuid: NikonBleUuids.connectionConfigCharacteristic,
@@ -1319,9 +1369,36 @@ class BleGpsController extends ChangeNotifier {
                     note: 'Post-auth 2001/2004 read error: $e',
                   );
                 }
+                if (!postBondAuthed || !_connected) {
+                  await _native.bleDisconnect();
+                  _connected = false;
+                  _connectedDeviceId = null;
+                  _connectedDeviceName = null;
+                  _connectedBrand = null;
+                  _nikonAuthenticatedDeviceId = null;
+                  _nikonAuthSession = null;
+                  _initialTimeSyncedDeviceId = null;
+                  _lastError ??= '尼康蓝牙鉴权未完成，请保持相机蓝牙开启后重试';
+                  _failPendingCharWaiters('尼康蓝牙鉴权未完成');
+                  notifyListeners();
+                  return false;
+                }
               }
             }
             if (alreadyClassicBonded) {
+              if (!_connected) {
+                await _native.bleDisconnect();
+                _connected = false;
+                _connectedDeviceId = null;
+                _connectedDeviceName = null;
+                _connectedBrand = null;
+                _nikonAuthenticatedDeviceId = null;
+                _nikonAuthSession = null;
+                _initialTimeSyncedDeviceId = null;
+                _failPendingCharWaiters('蓝牙连接已断开');
+                notifyListeners();
+                return false;
+              }
               _appendLog(
                 direction: 'INFO',
                 uuid: NikonBleUuids.serverDeviceNameCharacteristic,
@@ -1376,7 +1453,9 @@ class BleGpsController extends ChangeNotifier {
               _connected = false;
               _connectedDeviceId = null;
               _connectedDeviceName = null;
+              _connectedBrand = null;
               _nikonAuthenticatedDeviceId = null;
+              _nikonAuthSession = null;
               _lastError ??=
                   '经典蓝牙配对未完成：请在手机弹窗点击「配对」，同时在相机屏幕确认「确定 (OK)」后重试';
               notifyListeners();
@@ -1424,7 +1503,9 @@ class BleGpsController extends ChangeNotifier {
               _connected = false;
               _connectedDeviceId = null;
               _connectedDeviceName = null;
+              _connectedBrand = null;
               _nikonAuthenticatedDeviceId = null;
+              _nikonAuthSession = null;
               _lastError ??=
                   '经典蓝牙配对已完成，但重连相机 BLE 失败，请确认相机处于开机或待机状态后重试';
               notifyListeners();
@@ -1435,8 +1516,11 @@ class BleGpsController extends ChangeNotifier {
             _connected = true;
             _connectedDeviceId = reconnectId;
             _connectedDeviceName = reconnectName;
+            _connectedBrand = CameraBrand.nikon;
             _nikonAuthenticatedDeviceId = null;
+            _nikonAuthSession = null;
 
+            var activeDeviceId = reconnectId;
             var round2Authed = false;
             try {
               final reAuthRes = await _runNikonBlowfishAuth(
@@ -1450,12 +1534,15 @@ class BleGpsController extends ChangeNotifier {
             }
 
             if (!round2Authed) {
+              await _native.bleDisconnect();
+              _connected = false;
+              _nikonAuthenticatedDeviceId = null;
+              _nikonAuthSession = null;
               if (_reconnectRetryDelay > Duration.zero) {
                 await Future<void>.delayed(const Duration(milliseconds: 1500));
                 if (_disposed) return false;
               }
               _lastError = null;
-              await _native.bleDisconnect();
               final retryFresh = await scanForSavedCamera(
                 brand: CameraBrand.nikon,
                 saved: postBondTarget,
@@ -1467,6 +1554,7 @@ class BleGpsController extends ChangeNotifier {
                 serviceUuid: NikonBleUuids.smartDeviceService,
               );
               if (retryConnected) {
+                activeDeviceId = retryId;
                 _simulatedBle = false;
                 _connected = true;
                 _connectedDeviceId = retryId;
@@ -1475,7 +1563,9 @@ class BleGpsController extends ChangeNotifier {
                       reconnectName,
                     ) ??
                     reconnectName;
+                _connectedBrand = CameraBrand.nikon;
                 _nikonAuthenticatedDeviceId = null;
+                _nikonAuthSession = null;
                 try {
                   final retryAuthRes = await _runNikonBlowfishAuth(
                     clientDeviceIdOverride: authClientDeviceId,
@@ -1494,8 +1584,23 @@ class BleGpsController extends ChangeNotifier {
               }
             }
 
+            if (!_connected || !round2Authed) {
+              await _native.bleDisconnect();
+              _connected = false;
+              _connectedDeviceId = null;
+              _connectedDeviceName = null;
+              _connectedBrand = null;
+              _nikonAuthenticatedDeviceId = null;
+              _nikonAuthSession = null;
+              _initialTimeSyncedDeviceId = null;
+              _lastError ??= '经典蓝牙配对后重连 BLE 鉴权未完成，请重试';
+              _failPendingCharWaiters('尼康蓝牙鉴权未完成');
+              notifyListeners();
+              return false;
+            }
+
             onDeviceConnected?.call(
-              reconnectId,
+              activeDeviceId,
               _connectedDeviceName ?? reconnectName,
             );
             notifyListeners();
@@ -1512,11 +1617,27 @@ class BleGpsController extends ChangeNotifier {
           _connectedDeviceName ?? device.name,
         );
         notifyListeners();
+        return true;
       } else {
+        final wasGpsActive = _gpsSyncEnabled && !_simulatedBle;
+        _connected = false;
+        _simulatedBle = false;
+        _gpsSyncEnabled = false;
+        _sentInvalidGeoOnce = false;
+        _connectedDeviceId = null;
+        _connectedDeviceName = null;
+        _connectedBrand = null;
+        _nikonAuthenticatedDeviceId = null;
+        _nikonAuthSession = null;
+        _initialTimeSyncedDeviceId = null;
+        if (wasGpsActive) {
+          unawaited(_native.bleSetGpsSyncEnabled(false));
+        }
+        _failPendingCharWaiters('蓝牙连接失败');
         _lastError ??= '未能连接蓝牙设备「${device.name}」，请确认相机蓝牙已开启并处于可配对状态';
         notifyListeners();
+        return false;
       }
-      return _connected;
     } finally {
       _connecting = false;
       _connectingDeviceId = null;
@@ -1776,16 +1897,38 @@ class BleGpsController extends ChangeNotifier {
         deviceName: deviceName,
         serviceUuid: serviceUuid,
       );
+      _connectedBrand = inferredBrand;
+      if (inferredBrand != CameraBrand.nikon && _gpsSyncEnabled) {
+        _gpsSyncEnabled = false;
+        _sentInvalidGeoOnce = false;
+        unawaited(_native.bleSetGpsSyncEnabled(false));
+      }
       final savedName = _savedCameras?.forBrand(inferredBrand)?.bleDeviceName;
       final resolvedName = _preserveRealName(deviceName, savedName) ?? trimmed;
       _connectedDeviceName = resolvedName;
       onDeviceConnected?.call(trimmed, resolvedName);
       notifyListeners();
+      return true;
     } else {
+      final wasGpsActive = _gpsSyncEnabled && !_simulatedBle;
+      _connected = false;
+      _simulatedBle = false;
+      _gpsSyncEnabled = false;
+      _sentInvalidGeoOnce = false;
+      _connectedDeviceId = null;
+      _connectedDeviceName = null;
+      _connectedBrand = null;
+      _nikonAuthenticatedDeviceId = null;
+      _nikonAuthSession = null;
+      _initialTimeSyncedDeviceId = null;
+      if (wasGpsActive) {
+        unawaited(_native.bleSetGpsSyncEnabled(false));
+      }
+      _failPendingCharWaiters('蓝牙连接失败');
       _lastError ??= '未能重连已保存的蓝牙相机，请确认相机蓝牙已开启且在附近';
       notifyListeners();
+      return false;
     }
-    return ok;
   }
 
   Future<void> disconnect() async {
@@ -1804,6 +1947,7 @@ class BleGpsController extends ChangeNotifier {
     _simulatedBle = false;
     _connectedDeviceId = null;
     _connectedDeviceName = null;
+    _connectedBrand = null;
     _nikonAuthenticatedDeviceId = null;
     _nikonAuthSession = null;
     _initialTimeSyncedDeviceId = null;
@@ -1837,6 +1981,12 @@ class BleGpsController extends ChangeNotifier {
   }
 
   Future<void> syncCameraClock() async {
+    if (!_simulatedBle && _connected && !supportsCompanionTimeAndGps) {
+      _lastError =
+          '当前已连 ${connectedBrand.displayName} 机身暂不支持尼康 BLE 时间同步（仅支持 Wi-Fi 唤醒）';
+      notifyListeners();
+      return;
+    }
     final payload = NikonBleCodec.encodeTimePayload(DateTime.now());
     if (_simulatedBle) {
       _appendLog(
@@ -1877,6 +2027,15 @@ class BleGpsController extends ChangeNotifier {
       return;
     }
 
+    if (!_simulatedBle && _connected && !supportsCompanionTimeAndGps) {
+      _gpsSyncEnabled = false;
+      _sentInvalidGeoOnce = false;
+      _lastError =
+          '当前已连 ${connectedBrand.displayName} 机身暂不支持尼康 BLE 定位与时间同步（仅支持 Wi-Fi 唤醒）';
+      notifyListeners();
+      return;
+    }
+
     if (!_hasRealLocationFix && !_simulatedBle) {
       final granted = await _native.requestLocationPermission();
       if (!granted) {
@@ -1912,6 +2071,12 @@ class BleGpsController extends ChangeNotifier {
     // initial Blowfish handshake in progress) so we never emit false auth errors
     // or collide with an in-flight ATT 0x80 re-authentication.
     if (_geoWriteInFlight || _isEnsuringAuthForGps) {
+      return;
+    }
+    if (!_simulatedBle && _connected && !supportsCompanionTimeAndGps) {
+      _lastError =
+          '当前已连 ${connectedBrand.displayName} 机身暂不支持尼康 BLE 定位写入（仅支持 Wi-Fi 唤醒）';
+      notifyListeners();
       return;
     }
     _geoWriteInFlight = true;
@@ -2222,6 +2387,7 @@ class BleGpsController extends ChangeNotifier {
             _gpsSyncEnabled = false;
             _connectedDeviceId = null;
             _connectedDeviceName = null;
+            _connectedBrand = null;
             _nikonAuthenticatedDeviceId = null;
             _nikonAuthSession = null;
             _failPendingCharWaiters('尼康蓝牙唤醒已发送，释放 BLE 链路以启动相机 Wi-Fi 热点');

@@ -1,5 +1,7 @@
 package dev.shutterdrop.native_bridge.service
 
+import android.content.pm.ServiceInfo
+import android.os.Build
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -156,5 +158,76 @@ class ShutterDropForegroundServiceTest {
                 ShutterDropForegroundService.MODE_GUEST_DROP,
             ),
         )
+    }
+
+    @Test
+    fun connectedIdleRespectsCallerProvidedBleGpsBigText() {
+        val customBigText = "蓝牙正在同步手机位置给相机（不占用手机 Wi-Fi 上网）"
+        val spec = ShutterDropForegroundService.buildSpec(
+            mode = ShutterDropForegroundService.MODE_CONNECTED_IDLE,
+            title = "蓝牙位置同步中 · Nikon Z 5",
+            text = "已同步 GPS 坐标",
+            bigText = customBigText,
+        )
+        assertEquals(customBigText, spec.bigText)
+        assertFalse(spec.bigText!!.contains("常用 Wi-Fi"))
+    }
+
+    @Test
+    fun api34PlusOmitsDataSyncOutsideTransferWhenConnectedDeviceOrLocationActive() {
+        // Transferring includes DATA_SYNC alongside CONNECTED_DEVICE.
+        val transferringType = ShutterDropForegroundService.computeForegroundServiceType(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            mode = ShutterDropForegroundService.MODE_TRANSFERRING,
+            hasConnectedDevicePermission = true,
+            includeLocation = false,
+            hasLocationPermission = false,
+        )
+        assertTrue((transferringType and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0)
+        assertTrue((transferringType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) != 0)
+
+        // Connected idle with CONNECTED_DEVICE must NOT include DATA_SYNC.
+        val idleConnectedType = ShutterDropForegroundService.computeForegroundServiceType(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            mode = ShutterDropForegroundService.MODE_CONNECTED_IDLE,
+            hasConnectedDevicePermission = true,
+            includeLocation = false,
+            hasLocationPermission = false,
+        )
+        assertEquals(0, idleConnectedType and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        assertTrue((idleConnectedType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) != 0)
+
+        // BLE GPS idle with LOCATION + CONNECTED_DEVICE must NOT include DATA_SYNC.
+        val bleGpsType = ShutterDropForegroundService.computeForegroundServiceType(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            mode = ShutterDropForegroundService.MODE_CONNECTED_IDLE,
+            hasConnectedDevicePermission = true,
+            includeLocation = true,
+            hasLocationPermission = true,
+        )
+        assertEquals(0, bleGpsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        assertTrue((bleGpsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION) != 0)
+        assertTrue((bleGpsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) != 0)
+
+        // BLE GPS idle with LOCATION only (no CONNECTED_DEVICE) must NOT include DATA_SYNC.
+        val locOnlyType = ShutterDropForegroundService.computeForegroundServiceType(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            mode = ShutterDropForegroundService.MODE_CONNECTED_IDLE,
+            hasConnectedDevicePermission = false,
+            includeLocation = true,
+            hasLocationPermission = true,
+        )
+        assertEquals(0, locOnlyType and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION, locOnlyType)
+
+        // Fallback when neither CONNECTED_DEVICE nor LOCATION is permitted still falls back to DATA_SYNC.
+        val fallbackType = ShutterDropForegroundService.computeForegroundServiceType(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            mode = ShutterDropForegroundService.MODE_CONNECTED_IDLE,
+            hasConnectedDevicePermission = false,
+            includeLocation = false,
+            hasLocationPermission = false,
+        )
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, fallbackType)
     }
 }

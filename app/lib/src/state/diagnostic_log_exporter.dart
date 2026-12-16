@@ -86,16 +86,35 @@ abstract final class DiagnosticLogExporter {
   static final RegExp _macPattern = RegExp(
     r'\b([0-9A-Fa-f]{2})(?::[0-9A-Fa-f]{2}){4}:([0-9A-Fa-f]{2})\b',
   );
+  static final RegExp _uuid36Pattern = RegExp(
+    r'\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b',
+  );
   static final RegExp _serialKvPattern = RegExp(
     r'(serial|cameraSerial)\s*[:=]\s*([^\s,;)]+)',
     caseSensitive: false,
   );
   static final RegExp _secretKvPattern = RegExp(
-    r'(passphrase|password|pwd|token|secret|ssid|classicName|00002003)\s*[:=]\s*[^\s,;)]+',
+    r'(passphrase|password|pwd|token|secret|ssid|classicName|00002003)\s*[:=]\s*[^,;)\r\n]+',
     caseSensitive: false,
   );
   static final RegExp _quotedHotspotPattern = RegExp(
-    r'(热点|Wi-Fi\s*)[「"]([^」"]+)[」"]',
+    r'(热点|Wi-Fi\s*|设备\s*|切换至|记住|旧的?)\s*[「"]([^」"]+)[」"]',
+    caseSensitive: false,
+  );
+  static final RegExp _quotedCornerBracketPattern = RegExp(
+    r'「([^」]+)」',
+  );
+  static final RegExp _hasAsciiAlnumPattern = RegExp(r'[A-Za-z0-9]');
+  static const Set<String> _benignQuotedLabels = <String>{
+    '确定 (OK)',
+    '连接至智能设备 / Wi-Fi 连接',
+  };
+  static final RegExp _targetDevicePhrasePattern = RegExp(
+    r'\b((?:bond(?:\s+already\s+present|\s+failed/rejected)?|pairing\s+error|discovery|createBond\(\)\s+returned\s+false|wake\s+pulse\s+(?:completed|failed))\s+for|Classic\s+BT\s+found(?:\s+already-bonded)?|LE-only\s+candidate|paired\s+with)\s+([^:;(\r\n,]+)',
+    caseSensitive: false,
+  );
+  static final RegExp _cameraBroadcastSerialPattern = RegExp(
+    r'\b(?:Z[_ ]?[0-9A-Za-z]{1,8}[_ -]\d{4,}[0-9A-Za-z_-]*|(?:NIKON|EOS|ILCE|DIRECT)(?:[_ :-][0-9A-Za-z_ :-]{0,20})?\d{4,}[0-9A-Za-z_-]*)\b',
     caseSensitive: false,
   );
   static final RegExp _parenSerialPattern = RegExp(
@@ -110,12 +129,50 @@ abstract final class DiagnosticLogExporter {
   );
   static final RegExp _urlPattern = RegExp(r'https?://[^\s)]+');
 
+  static const Set<String> _benignForTargets = <String>{
+    'ble reconnect',
+    'ble',
+    'wi-fi',
+    'wifi',
+    'timeout',
+    'retry',
+    'reconnect',
+    'classic bt',
+  };
+
+  static String _maskTargetPhraseSegment(String rawSegment) {
+    final trimmed = rawSegment.trim();
+    if (trimmed.isEmpty) return rawSegment;
+    if (trimmed.contains('****') ||
+        trimmed.contains(':**:') ||
+        trimmed.contains('<redacted')) {
+      return rawSegment;
+    }
+    final lower = trimmed.toLowerCase();
+    if (_benignForTargets.contains(lower) ||
+        lower.startsWith('ble reconnect')) {
+      return rawSegment;
+    }
+    final leading = rawSegment.substring(0, rawSegment.indexOf(trimmed));
+    final trailing =
+        rawSegment.substring(rawSegment.indexOf(trimmed) + trimmed.length);
+    return '$leading${maskSsid(trimmed)}$trailing';
+  }
+
   static String redactFreeText(String raw) {
     var out = raw;
     out = out.replaceAllMapped(
       _macPattern,
       (m) => '${m.group(1)}:**:**:**:**:${m.group(2)}',
     );
+    out = out.replaceAllMapped(_uuid36Pattern, (m) {
+      final token = m.group(0)!;
+      // Preserve standard Bluetooth SIG 16-bit base UUIDs (e.g. 00002000-0000-1000-8000-00805f9b34fb).
+      if (token.toLowerCase().endsWith('-0000-1000-8000-00805f9b34fb')) {
+        return token;
+      }
+      return '<redacted-uuid>';
+    });
     out = out.replaceAllMapped(
       _serialKvPattern,
       (m) => '${m.group(1)}=${maskSerial(m.group(2))}',
@@ -127,6 +184,32 @@ abstract final class DiagnosticLogExporter {
     out = out.replaceAllMapped(
       _quotedHotspotPattern,
       (m) => '${m.group(1)}「${maskSsid(m.group(2))}」',
+    );
+    out = out.replaceAllMapped(_quotedCornerBracketPattern, (m) {
+      final inner = m.group(1) ?? '';
+      if (inner.contains('****') ||
+          inner.contains('<redacted') ||
+          inner.contains('→') ||
+          inner.contains('ShutterDrop') ||
+          _benignQuotedLabels.contains(inner) ||
+          !_hasAsciiAlnumPattern.hasMatch(inner)) {
+        return m.group(0)!;
+      }
+      return '「${maskSsid(inner)}」';
+    });
+    out = out.replaceAllMapped(_targetDevicePhrasePattern, (m) {
+      final prefix = m.group(1)!;
+      final target = m.group(2)!;
+      if (target.contains(' / ')) {
+        final maskedParts =
+            target.split(' / ').map(_maskTargetPhraseSegment).join(' / ');
+        return '$prefix $maskedParts';
+      }
+      return '$prefix ${_maskTargetPhraseSegment(target)}';
+    });
+    out = out.replaceAllMapped(
+      _cameraBroadcastSerialPattern,
+      (m) => maskSsid(m.group(0)),
     );
     out = out.replaceAll(_dmsCoordPattern, '<redacted-coord>');
     out = out.replaceAllMapped(

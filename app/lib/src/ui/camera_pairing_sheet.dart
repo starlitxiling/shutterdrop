@@ -148,7 +148,7 @@ class _CameraPairingSheetState extends State<CameraPairingSheet> {
     );
     if (!mounted) return;
     setState(() => _connectingId = null);
-    if (ok) {
+    if (ok && widget.bleController.isConnected) {
       Navigator.of(context).pop(_selectedBrand);
     }
   }

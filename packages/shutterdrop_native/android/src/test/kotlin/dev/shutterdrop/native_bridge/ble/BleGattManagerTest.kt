@@ -163,6 +163,12 @@ class BleGattManagerTest {
                 listOf("8000ff00-ff00-ffff-ffff-ffffffffffff"),
             ),
         )
+        assertEquals(
+            "Sony Camera",
+            BleGattManager.fallbackCameraNameForServiceUuids(
+                listOf("8000cc00-cc00-ffff-ffff-ffffffffffff"),
+            ),
+        )
         assertNull(
             BleGattManager.fallbackCameraNameForServiceUuids(
                 listOf("0000180f-0000-1000-8000-00805f9b34fb"),

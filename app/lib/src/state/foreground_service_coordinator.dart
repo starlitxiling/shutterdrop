@@ -246,7 +246,10 @@ class ForegroundServiceCoordinator {
       final text = bleController.hasRealLocationFix
           ? '已向相机实时写入拍摄位置与时间'
           : '正在获取 GPS 定位，锁屏后保持同步';
-      final sig = 'ble_gps|$title|$text';
+      final bigText = bleController.hasRealLocationFix
+          ? '低功耗蓝牙持续向 $camName 写入拍摄位置与时间，手机上网保持正常使用当前网络。\n拍摄结束可点击断开蓝牙，节省手机电量。'
+          : '正在等待系统获取 GPS 定位，定位成功后将通过蓝牙自动写入 $camName；锁屏后保持同步，手机上网不受影响。';
+      final sig = 'ble_gps|$title|$text|$bigText';
       if (_lastSentMode != 'ble_gps' || _lastSentSignature != sig) {
         _lastSentMode = 'ble_gps';
         _lastSentSignature = sig;
@@ -255,6 +258,7 @@ class ForegroundServiceCoordinator {
             mode: 'connected_idle',
             title: title,
             text: text,
+            bigText: bigText,
             cameraModel: camName,
             includeLocation: true,
           ),
@@ -320,8 +324,12 @@ class ForegroundServiceCoordinator {
       case 'open_progress':
         onOpenTransferProgress();
       case 'disconnect_camera':
-        cameraController.cancelActiveTransfers();
-        unawaited(cameraController.disconnect());
+        if (!cameraController.isConnected && bleController.isConnected) {
+          unawaited(bleController.disconnect());
+        } else {
+          cameraController.cancelActiveTransfers();
+          unawaited(cameraController.disconnect());
+        }
       case 'sleep_camera':
         cameraController.cancelActiveTransfers();
         unawaited(
