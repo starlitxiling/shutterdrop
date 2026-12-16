@@ -217,6 +217,7 @@ class SavedCameraStore extends ChangeNotifier {
   final Map<CameraBrand, SavedCameraProfile> _byBrand = {};
   DeviceClientIdentity? _clientIdentity;
   bool _loaded = false;
+  Future<void>? _loadFuture;
   bool _disposed = false;
   String? _lastPersistenceError;
 
@@ -240,11 +241,18 @@ class SavedCameraStore extends ChangeNotifier {
     }
   }
 
-  Future<void> load() async {
-    if (_loaded) return;
-    _loaded = true;
+  Future<void> load() {
+    if (_loaded) return Future<void>.value();
+    final inflight = _loadFuture;
+    if (inflight != null) return inflight;
+    final future = _loadInternal();
+    _loadFuture = future;
+    return future;
+  }
+
+  Future<void> _loadInternal() async {
     try {
-      final rawEntries = await _native.getStringList(_storageKey);
+      final rawEntries = await _native.getStringListStrict(_storageKey);
       for (final entry in rawEntries) {
         try {
           final decoded = jsonDecode(entry);
@@ -270,9 +278,12 @@ class SavedCameraStore extends ChangeNotifier {
           _lastPersistenceError = 'Skipped malformed saved camera entry: $e';
         }
       }
+      _loaded = true;
       _safeNotify();
     } catch (e) {
       _lastPersistenceError = 'Load saved cameras fallback to memory: $e';
+    } finally {
+      _loadFuture = null;
     }
   }
 
@@ -312,16 +323,19 @@ class SavedCameraStore extends ChangeNotifier {
   Future<void> upsert(
     SavedCameraProfile profile, {
     bool overwriteEmptyPassphrase = false,
-  }) =>
-      rememberCamera(
-        profile,
-        overwriteEmptyPassphrase: overwriteEmptyPassphrase,
-      );
+  }) async {
+    await load();
+    return rememberCamera(
+      profile,
+      overwriteEmptyPassphrase: overwriteEmptyPassphrase,
+    );
+  }
 
   Future<void> rememberCamera(
     SavedCameraProfile profile, {
     bool overwriteEmptyPassphrase = false,
   }) async {
+    await load();
     final existing = _byBrand[profile.brand];
     final normalizedIncomingBssid =
         SavedCameraProfile.normalizeWifiBssid(profile.wifiBssid);
@@ -375,6 +389,7 @@ class SavedCameraStore extends ChangeNotifier {
   }
 
   Future<void> clearWifiBssid(CameraBrand brand) async {
+    await load();
     final existing = _byBrand[brand];
     if (existing == null || existing.wifiBssid == null) return;
     _byBrand[brand] = existing.copyWith(clearWifiBssid: true);
@@ -383,12 +398,14 @@ class SavedCameraStore extends ChangeNotifier {
   }
 
   Future<void> removeBrand(CameraBrand brand) async {
+    await load();
     if (_byBrand.remove(brand) == null) return;
     _safeNotify();
     await _persist();
   }
 
   Future<void> clear() async {
+    await load();
     if (_byBrand.isEmpty) return;
     _byBrand.clear();
     _safeNotify();
@@ -396,12 +413,17 @@ class SavedCameraStore extends ChangeNotifier {
   }
 
   Future<void> _persist() async {
+    if (!_loaded) {
+      _lastPersistenceError =
+          'Skipped persisting saved cameras because initial load has not succeeded';
+      return;
+    }
     try {
       final encoded = <String>[
         if (_clientIdentity != null) jsonEncode(_clientIdentity!.toJson()),
         ..._byBrand.values.map((profile) => jsonEncode(profile.toJson())),
       ];
-      await _native.setStringList(_storageKey, encoded);
+      await _native.setStringListStrict(_storageKey, encoded);
       _lastPersistenceError = null;
     } catch (e) {
       _lastPersistenceError = 'Persist saved cameras failed: $e';
