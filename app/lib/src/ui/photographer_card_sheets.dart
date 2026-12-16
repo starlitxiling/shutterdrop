@@ -433,7 +433,6 @@ class _GuestDropAdvancedSettingsSheetState
 
   @override
   void dispose() {
-    _persistAll();
     _ssidController.dispose();
     _passwordController.dispose();
     _relayUrlController.dispose();
@@ -497,7 +496,13 @@ class _GuestDropAdvancedSettingsSheetState
                 ? '自动开热点失败时使用 · 未填写'
                 : '自动开热点失败时使用 · $trimmedSsid');
 
-        return EditorialModalSheetScaffold(
+        return PopScope(
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) {
+              _persistAll();
+            }
+          },
+          child: EditorialModalSheetScaffold(
           child: ConstrainedBox(
             constraints: BoxConstraints(maxHeight: maxH + viewInsets.bottom),
             child: SingleChildScrollView(
@@ -745,6 +750,7 @@ class _GuestDropAdvancedSettingsSheetState
               ),
             ),
           ),
+        ),
         );
       },
     );

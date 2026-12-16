@@ -130,10 +130,13 @@ class _BatchGradeExportSheetState extends State<BatchGradeExportSheet> {
       style: _watermarkStyle,
       filterPreset: _selectedPreset.isIdentity ? null : _selectedPreset,
       filterIntensity: _intensity,
-      photographerCard:
-          (_stampPhotographerCredit && _canStampCredit)
-              ? widget.photographerCard
-              : null,
+      crossBrandMatch: widget.filterController.crossBrandMatch,
+      photographerCard: (_stampPhotographerCredit && _canStampCredit)
+          ? widget.photographerCard!.copyWith(
+              enabled: true,
+              stampOnWatermarkFrame: true,
+            )
+          : null,
       quality: _quality,
       cancelToken: token,
       onProgress: (done, total, filename) {

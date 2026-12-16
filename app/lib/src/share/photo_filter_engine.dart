@@ -77,9 +77,10 @@ abstract final class PhotoFilterEngine {
     return ColorFilter.matrix(matrix);
   }
 
-  /// Renders [sourceImageBytes] through a 3D/1D LUT [preset] directly into a
-  /// GPU-ready [ui.Image] (skips redundant PNG zlib encode/decode for 4–6× faster
-  /// live preview scrubbing). Caller owns and must dispose the returned image.
+  /// Renders [sourceImageBytes] through a `.cube` 3D/1D LUT or 4x5 color-matrix
+  /// [preset] directly into a GPU-ready [ui.Image] (skips redundant PNG zlib
+  /// encode/decode for faster live preview scrubbing and direct watermark
+  /// compositing). Caller owns and must dispose the returned image.
   static Future<ui.Image?> renderFilteredUiImage({
     required Uint8List sourceImageBytes,
     required ColorFilterPreset preset,
@@ -89,43 +90,79 @@ abstract final class PhotoFilterEngine {
     bool crossBrandMatch = true,
   }) async {
     final t = intensity.clamp(0.0, 1.0);
-    if (preset.isIdentity || t <= 0.001 || preset.lut == null) {
+    if (preset.isIdentity || t <= 0.001) {
       return null;
     }
 
-    final rawNeutral = (crossBrandMatch &&
-            sourceCameraBrand != null &&
-            preset.sourceBrand != null)
-        ? CrossBrandColorProfile.neutralizationMatrix(
-            sourceBrand: sourceCameraBrand,
-            targetBrand: preset.sourceBrand!,
-          )
-        : null;
-    final scaledNeutral =
-        rawNeutral != null ? blendColorMatrix(rawNeutral, t) : null;
+    if (preset.lut != null) {
+      final rawNeutral = (crossBrandMatch &&
+              sourceCameraBrand != null &&
+              preset.sourceBrand != null)
+          ? CrossBrandColorProfile.neutralizationMatrix(
+              sourceBrand: sourceCameraBrand,
+              targetBrand: preset.sourceBrand!,
+            )
+          : null;
+      final scaledNeutral =
+          rawNeutral != null ? blendColorMatrix(rawNeutral, t) : null;
+
+      final decoded = await _decodeUiImage(
+        sourceImageBytes,
+        targetWidth: maxPreviewWidth,
+      );
+      try {
+        final rawData =
+            await decoded.toByteData(format: ui.ImageByteFormat.rawRgba);
+        if (rawData == null) return null;
+
+        final rgba = Uint8List.fromList(rawData.buffer.asUint8List());
+        final processed = await applyLutToRgbaAsync(
+          rgba: rgba,
+          lut: preset.lut!,
+          intensity: t,
+          neutralizeMatrix: scaledNeutral,
+        );
+        return await _decodeFromRgba(
+          processed,
+          width: decoded.width,
+          height: decoded.height,
+        );
+      } finally {
+        decoded.dispose();
+      }
+    }
+
+    // Matrix presets: compose neutralize + preset in double precision, blend by
+    // intensity, and render via Canvas ColorFilter.matrix for 100% GPU parity.
+    final matrix = buildComposedColorMatrix(
+      preset,
+      t,
+      sourceCameraBrand: sourceCameraBrand,
+      crossBrandMatch: crossBrandMatch,
+    );
+    if (matrix == null) return null;
 
     final decoded = await _decodeUiImage(
       sourceImageBytes,
       targetWidth: maxPreviewWidth,
     );
+    ui.Picture? picture;
     try {
-      final rawData =
-          await decoded.toByteData(format: ui.ImageByteFormat.rawRgba);
-      if (rawData == null) return null;
-
-      final rgba = Uint8List.fromList(rawData.buffer.asUint8List());
-      final processed = await applyLutToRgbaAsync(
-        rgba: rgba,
-        lut: preset.lut!,
-        intensity: t,
-        neutralizeMatrix: scaledNeutral,
+      final w = decoded.width;
+      final h = decoded.height;
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.drawImage(
+        decoded,
+        Offset.zero,
+        Paint()
+          ..colorFilter = ColorFilter.matrix(matrix)
+          ..filterQuality = FilterQuality.high,
       );
-      return await _decodeFromRgba(
-        processed,
-        width: decoded.width,
-        height: decoded.height,
-      );
+      picture = recorder.endRecording();
+      return await picture.toImage(w, h);
     } finally {
+      picture?.dispose();
       decoded.dispose();
     }
   }
@@ -146,61 +183,20 @@ abstract final class PhotoFilterEngine {
       return sourceImageBytes;
     }
 
-    if (preset.lut != null) {
-      final lutImage = await renderFilteredUiImage(
-        sourceImageBytes: sourceImageBytes,
-        preset: preset,
-        intensity: t,
-        maxPreviewWidth: maxPreviewWidth,
-        sourceCameraBrand: sourceCameraBrand,
-        crossBrandMatch: crossBrandMatch,
-      );
-      if (lutImage == null) return sourceImageBytes;
-      try {
-        final png = await lutImage.toByteData(format: ui.ImageByteFormat.png);
-        return png?.buffer.asUint8List() ?? sourceImageBytes;
-      } finally {
-        lutImage.dispose();
-      }
-    }
-
-    // Matrix presets: compose neutralize + preset in double precision, blend by
-    // intensity, and render via Canvas ColorFilter.matrix for 100% GPU preview parity!
-    final matrix = buildComposedColorMatrix(
-      preset,
-      t,
+    final filteredImage = await renderFilteredUiImage(
+      sourceImageBytes: sourceImageBytes,
+      preset: preset,
+      intensity: t,
+      maxPreviewWidth: maxPreviewWidth,
       sourceCameraBrand: sourceCameraBrand,
       crossBrandMatch: crossBrandMatch,
     );
-    if (matrix == null) return sourceImageBytes;
-
-    final decoded = await _decodeUiImage(
-      sourceImageBytes,
-      targetWidth: maxPreviewWidth,
-    );
+    if (filteredImage == null) return sourceImageBytes;
     try {
-      final w = decoded.width;
-      final h = decoded.height;
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder);
-      canvas.drawImage(
-        decoded,
-        Offset.zero,
-        Paint()
-          ..colorFilter = ColorFilter.matrix(matrix)
-          ..filterQuality = FilterQuality.high,
-      );
-      final picture = recorder.endRecording();
-      final outImage = await picture.toImage(w, h);
-      picture.dispose();
-      try {
-        final png = await outImage.toByteData(format: ui.ImageByteFormat.png);
-        return png?.buffer.asUint8List() ?? sourceImageBytes;
-      } finally {
-        outImage.dispose();
-      }
+      final png = await filteredImage.toByteData(format: ui.ImageByteFormat.png);
+      return png?.buffer.asUint8List() ?? sourceImageBytes;
     } finally {
-      decoded.dispose();
+      filteredImage.dispose();
     }
   }
 
@@ -238,9 +234,12 @@ abstract final class PhotoFilterEngine {
       targetWidth: resolvedW,
       targetHeight: resolvedH,
     );
-    final frame = await codec.getNextFrame();
-    codec.dispose();
-    return frame.image;
+    try {
+      final frame = await codec.getNextFrame();
+      return frame.image;
+    } finally {
+      codec.dispose();
+    }
   }
 
   static Future<ui.Image> _decodeFromRgba(

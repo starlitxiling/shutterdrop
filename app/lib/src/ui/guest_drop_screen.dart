@@ -60,6 +60,13 @@ class _GuestDropScreenState extends State<GuestDropScreen>
   bool _qrVisible = false;
   bool _isExiting = false;
   bool _waitingReturnFromHotspotSettings = false;
+  bool _pendingFreshSeededLaunch = false;
+
+  bool get _isOnCameraWifi {
+    final kind = widget.cameraController.connectionKind;
+    return kind == CameraConnectionKind.wifiPtpIp ||
+        kind == CameraConnectionKind.wifiHttp;
+  }
 
   @override
   void initState() {
@@ -73,29 +80,32 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       vsync: this,
       duration: const Duration(milliseconds: 1400),
     );
-    _wasReady = gd.hasActiveSession;
-    _qrVisible = gd.hasActiveSession;
+    final isFreshSeededLaunch = widget.autoStart && _seededItems.isNotEmpty;
+    _pendingFreshSeededLaunch = isFreshSeededLaunch;
+    if (isFreshSeededLaunch) {
+      gd.clearSessionOverrides();
+    }
+    _wasReady = !isFreshSeededLaunch && gd.hasActiveSession;
+    _qrVisible = !isFreshSeededLaunch && gd.hasActiveSession;
 
     if (gd.mode == GuestDropMode.lanHotspot) {
-      gd.refreshNetworkHealth(
-        isOnCameraWifi: widget.cameraController.connectionKind ==
-            CameraConnectionKind.wifiPtpIp,
-      );
+      gd.refreshNetworkHealth(isOnCameraWifi: _isOnCameraWifi);
     }
 
     _syncEffects();
     gd.addListener(_syncEffects);
 
-    if (widget.autoStart &&
-        _seededItems.isNotEmpty &&
-        !gd.hasActiveSession &&
-        !gd.isBusy &&
-        widget.cameraController.isConnected) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted &&
-            !widget.guestDropController.hasActiveSession &&
-            !widget.guestDropController.isBusy) {
+    if (isFreshSeededLaunch) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        _pendingFreshSeededLaunch = false;
+        if (widget.cameraController.isConnected) {
           unawaited(_launchFromAlbum());
+        } else {
+          await widget.guestDropController.destroySession();
+          if (mounted) {
+            setState(() {});
+          }
         }
       });
     }
@@ -103,7 +113,9 @@ class _GuestDropScreenState extends State<GuestDropScreen>
 
   void _syncEffects() {
     final gd = widget.guestDropController;
-    final busyBeforeQr = gd.isBusy && !gd.hasActiveSession;
+    final hasActive = !_pendingFreshSeededLaunch && gd.hasActiveSession;
+    final busyBeforeQr =
+        (_pendingFreshSeededLaunch || gd.isBusy) && !hasActive;
     if (busyBeforeQr && !_shimmerController.isAnimating) {
       _shimmerController.repeat();
     } else if (!busyBeforeQr && _shimmerController.isAnimating) {
@@ -114,8 +126,10 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       _showSlowNetworkHint = false;
       _slowUploadTimer = Timer(const Duration(seconds: 8), () {
         if (!mounted) return;
-        if (widget.guestDropController.isBusy &&
-            !widget.guestDropController.hasActiveSession) {
+        final curHasActive = !_pendingFreshSeededLaunch &&
+            widget.guestDropController.hasActiveSession;
+        if ((_pendingFreshSeededLaunch || widget.guestDropController.isBusy) &&
+            !curHasActive) {
           setState(() => _showSlowNetworkHint = true);
         }
       });
@@ -127,7 +141,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       }
     }
 
-    final isNowReady = gd.hasActiveSession;
+    final isNowReady = hasActive;
     if (isNowReady && !_wasReady) {
       _wasReady = true;
       HapticFeedback.lightImpact();
@@ -366,8 +380,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                               onTap: () {
                                 gd.setMode(GuestDropMode.lanHotspot);
                                 gd.refreshNetworkHealth(
-                                  isOnCameraWifi: cam.connectionKind ==
-                                      CameraConnectionKind.wifiPtpIp,
+                                  isOnCameraWifi: _isOnCameraWifi,
                                 );
                               },
                             ),
@@ -395,23 +408,31 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                                 color: sc.textPrimary,
                               ),
                             ),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  '$filterDesc · ${gd.watermarkStyle.label}',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: sc.textSecondary,
+                            trailing: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 140),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      '$filterDesc · ${gd.watermarkStyle.label}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      textAlign: TextAlign.right,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: sc.textSecondary,
+                                      ),
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(width: 4),
-                                Icon(
-                                  Icons.chevron_right_rounded,
-                                  size: 18,
-                                  color: sc.textMuted,
-                                ),
-                              ],
+                                  const SizedBox(width: 4),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 18,
+                                    color: sc.textMuted,
+                                  ),
+                                ],
+                              ),
                             ),
                             onTap: () => _openFilterAndWatermarkSheet(flt, gd),
                           ),
@@ -602,6 +623,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                             Padding(
                               padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
                               child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.center,
                                 children: [
                                   Text(
                                     '有效期',
@@ -611,19 +633,31 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                                       color: sc.textPrimary,
                                     ),
                                   ),
-                                  const Spacer(),
-                                  for (final min in const [15, 30, 60])
-                                    Padding(
-                                      padding: const EdgeInsets.only(left: 6),
-                                      child: ChoiceChip(
-                                        label: Text('$min 分钟'),
-                                        selected: gd.ttlMinutes == min,
-                                        onSelected: (_) => gd.setTtlMinutes(
-                                          min,
-                                          persist: false,
-                                        ),
-                                      ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Wrap(
+                                      alignment: WrapAlignment.end,
+                                      spacing: 6,
+                                      runSpacing: 6,
+                                      children: [
+                                        for (final min in const [15, 30, 60])
+                                          ChoiceChip(
+                                            label: Text('$min 分钟'),
+                                            showCheckmark: false,
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            materialTapTargetSize:
+                                                MaterialTapTargetSize
+                                                    .shrinkWrap,
+                                            selected: gd.ttlMinutes == min,
+                                            onSelected: (_) => gd.setTtlMinutes(
+                                              min,
+                                              persist: false,
+                                            ),
+                                          ),
+                                      ],
                                     ),
+                                  ),
                                 ],
                               ),
                             ),
@@ -649,8 +683,41 @@ class _GuestDropScreenState extends State<GuestDropScreen>
         gd.effectiveQuality != startQuality ||
         (gd.mode == GuestDropMode.lanHotspot && gd.ttlMinutes != startTtl);
 
-    if (changed && _resolveChosenItems().isNotEmpty && cam.isConnected) {
-      unawaited(_launchFromAlbum());
+    if (changed) {
+      if (_resolveChosenItems().isNotEmpty && cam.isConnected) {
+        unawaited(_launchFromAlbum());
+      } else {
+        final needsCameraSource = flt.activePreset.id != startPresetId ||
+            (flt.intensity - startIntensity).abs() > 0.01 ||
+            gd.watermarkStyle != startWatermark ||
+            (gd.effectiveQuality == GuestDropQuality.original &&
+                startQuality != GuestDropQuality.original);
+        if (needsCameraSource) {
+          flt.selectPreset(startPresetId);
+          flt.setIntensity(startIntensity);
+          gd.setWatermarkStyle(startWatermark);
+          if (gd.effectiveQuality == GuestDropQuality.original &&
+              startQuality != GuestDropQuality.original) {
+            gd.setSessionOverrides(quality: startQuality);
+          }
+          if (mounted) {
+            showWildlightSnackBar(
+              context,
+              '相机已断开，重连相机后可修改滤镜、画框或原片',
+              bottomMargin: 24,
+            );
+          }
+          final sessionMetaChanged = gd.mode != startMode ||
+              gd.effectiveIncludeCard != startIncludeCard ||
+              (gd.mode == GuestDropMode.lanHotspot &&
+                  gd.ttlMinutes != startTtl);
+          if (sessionMetaChanged && gd.activePhotos.isNotEmpty) {
+            unawaited(gd.restartWithActivePhotos());
+          }
+        } else if (gd.activePhotos.isNotEmpty) {
+          unawaited(gd.restartWithActivePhotos());
+        }
+      }
     }
   }
 
@@ -842,12 +909,17 @@ class _GuestDropScreenState extends State<GuestDropScreen>
         final flt = widget.filterController;
         final gd = widget.guestDropController;
         final chosenItems = _resolveChosenItems();
-        final photoCount = gd.photoSlots.isNotEmpty
-            ? gd.photoSlots.length
-            : (gd.activePhotos.isNotEmpty
-                ? gd.activePhotos.length
-                : chosenItems.length);
-        final isLanMode = (gd.activeSessionMode ?? gd.mode) ==
+        final hasActive = !_pendingFreshSeededLaunch && gd.hasActiveSession;
+        final photoCount = _pendingFreshSeededLaunch
+            ? chosenItems.length
+            : (gd.photoSlots.isNotEmpty
+                ? gd.photoSlots.length
+                : (gd.activePhotos.isNotEmpty
+                    ? gd.activePhotos.length
+                    : chosenItems.length));
+        final isLanMode = (_pendingFreshSeededLaunch
+                ? gd.mode
+                : (gd.activeSessionMode ?? gd.mode)) ==
             GuestDropMode.lanHotspot;
         final filterDesc = flt.activePreset.isIdentity
             ? '原片直出'
@@ -870,7 +942,9 @@ class _GuestDropScreenState extends State<GuestDropScreen>
               centerTitle: true,
               leading: IconButton(
                 key: const Key('btn_guest_drop_close'),
-                tooltip: gd.isBusy && !gd.hasActiveSession ? '取消送图' : '关闭',
+                tooltip: (_pendingFreshSeededLaunch || gd.isBusy) && !hasActive
+                    ? '取消送图'
+                    : '关闭',
                 onPressed: _handleExitOrFinish,
                 icon: Icon(Icons.close_rounded, size: 22, color: c.textPrimary),
               ),
@@ -923,10 +997,11 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                         filterDesc: filterDesc,
                         photoCount: photoCount,
                         isLanMode: isLanMode,
+                        hasActive: hasActive,
                       ),
 
                       // VPN proxy fallback non-blocking amber warning (Carbon §1.2)
-                      if (gd.hasActiveSession &&
+                      if (hasActive &&
                           !isLanMode &&
                           gd.viaProxyFallbackWarning) ...[
                         const SizedBox(height: 10),
@@ -970,8 +1045,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                           ),
                         ),
                       ],
-                      if (!isLanMode &&
-                          gd.effectiveQuality == GuestDropQuality.original) ...[
+                      if (gd.effectiveQuality == GuestDropQuality.original) ...[
                         const SizedBox(height: 6),
                         Text(
                           '原片按原始字节直传，包含机身记录的完整 EXIF / GPS 信息',
@@ -984,9 +1058,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                       ],
 
                       // Hotspot Step 1 -> Step 2 prominent button (Opus §2.1 + Carbon §5.2)
-                      if (gd.hasActiveSession &&
-                          isLanMode &&
-                          gd.showWifiQr) ...[
+                      if (hasActive && isLanMode && gd.showWifiQr) ...[
                         const SizedBox(height: 12),
                         WildlightGradientButton(
                           key: const Key('btn_toggle_wifi_qr'),
@@ -1002,19 +1074,26 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                       // Block 3: 35mm Film-Strip Thumbnail Rail (ONLY when >1 photo!)
                       if (photoCount > 1) ...[
                         const SizedBox(height: 16),
-                        _buildFilmStripRail(c, cam, gd, chosenItems),
+                        _buildFilmStripRail(c, cam, gd, chosenItems, hasActive),
                       ],
 
                       const SizedBox(height: 16),
 
                       // Block 4a: Truthful single-line status readout (Opus §5.1)
-                      if (gd.hasActiveSession) ...[
+                      if (hasActive) ...[
                         _buildTruthfulStatusLine(c, gd, photoCount, isLanMode),
                         const SizedBox(height: 14),
                       ],
 
                       // Block 4b: Bottom Actions
-                      _buildBottomActions(c, cam, gd, chosenItems, isLanMode),
+                      _buildBottomActions(
+                        c,
+                        cam,
+                        gd,
+                        chosenItems,
+                        isLanMode,
+                        hasActive,
+                      ),
                     ],
                   ),
                 ),
@@ -1033,17 +1112,36 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     required String filterDesc,
     required int photoCount,
     required bool isLanMode,
+    required bool hasActive,
   }) {
     final paperColor =
         c.isDark ? const Color(0xFFF3EDE0) : const Color(0xFFFFFDF8);
-    final payload = gd.activeQrPayload ?? '';
-    final isReady = gd.hasActiveSession && payload.isNotEmpty;
-    final needsHotspotPermission =
+    final payload = hasActive ? (gd.activeQrPayload ?? '') : '';
+    final isReady = hasActive && payload.isNotEmpty;
+    final GuestDropPhotoSlot? selectedSlot = (hasActive &&
+            gd.photoSlots.isNotEmpty &&
+            gd.activePhotoLinkIndex >= 0 &&
+            gd.activePhotoLinkIndex < gd.photoSlots.length)
+        ? gd.photoSlots[gd.activePhotoLinkIndex]
+        : null;
+    final selectedSlotFailed =
+        selectedSlot?.status == GuestDropPhotoUploadStatus.failed;
+    final selectedSlotUploading =
+        selectedSlot?.status == GuestDropPhotoUploadStatus.uploading ||
+            selectedSlot?.status == GuestDropPhotoUploadStatus.pending;
+    final needsHotspotPermission = !_pendingFreshSeededLaunch &&
         gd.stage == GuestDropStage.needsHotspotPermission;
-    final isOpeningHotspot = gd.stage == GuestDropStage.openingHotspot;
-    final isBusyBeforeReady = (gd.isBusy || isOpeningHotspot) && !isReady;
-    final isExpired = gd.isSessionExpired;
-    final hasError = gd.lastError != null &&
+    final isOpeningHotspot = !_pendingFreshSeededLaunch &&
+        gd.stage == GuestDropStage.openingHotspot;
+    final isBusyBeforeReady = (_pendingFreshSeededLaunch ||
+            gd.isBusy ||
+            isOpeningHotspot ||
+            selectedSlotUploading) &&
+        !isReady &&
+        !selectedSlotFailed;
+    final isExpired = !_pendingFreshSeededLaunch && gd.isSessionExpired;
+    final hasError = ((!_pendingFreshSeededLaunch && gd.lastError != null) ||
+            selectedSlotFailed) &&
         !isReady &&
         !isBusyBeforeReady &&
         !needsHotspotPermission;
@@ -1058,8 +1156,8 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     } else if (isOpeningHotspot) {
       topHeadline = '正在开启临时热点…';
     } else if (isBusyBeforeReady) {
-      if (gd.stage == GuestDropStage.preparing) {
-        topHeadline = gd.preparingTotal > 0
+      if (_pendingFreshSeededLaunch || gd.stage == GuestDropStage.preparing) {
+        topHeadline = !_pendingFreshSeededLaunch && gd.preparingTotal > 0
             ? (isLanMode
                 ? '正在准备照片 ${gd.preparingIndex}/${gd.preparingTotal}'
                 : '正在优化图片 ${gd.preparingIndex}/${gd.preparingTotal}')
@@ -1088,6 +1186,8 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       }
     } else if (isExpired) {
       topHeadline = '链接已失效';
+    } else if (selectedSlotFailed) {
+      topHeadline = '该张上传失败';
     } else if (hasError) {
       if (gd.isOver5gOriginalLimitError) {
         topHeadline = '原片超过 5G 上限';
@@ -1102,7 +1202,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
 
     String? singleExt;
     if (photoCount == 1) {
-      final fname = gd.activePhotos.isNotEmpty
+      final fname = (!_pendingFreshSeededLaunch && gd.activePhotos.isNotEmpty)
           ? gd.activePhotos.first.filename
           : (chosenItems.isNotEmpty ? chosenItems.first.filename : '');
       final dot = fname.lastIndexOf('.');
@@ -1430,11 +1530,14 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                             ),
                             const SizedBox(height: 10),
                             Text(
-                              gd.hotspotFallbackReason != null
-                                  ? (gd.lohsNeedsLocationService
-                                      ? '请开启定位并手动打开个人热点后返回，或改用 5G'
-                                      : '请手动开启个人热点后返回\n或改用 5G 快传')
-                                  : gd.lastError!,
+                              selectedSlotFailed
+                                  ? (selectedSlot?.errorMessage ??
+                                      '该张上传失败，点击下方红色胶片重试')
+                                  : (gd.hotspotFallbackReason != null
+                                      ? (gd.lohsNeedsLocationService
+                                          ? '请开启定位并手动打开个人热点后返回，或改用 5G'
+                                          : '请手动开启个人热点后返回\n或改用 5G 快传')
+                                      : (gd.lastError ?? '出码失败')),
                               textAlign: TextAlign.center,
                               maxLines: 5,
                               overflow: TextOverflow.ellipsis,
@@ -1629,15 +1732,19 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     CameraSessionController cam,
     GuestDropController gd,
     List<CameraMediaItem> chosenItems,
+    bool hasActive,
   ) {
-    final slots = gd.photoSlots;
+    final slots = _pendingFreshSeededLaunch
+        ? const <GuestDropPhotoSlot>[]
+        : gd.photoSlots;
+    final activePhotos = _pendingFreshSeededLaunch
+        ? const <GuestDropPhoto>[]
+        : gd.activePhotos;
     final count = slots.isNotEmpty
         ? slots.length
-        : (gd.activePhotos.isNotEmpty
-            ? gd.activePhotos.length
-            : chosenItems.length);
+        : (activePhotos.isNotEmpty ? activePhotos.length : chosenItems.length);
     final maxIndex = math.max(0, count - 1);
-    final selectedIdx = (gd.hasActiveSession
+    final selectedIdx = (hasActive
             ? gd.activePhotoLinkIndex.clamp(0, maxIndex)
             : _idleSelectedIndex.clamp(0, maxIndex))
         .toInt();
@@ -1671,12 +1778,17 @@ class _GuestDropScreenState extends State<GuestDropScreen>
               itemBuilder: (context, index) {
                 final slot = index < slots.length ? slots[index] : null;
                 final isSelected = index == selectedIdx;
-                final Uint8List? bytes = slot?.photo?.bytes ??
-                    (index < gd.activePhotos.length
-                        ? gd.activePhotos[index].bytes
-                        : (index < chosenItems.length
-                            ? cam.cachedThumbnail(chosenItems[index].id)
-                            : null));
+                Uint8List? bytes = slot?.photo?.bytes;
+                if (bytes == null || bytes.isEmpty) {
+                  bytes = index < activePhotos.length
+                      ? activePhotos[index].bytes
+                      : null;
+                }
+                if (bytes == null || bytes.isEmpty) {
+                  bytes = index < chosenItems.length
+                      ? cam.cachedThumbnail(chosenItems[index].id)
+                      : null;
+                }
                 final isUploadingSlot =
                     slot?.status == GuestDropPhotoUploadStatus.uploading ||
                         slot?.status == GuestDropPhotoUploadStatus.pending;
@@ -1690,7 +1802,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                       unawaited(gd.retryPhotoSlot(index));
                       return;
                     }
-                    if (gd.hasActiveSession) {
+                    if (hasActive) {
                       gd.selectActivePhotoLink(index);
                     } else {
                       setState(() => _idleSelectedIndex = index);
@@ -1716,7 +1828,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        if (bytes != null)
+                        if (bytes != null && bytes.isNotEmpty)
                           Image.memory(
                             bytes,
                             fit: BoxFit.cover,
@@ -1811,11 +1923,12 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     GuestDropController gd,
     List<CameraMediaItem> chosenItems,
     bool isLanMode,
+    bool hasActive,
   ) {
     final primaryTone =
         c.isDark ? WildlightButtonTone.ember : WildlightButtonTone.moss;
 
-    if (gd.isBusy && !gd.hasActiveSession) {
+    if ((_pendingFreshSeededLaunch || gd.isBusy) && !hasActive) {
       return WildlightGradientButton(
         key: const Key('btn_create_guest_drop'),
         label: '生成中…',
@@ -1842,7 +1955,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       );
     }
 
-    if (gd.hasActiveSession) {
+    if (hasActive) {
       final isLanStep1 = isLanMode && gd.showWifiQr;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

@@ -388,9 +388,7 @@ class GuestDropController extends ChangeNotifier {
         _activePhotoLinkIndex >= 0 &&
         _activePhotoLinkIndex < _photoSlots.length) {
       final slotUrl = _photoSlots[_activePhotoLinkIndex].shareUrl;
-      if (slotUrl != null && slotUrl.isNotEmpty) {
-        return slotUrl;
-      }
+      return (slotUrl != null && slotUrl.isNotEmpty) ? slotUrl : null;
     }
     if (_activePhotoLinks.length > 1 &&
         _activePhotoLinkIndex >= 0 &&
@@ -682,6 +680,7 @@ class GuestDropController extends ChangeNotifier {
     required String password,
   }) async {
     if (_disposed) return;
+    if (_hotspotSsid == ssid && _hotspotPassword == password) return;
     _hotspotSsid = ssid;
     _hotspotPassword = password;
     _safeNotify();
@@ -690,7 +689,9 @@ class GuestDropController extends ChangeNotifier {
 
   Future<void> updateCloudRelayUrl(String url) async {
     if (_disposed) return;
-    _cloudRelayUrl = url.trim();
+    final trimmed = url.trim();
+    if (_cloudRelayUrl == trimmed) return;
+    _cloudRelayUrl = trimmed;
     _safeNotify();
     await _persistSettings();
   }
@@ -807,6 +808,8 @@ class GuestDropController extends ChangeNotifier {
         );
       }
 
+      final effectiveExif = ExifParser.merge(preview.exif, item.exif);
+
       // Pre-resize BEFORE LUT/watermark (Carbon §2.1): caps 61–100MP decode to
       // targetMaxEdge so RGBA peak drops from ~1 GB to ~11 MB (2K) / ~45 MB (4K).
       final renderedBytes = await ExifWatermarkRenderer.renderCompositePng(
@@ -814,7 +817,7 @@ class GuestDropController extends ChangeNotifier {
         style: appliedStyle,
         brand: cam.activeBrand,
         filename: item.filename,
-        exif: preview.exif ?? item.exif,
+        exif: effectiveExif,
         filterPreset: appliedFilter,
         filterIntensity: appliedIntensity,
         crossBrandMatch: filters.crossBrandMatch,
@@ -826,6 +829,7 @@ class GuestDropController extends ChangeNotifier {
           appliedStyle != WatermarkStyle.none || filterLabel != null;
       var deliveryBytes = renderedBytes;
       var isPngOutput = hasCompositePng;
+      var encodedViaNative = false;
 
       // Fast native JPEG compression + GPS strip + safe EXIF preservation.
       if (!kIsWeb) {
@@ -833,10 +837,13 @@ class GuestDropController extends ChangeNotifier {
         final shouldConvertLanPng =
             _mode == GuestDropMode.lanHotspot && hasCompositePng;
         if (shouldOptimizeForCloud || shouldConvertLanPng) {
+          final encodeMaxEdge = appliedStyle != WatermarkStyle.none
+              ? (targetMaxEdge * 1.35).round()
+              : targetMaxEdge;
           try {
             final compressed = await _native.encodeJpeg(
               bytes: renderedBytes,
-              maxEdge: targetMaxEdge,
+              maxEdge: encodeMaxEdge,
               quality: targetJpegQuality,
               skipReencodeMaxBytes: skipMaxBytes,
               stripGps: true,
@@ -845,6 +852,7 @@ class GuestDropController extends ChangeNotifier {
             if (compressed != null && compressed.isNotEmpty) {
               deliveryBytes = compressed;
               isPngOutput = false;
+              encodedViaNative = true;
             }
           } on Object catch (e) {
             debugPrint('ShutterDrop native encodeJpeg fallback: $e');
@@ -866,6 +874,65 @@ class GuestDropController extends ChangeNotifier {
             )
           : null;
 
+      // Ensure non-original Guest Drop JPEGs ALWAYS strip GPS metadata (including
+      // LAN Hotspot hd4k direct-pass JPEGs) and restore safe camera EXIF onto
+      // graded/watermarked JPEGs whose intermediate dart:ui PNG carried no EXIF.
+      if (!kIsWeb && !isPngOutput) {
+        if (diskPath != null) {
+          final needsGpsStrip = !encodedViaNative;
+          final needsSafeExifStamp = hasCompositePng;
+          if (needsGpsStrip || needsSafeExifStamp) {
+            final captureDate = effectiveExif?.dateTaken ?? item.captureDate;
+            try {
+              final stamped = await stampJpegExifMetadata(
+                filePath: diskPath,
+                dateTimeOriginal: needsSafeExifStamp && captureDate != null
+                    ? _formatExifDateTime(captureDate)
+                    : null,
+                make: needsSafeExifStamp
+                    ? (effectiveExif?.make ?? cam.activeBrand.englishName)
+                    : null,
+                model: needsSafeExifStamp
+                    ? (effectiveExif?.model ?? cam.cameraModel)
+                    : null,
+                lensModel: needsSafeExifStamp ? effectiveExif?.lensModel : null,
+                focalLength:
+                    needsSafeExifStamp ? effectiveExif?.focalLength : null,
+                aperture: needsSafeExifStamp ? effectiveExif?.aperture : null,
+                shutterSpeed:
+                    needsSafeExifStamp ? effectiveExif?.shutterSpeed : null,
+                iso: needsSafeExifStamp ? effectiveExif?.iso : null,
+                stripGps: true,
+              );
+              if (stamped && deliveryBytes.length <= 2 * 1024 * 1024) {
+                final updated = await readLocalFileBytes(diskPath);
+                if (updated != null && updated.isNotEmpty) {
+                  deliveryBytes = updated;
+                }
+              }
+            } on Object catch (e) {
+              debugPrint('ShutterDrop guest drop EXIF/GPS stamp failed: $e');
+            }
+          }
+        } else if (!encodedViaNative) {
+          try {
+            final stripped = await _native.encodeJpeg(
+              bytes: deliveryBytes,
+              maxEdge: targetMaxEdge,
+              quality: targetJpegQuality,
+              skipReencodeMaxBytes: 0,
+              stripGps: true,
+              preserveSafeExif: true,
+            );
+            if (stripped != null && stripped.isNotEmpty) {
+              deliveryBytes = stripped;
+            }
+          } on Object catch (e) {
+            debugPrint('ShutterDrop LAN GPS strip encodeJpeg fallback: $e');
+          }
+        }
+      }
+
       prepared.add(
         GuestDropPhoto(
           id: 'p${i + 1}',
@@ -876,8 +943,8 @@ class GuestDropController extends ChangeNotifier {
               : Uint8List(0),
           filePath: diskPath,
           byteLength: deliveryBytes.length,
-          cameraModel: preview.exif?.model ?? cam.cameraModel,
-          exposureSummary: preview.exif?.exposureSummary,
+          cameraModel: effectiveExif?.model ?? cam.cameraModel,
+          exposureSummary: effectiveExif?.exposureSummary,
           filterName: filterLabel,
         ),
       );
@@ -905,7 +972,7 @@ class GuestDropController extends ChangeNotifier {
     }
 
     _activeCancelToken?.cancel();
-    await destroySession();
+    await destroySession(preserveSessionOverrides: true);
     final cancelToken = CloudDropCancelToken();
     _activeCancelToken = cancelToken;
 
@@ -1056,23 +1123,38 @@ class GuestDropController extends ChangeNotifier {
         }
       }
 
-      if (!kIsWeb && diskPaths.length > 1) {
+      if (!kIsWeb && diskPaths.isNotEmpty) {
         final shared = await _native.shareFiles(
           filePaths: diskPaths,
-          mimeType: prepared.every((p) => p.mimeType.startsWith('image/'))
-              ? 'image/*'
-              : '*/*',
-          text: 'ShutterDrop 现场原图分享（${diskPaths.length} 张）',
+          mimeType: diskPaths.length == 1
+              ? prepared.first.mimeType
+              : (prepared.every((p) => p.mimeType.startsWith('image/'))
+                  ? 'image/*'
+                  : '*/*'),
+          text: diskPaths.length == 1
+              ? 'ShutterDrop 现场原图分享'
+              : 'ShutterDrop 现场原图分享（${diskPaths.length} 张）',
         );
         if (shared) {
-          _statusNote = '已调起系统分享 / 附近互传（共 ${diskPaths.length} 张）';
+          _statusNote = diskPaths.length == 1
+              ? '已调起系统分享 / 附近互传：${prepared.first.filename}'
+              : '已调起系统分享 / 附近互传（共 ${diskPaths.length} 张）';
           return true;
         }
       }
 
       final first = prepared.first;
+      final fallbackBytes = first.bytes.isNotEmpty
+          ? first.bytes
+          : (first.hasDiskFile
+              ? (await readLocalFileBytes(first.filePath!) ?? Uint8List(0))
+              : Uint8List(0));
+      if (fallbackBytes.isEmpty) {
+        _lastError = '未能读取待分享的照片数据';
+        return false;
+      }
       final feedback = await saveAndShareMediaBytes(
-        bytes: first.bytes,
+        bytes: fallbackBytes,
         filename: first.filename,
         mimeType: first.mimeType,
         shareText: 'ShutterDrop 现场原图分享',
@@ -1096,14 +1178,38 @@ class GuestDropController extends ChangeNotifier {
     if (_activePhotos.isEmpty) return false;
     final targetIndex = _activePhotoLinkIndex.clamp(0, _activePhotos.length - 1);
     final photo = _activePhotos[targetIndex];
+    final slotUrl = (targetIndex >= 0 && targetIndex < _photoSlots.length)
+        ? _photoSlots[targetIndex].shareUrl
+        : null;
+    final shareUrl = (slotUrl != null && slotUrl.isNotEmpty)
+        ? slotUrl
+        : _activeShareUrl;
+    final caption = shareUrl != null
+        ? 'ShutterDrop 取图链接：$shareUrl'
+        : 'ShutterDrop 原图分享';
     try {
+      if (!kIsWeb && photo.hasDiskFile) {
+        final shared = await _native.shareFile(
+          filePath: photo.filePath!,
+          mimeType: photo.mimeType,
+          text: caption,
+        );
+        _statusNote = shared
+            ? '已调起系统分享：${photo.filename}'
+            : '本地照片已就绪：${photo.filename}';
+        _safeNotify();
+        return shared;
+      }
+      if (photo.bytes.isEmpty) {
+        _lastError = '当前照片数据不可用，请重新生成取图码';
+        _safeNotify();
+        return false;
+      }
       final feedback = await saveAndShareMediaBytes(
         bytes: photo.bytes,
         filename: photo.filename,
         mimeType: photo.mimeType,
-        shareText: _activeShareUrl != null
-            ? 'ShutterDrop 取图链接：$_activeShareUrl'
-            : 'ShutterDrop 原图分享',
+        shareText: caption,
       );
       _statusNote = feedback;
       _safeNotify();
@@ -1234,10 +1340,15 @@ class GuestDropController extends ChangeNotifier {
       );
     }
 
-    // LOHS failed/timed out/disallowed -> remember per SDK version & degrade cleanly.
-    if (lohs.reason != 'permission_required' &&
-        lohs.reason != 'platform_unavailable' &&
-        lohs.sdkInt > 0) {
+    // Only persist LOHS as unsupported for deterministic platform-unsupported
+    // reasons; never brick hotspot on transient radio/location/timeout errors.
+    const deterministicUnsupportedReasons = <String>{
+      'unsupported_sdk',
+      'wifi_service_unavailable',
+    };
+    if (!lohs.needsLocationService &&
+        lohs.sdkInt > 0 &&
+        deterministicUnsupportedReasons.contains(lohs.reason)) {
       _lohsUnsupportedSdk = lohs.sdkInt;
       unawaited(_persistSettings());
     }
@@ -1249,6 +1360,36 @@ class GuestDropController extends ChangeNotifier {
     _stage = GuestDropStage.idle;
     _safeNotify();
     return false;
+  }
+
+  /// Restarts the active session (e.g. after switching 5G/Hotspot, TTL, or
+  /// photographer card) using already-prepared [_activePhotos] without
+  /// requiring the camera Wi-Fi connection to remain open.
+  Future<bool> restartWithActivePhotos() async {
+    if (_activePhotos.isEmpty) return false;
+    final photos = List<GuestDropPhoto>.from(_activePhotos);
+    if (_mode == GuestDropMode.lanHotspot) {
+      if (_isUsingLocalOnlyHotspot) {
+        String? gatewayIp;
+        if (!kIsWeb) {
+          gatewayIp = await _native.detectHotspotGatewayIp() ??
+              await _native.getLocalIpAddress();
+        }
+        return startDropFromPhotos(
+          photos,
+          advertisedIp: gatewayIp,
+          preserveLohsReservation: true,
+        );
+      }
+      if (hasActiveSession) {
+        await destroySession(
+          keepDiskSession: true,
+          preserveSessionOverrides: true,
+        );
+      }
+      return _startHotspotWithPreparedPhotos(photos);
+    }
+    return startDropFromPhotos(photos);
   }
 
   /// Starts the LAN HTTP server or uploads to 5G cloud relay for prepared photos.
@@ -1264,6 +1405,7 @@ class GuestDropController extends ChangeNotifier {
     await destroySession(
       keepLocalOnlyHotspot: preserveLohsReservation,
       keepDiskSession: true,
+      preserveSessionOverrides: true,
     );
 
     final ownToken = cancelToken == null;
@@ -1467,8 +1609,14 @@ class GuestDropController extends ChangeNotifier {
               },
               onPhotoFailed: (idx, err) {
                 if (idx >= 0 && idx < _photoSlots.length) {
-                  _photoSlots[idx] = _photoSlots[idx].copyWith(
+                  final prev = _photoSlots[idx];
+                  _photoSlots[idx] = GuestDropPhotoSlot(
+                    index: prev.index,
+                    filename: prev.filename,
+                    photo: prev.photo,
                     status: GuestDropPhotoUploadStatus.failed,
+                    progress: 0.0,
+                    shareUrl: null,
                     errorMessage: err.message,
                   );
                   _safeNotify();
@@ -1505,8 +1653,14 @@ class GuestDropController extends ChangeNotifier {
               },
               onPhotoFailed: (idx, err) {
                 if (idx >= 0 && idx < _photoSlots.length) {
-                  _photoSlots[idx] = _photoSlots[idx].copyWith(
+                  final prev = _photoSlots[idx];
+                  _photoSlots[idx] = GuestDropPhotoSlot(
+                    index: prev.index,
+                    filename: prev.filename,
+                    photo: prev.photo,
                     status: GuestDropPhotoUploadStatus.failed,
+                    progress: 0.0,
+                    shareUrl: null,
                     errorMessage: err.message,
                   );
                   _safeNotify();
@@ -1536,21 +1690,56 @@ class GuestDropController extends ChangeNotifier {
         _activeSessionMode = GuestDropMode.cloudRelay;
         _activeToken = relayRes.token;
         _activeShareUrl = relayRes.shareUrl;
-        _activePhotoLinks = relayRes.photoLinks;
         if (_photoSlots.length == preparedCopy.length) {
+          final hasExactLinkAlignment =
+              relayRes.photoLinks.length == _photoSlots.length;
+          final isSingleGalleryRelay = relayRes.photoLinks.isEmpty;
           for (var i = 0; i < _photoSlots.length; i++) {
-            if (_photoSlots[i].status != GuestDropPhotoUploadStatus.failed) {
-              final urlForSlot = i < relayRes.photoLinks.length
-                  ? relayRes.photoLinks[i].url
-                  : relayRes.shareUrl;
-              _photoSlots[i] = _photoSlots[i].copyWith(
+            final slot = _photoSlots[i];
+            if (slot.status == GuestDropPhotoUploadStatus.failed) {
+              continue;
+            }
+            final existingUrl = slot.shareUrl;
+            final String? urlForSlot;
+            if (existingUrl != null && existingUrl.isNotEmpty) {
+              urlForSlot = existingUrl;
+            } else if (hasExactLinkAlignment) {
+              urlForSlot = relayRes.photoLinks[i].url;
+            } else if (isSingleGalleryRelay) {
+              urlForSlot = relayRes.shareUrl;
+            } else {
+              urlForSlot = null;
+            }
+            if (urlForSlot != null && urlForSlot.isNotEmpty) {
+              _photoSlots[i] = slot.copyWith(
                 status: GuestDropPhotoUploadStatus.ready,
                 progress: 1.0,
                 shareUrl: urlForSlot,
                 clearError: true,
               );
+            } else {
+              _photoSlots[i] = GuestDropPhotoSlot(
+                index: slot.index,
+                filename: slot.filename,
+                photo: slot.photo,
+                status: GuestDropPhotoUploadStatus.failed,
+                progress: 0.0,
+                shareUrl: null,
+                errorMessage: slot.errorMessage ?? '该照片未生成有效取图链接，点击重试',
+              );
             }
           }
+          _activePhotoLinks = _photoSlots
+              .where((s) => s.shareUrl != null && s.shareUrl!.isNotEmpty)
+              .map(
+                (s) => GuestDropShareLink(
+                  filename: s.filename,
+                  url: s.shareUrl!,
+                ),
+              )
+              .toList(growable: false);
+        } else {
+          _activePhotoLinks = relayRes.photoLinks;
         }
         _expiresAt = relayRes.expiresAt;
         _stage = GuestDropStage.ready;
@@ -1721,19 +1910,35 @@ class GuestDropController extends ChangeNotifier {
     if (!hasActiveSession || _activeToken == null || _expiresAt == null) {
       return null;
     }
+    final canEmbedDataUri = _activePhotos.isNotEmpty &&
+        _activePhotos.every((p) => p.bytes.isNotEmpty);
     return GuestDropHtmlBuilder.buildPickupPageHtml(
       token: _activeToken!,
       photos: _activePhotos,
       expiresAt: _expiresAt!,
       photographerCard: _photographerCard,
-      embeddedPreviewDataUri: true,
+      embeddedPreviewDataUri: canEmbedDataUri,
     );
+  }
+
+  static String _formatExifDateTime(DateTime dt) {
+    final y = dt.year.toString().padLeft(4, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    final ss = dt.second.toString().padLeft(2, '0');
+    return '$y:$m:$d $hh:$mm:$ss';
   }
 
   Future<void> destroySession({
     bool keepLocalOnlyHotspot = false,
     bool keepDiskSession = false,
+    bool preserveSessionOverrides = false,
   }) async {
+    if (!preserveSessionOverrides) {
+      clearSessionOverrides();
+    }
     final sub = _serverSub;
     final lan = _lanServer;
     final cloud = _cloudSession;

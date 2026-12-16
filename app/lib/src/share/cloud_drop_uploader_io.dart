@@ -936,7 +936,14 @@ Future<CloudDropUploadResult> _uploadBatchOnSingleProvider({
     emitProgress();
   }
 
-  final finalLinks = links.whereType<GuestDropShareLink>().toList(growable: false);
+  final finalLinks =
+      links.whereType<GuestDropShareLink>().toList(growable: false);
+  if (finalLinks.isEmpty) {
+    throw const CloudDropUploadException(
+      '5G 临时快传上传失败，请稍后重试',
+      reason: CloudDropFailureReason.unknown,
+    );
+  }
   final firstUri = Uri.parse(finalLinks.first.url);
   final token = firstUri.pathSegments.isNotEmpty
       ? firstUri.pathSegments.first

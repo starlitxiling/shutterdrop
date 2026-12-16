@@ -37,11 +37,15 @@ abstract final class ExifWatermarkRenderer {
     PhotographerCard? photographerCard,
     int? maxEdge,
   }) async {
-    var workingBytes = sourceImageBytes;
-    if (filterPreset != null &&
+    final hasFilter = filterPreset != null &&
         !filterPreset.isIdentity &&
-        filterIntensity > 0.001) {
-      workingBytes = await PhotoFilterEngine.renderFilteredPng(
+        filterIntensity > 0.001;
+
+    if (style == WatermarkStyle.none) {
+      if (!hasFilter) {
+        return sourceImageBytes;
+      }
+      return PhotoFilterEngine.renderFilteredPng(
         sourceImageBytes: sourceImageBytes,
         preset: filterPreset,
         intensity: filterIntensity,
@@ -51,11 +55,23 @@ abstract final class ExifWatermarkRenderer {
       );
     }
 
-    if (style == WatermarkStyle.none) {
-      return workingBytes;
+    // Render filter directly into a GPU `ui.Image` when both filter and
+    // watermark frame are enabled, skipping the intermediate ~20 MB PNG encode
+    // and decode round-trip.
+    ui.Image? filteredImage;
+    if (hasFilter) {
+      filteredImage = await PhotoFilterEngine.renderFilteredUiImage(
+        sourceImageBytes: sourceImageBytes,
+        preset: filterPreset,
+        intensity: filterIntensity,
+        maxPreviewWidth: maxEdge,
+        sourceCameraBrand: brand,
+        crossBrandMatch: crossBrandMatch,
+      );
     }
 
-    final decoded = await _decodeUiImage(workingBytes, maxEdge: maxEdge);
+    final decoded =
+        filteredImage ?? await _decodeUiImage(sourceImageBytes, maxEdge: maxEdge);
     ui.Picture? picture;
     ui.Image? outImage;
     try {
@@ -65,6 +81,12 @@ abstract final class ExifWatermarkRenderer {
       final modelTitle = _resolveModelTitle(brand, exif);
       final paramsLine = _resolveParamsLine(exif, filename);
       final brandTag = brand.englishName;
+      final creditText = (photographerCard != null &&
+              photographerCard.enabled &&
+              photographerCard.stampOnWatermarkFrame &&
+              photographerCard.hasVisibleContent)
+          ? photographerCard.watermarkCreditText
+          : '';
 
       final double outW;
       final double outH;
@@ -198,7 +220,8 @@ abstract final class ExifWatermarkRenderer {
         try {
           final rightBlockH =
               paramsPainter.height + lineGap + captionPainter.height;
-          final rightTopY = footerCenterY - rightBlockH / 2;
+          final rightShiftY = creditText.isNotEmpty ? footerH * 0.06 : 0.0;
+          final rightTopY = footerCenterY - rightBlockH / 2 - rightShiftY;
           paramsPainter.paint(canvas, Offset(rightStartX, rightTopY));
           captionPainter.paint(
             canvas,
@@ -210,8 +233,12 @@ abstract final class ExifWatermarkRenderer {
         }
 
       case WatermarkStyle.classicWhite:
-        final pad = (imgW * 0.045).clamp(16.0, 48.0);
-        final footerH = (imgH * 0.24).clamp(64.0, 140.0);
+        final shortSide = math.min(imgW, imgH);
+        final pad = math.max(8.0, imgW * 0.042);
+        final footerH = math.max(
+          40.0,
+          math.max(shortSide * 0.18, imgW * 0.125),
+        );
         outW = imgW + pad * 2;
         outH = imgH + pad + footerH;
 
@@ -227,43 +254,77 @@ abstract final class ExifWatermarkRenderer {
         );
 
         final footerTop = pad + imgH;
+        final footerCenterY = footerTop + footerH * 0.5;
+        final dotRadius = math.max(3.0, footerH * 0.036);
+        final dotGap = math.max(6.0, footerH * 0.09);
+        final textStartX = pad + dotRadius * 2 + dotGap;
+        final brandMaxW = math.max(48.0, imgW * 0.28);
+        final colGap = math.max(8.0, imgW * 0.02);
+        final leftMaxW = math.max(
+          20.0,
+          (pad + imgW - brandMaxW - colGap) - textStartX,
+        );
+        final titleSize = math.max(9.0, footerH * 0.21);
+        final paramsSize = math.max(7.0, footerH * 0.145);
+        final brandSize = math.max(8.0, footerH * 0.175);
+        final lineGap = math.max(2.0, footerH * 0.05);
+
         canvas.drawCircle(
-          Offset(pad + 6, footerTop + footerH * 0.42),
-          5,
+          Offset(pad + dotRadius, footerCenterY),
+          dotRadius,
           Paint()..color = brandColor,
         );
-        _paintText(
-          canvas,
+        final titlePainter = _layoutText(
           modelTitle,
-          Offset(pad + 18, footerTop + footerH * 0.24),
           color: const Color(0xFF111827),
-          fontSize: (footerH * 0.24).clamp(13.0, 22.0),
+          fontSize: titleSize,
           fontWeight: FontWeight.w700,
-          maxWidth: imgW * 0.56,
+          maxWidth: leftMaxW,
         );
-        _paintText(
-          canvas,
+        final paramsPainter = _layoutText(
           paramsLine,
-          Offset(pad + 18, footerTop + footerH * 0.56),
           color: const Color(0xFF6B7280),
-          fontSize: (footerH * 0.17).clamp(10.0, 15.0),
+          fontSize: paramsSize,
           fontWeight: FontWeight.w500,
-          maxWidth: imgW * 0.68,
+          maxWidth: leftMaxW,
         );
-        _paintText(
-          canvas,
+        final brandPainter = _layoutText(
           brandTag,
-          Offset(outW - pad - 120, footerTop + footerH * 0.35),
           color: const Color(0xFF111827),
-          fontSize: (footerH * 0.20).clamp(11.0, 18.0),
+          fontSize: brandSize,
           fontWeight: FontWeight.w800,
-          maxWidth: 120,
+          maxWidth: brandMaxW,
           align: TextAlign.right,
         );
+        try {
+          final leftBlockH =
+              titlePainter.height + lineGap + paramsPainter.height;
+          final leftTopY = footerCenterY - leftBlockH / 2;
+          titlePainter.paint(canvas, Offset(textStartX, leftTopY));
+          paramsPainter.paint(
+            canvas,
+            Offset(textStartX, leftTopY + titlePainter.height + lineGap),
+          );
+          final brandY = creditText.isNotEmpty
+              ? footerTop + footerH * 0.22
+              : footerCenterY - brandPainter.height / 2;
+          brandPainter.paint(
+            canvas,
+            Offset(outW - pad - brandMaxW, brandY),
+          );
+        } finally {
+          titlePainter.dispose();
+          paramsPainter.dispose();
+          brandPainter.dispose();
+        }
 
       case WatermarkStyle.darkFilm:
-        final pad = (imgW * 0.03).clamp(12.0, 32.0);
-        final footerH = (imgH * 0.22).clamp(60.0, 130.0);
+        final shortSide = math.min(imgW, imgH);
+        final pad = math.max(6.0, imgW * 0.03);
+        final footerH = math.max(
+          38.0,
+          math.max(shortSide * 0.165, imgW * 0.118),
+        );
         outW = imgW + pad * 2;
         outH = imgH + pad + footerH;
 
@@ -279,38 +340,74 @@ abstract final class ExifWatermarkRenderer {
         );
 
         final footerTop = pad + imgH;
+        final footerCenterY = footerTop + footerH * 0.5;
+        final barW = math.max(2.5, imgW * 0.005);
+        final accentBarH = footerH * 0.52;
+        final barGap = math.max(6.0, footerH * 0.10);
+        final textStartX = pad + barW + barGap;
+        final brandMaxW = math.max(56.0, imgW * 0.28);
+        final colGap = math.max(8.0, imgW * 0.02);
+        final leftMaxW = math.max(
+          20.0,
+          (pad + imgW - brandMaxW - colGap) - textStartX,
+        );
+        final titleSize = math.max(9.0, footerH * 0.21);
+        final paramsSize = math.max(7.0, footerH * 0.145);
+        final brandSize = math.max(7.5, footerH * 0.145);
+        final lineGap = math.max(2.0, footerH * 0.05);
+
         canvas.drawRect(
-          Rect.fromLTWH(pad, footerTop + footerH * 0.24, 4, footerH * 0.52),
+          Rect.fromLTWH(
+            pad,
+            footerCenterY - accentBarH / 2,
+            barW,
+            accentBarH,
+          ),
           Paint()..color = brandColor,
         );
-        _paintText(
-          canvas,
+        final titlePainter = _layoutText(
           modelTitle,
-          Offset(pad + 14, footerTop + footerH * 0.22),
           color: const Color(0xFFF9FAFB),
-          fontSize: (footerH * 0.23).clamp(12.0, 21.0),
+          fontSize: titleSize,
           fontWeight: FontWeight.w700,
-          maxWidth: imgW * 0.62,
+          maxWidth: leftMaxW,
         );
-        _paintText(
-          canvas,
+        final paramsPainter = _layoutText(
           paramsLine,
-          Offset(pad + 14, footerTop + footerH * 0.55),
           color: const Color(0xFF9CA3AF),
-          fontSize: (footerH * 0.16).clamp(10.0, 14.0),
+          fontSize: paramsSize,
           fontWeight: FontWeight.w500,
-          maxWidth: imgW * 0.72,
+          maxWidth: leftMaxW,
         );
-        _paintText(
-          canvas,
+        final brandPainter = _layoutText(
           'SHUTTERDROP',
-          Offset(outW - pad - 120, footerTop + footerH * 0.36),
           color: brandColor,
-          fontSize: (footerH * 0.15).clamp(9.0, 14.0),
+          fontSize: brandSize,
           fontWeight: FontWeight.w700,
-          maxWidth: 120,
+          maxWidth: brandMaxW,
           align: TextAlign.right,
         );
+        try {
+          final leftBlockH =
+              titlePainter.height + lineGap + paramsPainter.height;
+          final leftTopY = footerCenterY - leftBlockH / 2;
+          titlePainter.paint(canvas, Offset(textStartX, leftTopY));
+          paramsPainter.paint(
+            canvas,
+            Offset(textStartX, leftTopY + titlePainter.height + lineGap),
+          );
+          final brandY = creditText.isNotEmpty
+              ? footerTop + footerH * 0.22
+              : footerCenterY - brandPainter.height / 2;
+          brandPainter.paint(
+            canvas,
+            Offset(outW - pad - brandMaxW, brandY),
+          );
+        } finally {
+          titlePainter.dispose();
+          paramsPainter.dispose();
+          brandPainter.dispose();
+        }
 
       case WatermarkStyle.minimalBadge:
         outW = imgW;
@@ -321,48 +418,88 @@ abstract final class ExifWatermarkRenderer {
           Rect.fromLTWH(0, 0, imgW, imgH),
           Paint()..filterQuality = FilterQuality.high,
         );
-        final barH = (imgH * 0.16).clamp(36.0, 64.0);
+        final shortSide = math.min(imgW, imgH);
+        final barH = math.max(
+          24.0,
+          math.max(shortSide * 0.075, imgW * 0.055),
+        );
+        final barTop = imgH - barH;
+        final barCenterY = barTop + barH * 0.5;
+        final padX = math.max(10.0, imgW * 0.026);
+        final dotRadius = math.max(3.0, barH * 0.095);
+        final textStartX = padX + dotRadius * 2 + math.max(6.0, barH * 0.16);
+        final fontSize = math.max(8.0, barH * 0.32);
+
         canvas.drawRect(
-          Rect.fromLTWH(0, imgH - barH, imgW, barH),
+          Rect.fromLTWH(0, barTop, imgW, barH),
           Paint()..color = const Color(0xAA0B0D12),
         );
         canvas.drawCircle(
-          Offset(16, imgH - barH / 2),
-          4.5,
+          Offset(padX + dotRadius, barCenterY),
+          dotRadius,
           Paint()..color = brandColor,
         );
-        _paintText(
-          canvas,
-          '$modelTitle  ·  $paramsLine',
-          Offset(28, imgH - barH * 0.68),
-          color: const Color(0xFFF9FAFB),
-          fontSize: (barH * 0.32).clamp(10.0, 15.0),
-          fontWeight: FontWeight.w600,
-          maxWidth: imgW - 44,
+
+        var reservedRightW = 0.0;
+        if (creditText.isNotEmpty) {
+          final creditFontSize = math.max(7.0, barH * 0.27);
+          final maxCreditW = math.max(20.0, imgW * 0.38);
+          final creditPainter = _layoutText(
+            creditText,
+            color: const Color(0xDDF3EDE0),
+            fontSize: creditFontSize,
+            fontWeight: FontWeight.w600,
+            maxWidth: maxCreditW,
+            align: TextAlign.right,
+          );
+          try {
+            final actualCreditW = math.min(creditPainter.width, maxCreditW);
+            reservedRightW = actualCreditW + math.max(10.0, imgW * 0.025);
+            creditPainter.paint(
+              canvas,
+              Offset(
+                imgW - padX - maxCreditW,
+                barCenterY - creditPainter.height / 2,
+              ),
+            );
+          } finally {
+            creditPainter.dispose();
+          }
+        }
+
+        final leftMaxW = math.max(
+          20.0,
+          (imgW - padX - reservedRightW) - textStartX,
         );
+        final leftPainter = _layoutText(
+          '$modelTitle  ·  $paramsLine',
+          color: const Color(0xFFF9FAFB),
+          fontSize: fontSize,
+          fontWeight: FontWeight.w600,
+          maxWidth: leftMaxW,
+        );
+        try {
+          leftPainter.paint(
+            canvas,
+            Offset(textStartX, barCenterY - leftPainter.height / 2),
+          );
+        } finally {
+          leftPainter.dispose();
+        }
 
       case WatermarkStyle.none:
-        return workingBytes;
+        return sourceImageBytes;
     }
 
     // Optional photographer corner stamp when user enabled `在画框上落款` (Opus v0.5.1 §4.2).
-    final creditText = (photographerCard != null &&
-            photographerCard.enabled &&
-            photographerCard.stampOnWatermarkFrame &&
-            photographerCard.hasVisibleContent)
-        ? photographerCard.watermarkCreditText
-        : '';
-    if (creditText.isNotEmpty) {
-      final isDarkFrame = style == WatermarkStyle.darkFilm ||
-          style == WatermarkStyle.minimalBadge;
-      final padX = math.max(12.0, outW * 0.032);
-      final creditFontSize = (math.min(outW, outH) * 0.017).clamp(9.0, 14.0);
-      final creditMaxW = outW * 0.62;
-      final creditY = outH - creditFontSize - math.max(6.0, outH * 0.012);
-      _paintText(
-        canvas,
+    // `minimalBadge` renders its credit directly inside the bottom bar with reserved spacing.
+    if (creditText.isNotEmpty && style != WatermarkStyle.minimalBadge) {
+      final isDarkFrame = style == WatermarkStyle.darkFilm;
+      final padX = math.max(8.0, outW * 0.032);
+      final creditFontSize = math.max(7.0, math.min(outW, outH) * 0.0155);
+      final creditMaxW = outW * 0.52;
+      final creditPainter = _layoutText(
         creditText,
-        Offset(outW - padX - creditMaxW, creditY),
         color: isDarkFrame
             ? const Color(0xBBF3EDE0)
             : const Color(0x994B5563),
@@ -371,6 +508,16 @@ abstract final class ExifWatermarkRenderer {
         maxWidth: creditMaxW,
         align: TextAlign.right,
       );
+      try {
+        final bottomMargin = math.max(4.0, math.min(outW, outH) * 0.012);
+        final creditY = outH - creditPainter.height - bottomMargin;
+        creditPainter.paint(
+          canvas,
+          Offset(outW - padX - creditMaxW, creditY),
+        );
+      } finally {
+        creditPainter.dispose();
+      }
     }
 
       picture = recorder.endRecording();
@@ -378,7 +525,7 @@ abstract final class ExifWatermarkRenderer {
       final byteData =
           await outImage.toByteData(format: ui.ImageByteFormat.png);
       if (byteData == null) {
-        return workingBytes;
+        return sourceImageBytes;
       }
       return byteData.buffer.asUint8List();
     } finally {
@@ -458,31 +605,6 @@ abstract final class ExifWatermarkRenderer {
       maxLines: 1,
       ellipsis: '…',
     )..layout(minWidth: align == TextAlign.right ? safeMaxW : 0, maxWidth: safeMaxW);
-  }
-
-  static void _paintText(
-    Canvas canvas,
-    String text,
-    Offset offset, {
-    required Color color,
-    required double fontSize,
-    required FontWeight fontWeight,
-    required double maxWidth,
-    TextAlign align = TextAlign.left,
-  }) {
-    final painter = _layoutText(
-      text,
-      color: color,
-      fontSize: fontSize,
-      fontWeight: fontWeight,
-      maxWidth: maxWidth,
-      align: align,
-    );
-    try {
-      painter.paint(canvas, offset);
-    } finally {
-      painter.dispose();
-    }
   }
 
   static void _paintNikonBadge(Canvas canvas, Rect rect) {
@@ -628,6 +750,7 @@ class WatermarkPreviewFrame extends StatelessWidget {
     this.filterIntensity = 1.0,
     this.showOriginal = false,
     this.crossBrandMatch = true,
+    this.photographerCard,
   });
 
   final Uint8List imageBytes;
@@ -639,12 +762,19 @@ class WatermarkPreviewFrame extends StatelessWidget {
   final double filterIntensity;
   final bool showOriginal;
   final bool crossBrandMatch;
+  final PhotographerCard? photographerCard;
 
   @override
   Widget build(BuildContext context) {
     final brandColor = Color(brand.accentHex);
     final modelTitle = ExifWatermarkRenderer._resolveModelTitle(brand, exif);
     final paramsLine = ExifWatermarkRenderer._resolveParamsLine(exif, filename);
+    final creditText = (photographerCard != null &&
+            photographerCard!.enabled &&
+            photographerCard!.stampOnWatermarkFrame &&
+            photographerCard!.hasVisibleContent)
+        ? photographerCard!.watermarkCreditText
+        : '';
 
     final effectivePreset = filterPreset ?? BuiltInFilterPresets.original;
     final photo = FilteredPhotoPreview(
@@ -773,6 +903,22 @@ class WatermarkPreviewFrame extends StatelessWidget {
                   ),
                 ],
               ),
+              if (creditText.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    creditText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0x994B5563),
+                      fontSize: 8,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         );
@@ -812,6 +958,23 @@ class WatermarkPreviewFrame extends StatelessWidget {
                         ),
                       ),
                     ),
+                    if (creditText.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 140),
+                        child: Text(
+                          creditText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.right,
+                          style: const TextStyle(
+                            color: Color(0xDDF3EDE0),
+                            fontSize: 9,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -886,6 +1049,24 @@ class WatermarkPreviewFrame extends StatelessWidget {
                   ),
                 ],
               ),
+              if (creditText.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    creditText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: isWhite
+                          ? const Color(0x994B5563)
+                          : const Color(0xBBF3EDE0),
+                      fontSize: 8.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         );
