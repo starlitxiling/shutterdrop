@@ -7,6 +7,7 @@ import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 import 'cube_import_dialog.dart';
+import 'fullscreen_photo_viewer.dart';
 import 'widgets/optical_craft_widgets.dart';
 
 class MediaPreviewDialog extends StatefulWidget {
@@ -560,6 +561,9 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                   child: Center(
                                     child: ConstrainedBox(
                                       constraints: BoxConstraints(
+                                        minHeight: maxStageHeight < 160.0
+                                            ? maxStageHeight
+                                            : 160.0,
                                         maxHeight: maxStageHeight,
                                       ),
                                       child: DecoratedBox(
@@ -580,6 +584,26 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                           borderRadius:
                                               BorderRadius.circular(8),
                                           child: GestureDetector(
+                                            behavior: HitTestBehavior.opaque,
+                                            onTap: () =>
+                                                FullscreenPhotoViewer.show(
+                                              context,
+                                              initialItem: widget.item,
+                                              controller: cam,
+                                              onQueuedDownload:
+                                                  widget.onQueuedDownload,
+                                              singleItemOnly: true,
+                                              gradedFilterPreset:
+                                                  _compareOriginal
+                                                      ? null
+                                                      : activeFilter,
+                                              gradedFilterIntensity:
+                                                  flt.intensity,
+                                              gradedWatermarkStyle:
+                                                  _watermarkStyle,
+                                              gradedCrossBrandMatch:
+                                                  flt.crossBrandMatch,
+                                            ),
                                             onLongPressStart: (_) => setState(
                                               () => _compareOriginal = true,
                                             ),
@@ -612,6 +636,78 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                                           _compareOriginal,
                                                       crossBrandMatch:
                                                           flt.crossBrandMatch,
+                                                    ),
+                                                  ),
+                                                ),
+                                                Positioned(
+                                                  top: 8,
+                                                  right: 8,
+                                                  child: GestureDetector(
+                                                    key: const Key(
+                                                      'btn_darkroom_expand_fullscreen',
+                                                    ),
+                                                    behavior:
+                                                        HitTestBehavior.opaque,
+                                                    onTap: () =>
+                                                        FullscreenPhotoViewer
+                                                            .show(
+                                                      context,
+                                                      initialItem: widget.item,
+                                                      controller: cam,
+                                                      onQueuedDownload: widget
+                                                          .onQueuedDownload,
+                                                      singleItemOnly: true,
+                                                      gradedFilterPreset:
+                                                          _compareOriginal
+                                                              ? null
+                                                              : activeFilter,
+                                                      gradedFilterIntensity:
+                                                          flt.intensity,
+                                                      gradedWatermarkStyle:
+                                                          _watermarkStyle,
+                                                      gradedCrossBrandMatch:
+                                                          flt.crossBrandMatch,
+                                                    ),
+                                                    child: Container(
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 4,
+                                                      ),
+                                                      decoration: BoxDecoration(
+                                                        color: const Color(
+                                                          0xBF141210,
+                                                        ),
+                                                        borderRadius:
+                                                            BorderRadius
+                                                                .circular(
+                                                          9999,
+                                                        ),
+                                                      ),
+                                                      child: Row(
+                                                        mainAxisSize:
+                                                            MainAxisSize.min,
+                                                        children: const [
+                                                          Icon(
+                                                            Icons
+                                                                .open_in_full_rounded,
+                                                            size: 11,
+                                                            color: Colors.white,
+                                                          ),
+                                                          SizedBox(width: 4),
+                                                          Text(
+                                                            '全屏',
+                                                            style: TextStyle(
+                                                              fontSize: 10.5,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w600,
+                                                              color:
+                                                                  Colors.white,
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
                                                     ),
                                                   ),
                                                 ),

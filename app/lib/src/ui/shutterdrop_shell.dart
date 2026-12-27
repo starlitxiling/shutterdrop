@@ -16,6 +16,7 @@ import '../theme/shutterdrop_theme.dart';
 import 'ble_gps_screen.dart';
 import 'camera_pairing_sheet.dart';
 import 'connect_screen.dart';
+import 'fullscreen_photo_viewer.dart';
 import 'gallery_screen.dart';
 import 'guest_drop_screen.dart';
 import 'live_shoot_review_screen.dart';
@@ -209,6 +210,23 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
   void _openSinglePhotoPreview(CameraMediaItem item) {
     if (!mounted) return;
     final gd = _effectiveGuestDropController;
+    FullscreenPhotoViewer.show(
+      context,
+      initialItem: item,
+      controller: widget.cameraController,
+      filterController: widget.filterController,
+      onQueuedDownload: () => _openTransferSheet(startExpanded: false),
+      photographerCard: gd.photographerCard,
+      photographerCardEnabled:
+          gd.photographerCard.enabled && gd.photographerCard.hasVisibleContent,
+      onOpenGuestDrop: (mediaItem) =>
+          _openGuestDropScreen(initialItems: [mediaItem], autoStart: true),
+    );
+  }
+
+  void _openDarkroomPreview(CameraMediaItem item) {
+    if (!mounted) return;
+    final gd = _effectiveGuestDropController;
     showDialog<void>(
       context: context,
       useSafeArea: false,
@@ -236,7 +254,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
         .firstOrNull;
     final targetItem = latestCompleted?.item ?? cam.filteredMedia.firstOrNull;
     if (targetItem == null) return;
-    _openSinglePhotoPreview(targetItem);
+    _openDarkroomPreview(targetItem);
   }
 
   void _goConnectAndAutoStart() {
