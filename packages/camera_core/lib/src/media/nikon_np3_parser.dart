@@ -86,6 +86,9 @@ class NikonNp3Recipe {
   const NikonNp3Recipe({
     required this.name,
     this.description = '',
+    this.exposureEv = 0.0,
+    this.sharpening = 0.0,
+    this.midRangeSharpening = 0.0,
     this.contrast = 0,
     this.brightness = 0,
     this.saturation = 0,
@@ -135,6 +138,16 @@ class NikonNp3Recipe {
 
   final String name;
   final String description;
+
+  /// Physical linear-light exposure offset in EV stops (`-5.0..+5.0`).
+  final double exposureEv;
+
+  /// Nikon Picture Control sharpening (`-3.0..+9.0`, metadata / `.NP3` fidelity).
+  final double sharpening;
+
+  /// Nikon Picture Control mid-range sharpening (`-5.0..+5.0`, metadata / `.NP3` fidelity).
+  final double midRangeSharpening;
+
   final double contrast;
   final double brightness;
   final double saturation;
@@ -176,12 +189,75 @@ class NikonNp3Recipe {
   bool get effectiveMonochrome =>
       isMonochrome || monochromeWeights != null || saturation <= -99.5;
 
+  /// Returns `true` when this recipe produces an exact identity color transform
+  /// (all color/tone sliders neutral, non-monochrome, neutral wheels/blender,
+  /// and all 4 tone curves either unset or identity within `1e-4`).
+  bool get isEffectivelyIdentity {
+    if (effectiveMonochrome) return false;
+    if (exposureEv != 0 ||
+        contrast != 0 ||
+        brightness != 0 ||
+        saturation != 0 ||
+        clarity != 0 ||
+        highlights != 0 ||
+        shadows != 0 ||
+        whites != 0 ||
+        blacks != 0 ||
+        temperature != 0 ||
+        tint != 0 ||
+        blackLift != 0) {
+      return false;
+    }
+    if (!shadowsWheel.isNeutral ||
+        !midtonesWheel.isNeutral ||
+        !highlightsWheel.isNeutral) {
+      return false;
+    }
+    for (final adj in colorBlender.values) {
+      if (!adj.isNeutral) return false;
+    }
+    return _isIdentityCurve(toneCurvePoints) &&
+        _isIdentityCurve(redCurvePoints) &&
+        _isIdentityCurve(greenCurvePoints) &&
+        _isIdentityCurve(blueCurvePoints);
+  }
+
+  static bool _isIdentityCurve(List<(double, double)> pts) {
+    if (pts.length < 2) return true;
+    var minX = 1.0;
+    var maxX = 0.0;
+    for (final (x, y) in pts) {
+      final cx = x.clamp(0.0, 1.0);
+      final cy = y.clamp(0.0, 1.0);
+      if ((cy - cx).abs() > 1e-4) return false;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+    }
+    return minX <= 1e-4 && maxX >= 1.0 - 1e-4;
+  }
+
   /// Compiles this recipe into a high-precision 3D [CubeLut] (default `33³`).
   CubeLut compileToCubeLut({int size = 33}) {
-    final masterCurve = _PchipCurve.tryBuild(toneCurvePoints);
-    final redCurve = _PchipCurve.tryBuild(redCurvePoints);
-    final greenCurve = _PchipCurve.tryBuild(greenCurvePoints);
-    final blueCurve = _PchipCurve.tryBuild(blueCurvePoints);
+    if (isEffectivelyIdentity) {
+      return CubeLut.buildAnalytical3dLut(
+        title: name,
+        size: size,
+        transform: (r, g, b) => (r, g, b),
+      );
+    }
+
+    final masterCurve = _isIdentityCurve(toneCurvePoints)
+        ? null
+        : _PchipCurve.tryBuild(toneCurvePoints);
+    final redCurve = _isIdentityCurve(redCurvePoints)
+        ? null
+        : _PchipCurve.tryBuild(redCurvePoints);
+    final greenCurve = _isIdentityCurve(greenCurvePoints)
+        ? null
+        : _PchipCurve.tryBuild(greenCurvePoints);
+    final blueCurve = _isIdentityCurve(blueCurvePoints)
+        ? null
+        : _PchipCurve.tryBuild(blueCurvePoints);
 
     final mono = effectiveMonochrome;
     var wR = 0.2126;
@@ -208,8 +284,14 @@ class NikonNp3Recipe {
         ? (0.0, 0.0)
         : _wheelOklabDir(highlightsWheel.hueDegrees);
 
+    final clampedExposureEv = exposureEv.clamp(-5.0, 5.0);
+    final hasExposure = clampedExposureEv != 0.0;
+    final exposureGain =
+        hasExposure ? math.pow(2.0, clampedExposureEv).toDouble() : 1.0;
+
     final hasToneWork = contrast != 0 ||
         brightness != 0 ||
+        clarity != 0 ||
         highlights != 0 ||
         shadows != 0 ||
         whites != 0 ||
@@ -238,12 +320,23 @@ class NikonNp3Recipe {
         if (greenCurve != null) outG = greenCurve.eval(outG);
         if (blueCurve != null) outB = blueCurve.eval(outB);
 
-        // Linear sRGB conversion for physically accurate WB and monochrome weighting.
+        // Linear sRGB conversion for physically accurate exposure, WB, and monochrome.
         var linR = _srgbToLinear(outR);
         var linG = _srgbToLinear(outG);
         var linB = _srgbToLinear(outB);
 
-        // Step 0: Relative White Balance (temperature / tint) in linear light,
+        // Step 0a: Physical linear-light exposure (EV stops) with smooth highlight
+        // shoulder roll-off above 0.78 linear so pure white stays anchored at 1.0.
+        if (hasExposure) {
+          linR = _applyExposureEvLinear(linR, clampedExposureEv, exposureGain);
+          linG = _applyExposureEvLinear(linG, clampedExposureEv, exposureGain);
+          linB = _applyExposureEvLinear(linB, clampedExposureEv, exposureGain);
+          outR = _linearToSrgb(linR);
+          outG = _linearToSrgb(linG);
+          outB = _linearToSrgb(linB);
+        }
+
+        // Step 0b: Relative White Balance (temperature / tint) in linear light,
         // rolled off gently near pure white so white highlights stay clean.
         if (hasWb) {
           final ySrgb = (0.2126 * outR + 0.7152 * outG + 0.0722 * outB)
@@ -302,6 +395,7 @@ class NikonNp3Recipe {
         // Convert to perceptual OKLab (L in [0..1], a, b).
         var (okL, okA, okB) = _linearSrgbToOklab(linR, linG, linB);
         final origL = okL;
+        final origC = math.sqrt(okA * okA + okB * okB);
 
         // Step 2: Endpoint-anchored Tone Shaping on perceptual luminance L.
         if (hasToneWork) {
@@ -314,7 +408,9 @@ class NikonNp3Recipe {
           // (no gray plastic wash) and compressed highlights desaturate organically.
           if (origL > 1e-4) {
             final ratio = (targetL / origL).clamp(0.5, 1.8);
-            final chromaScale = math.pow(ratio, 0.32).toDouble().clamp(0.80, 1.16);
+            final chromaScale = ratio < 1.0
+                ? ratio.clamp(0.60, 1.0)
+                : math.pow(ratio, 0.32).toDouble().clamp(1.0, 1.16);
             okA *= chromaScale;
             okB *= chromaScale;
           }
@@ -377,7 +473,19 @@ class NikonNp3Recipe {
         }
 
         // Step 5: Hue-preserving gamut-safe OKLab -> Linear sRGB -> sRGB + optional matte black lift.
-        final (sr, sg, sb) = _oklabToSrgbGamutSafe(okL, okA, okB);
+        // Only engage soft-knee gamut compression when chroma was actively boosted
+        // (keeps unboosted in-gamut primaries at 0 LSB compression while preventing
+        // sRGB 12.92x toe cliffs on saturation-boosted greens/neons).
+        final finalC = math.sqrt(okA * okA + okB * okB);
+        final softKnee = origC > 1e-4
+            ? _smoothstep(1.0, 1.12, finalC / origC)
+            : 0.0;
+        final (sr, sg, sb) = _oklabToSrgbGamutSafe(
+          okL,
+          okA,
+          okB,
+          softKnee: softKnee,
+        );
         return _applyBlackLiftSrgb(sr, sg, sb, clampedBlackLift);
       },
     );
@@ -440,7 +548,32 @@ class NikonNp3Recipe {
       y = (y + (sCurve - y) * k).clamp(0.0, 1.0);
     }
 
+    // 6. Midtone local-presence S-slope for Clarity (`-100..+100`), zero at
+    // pure black (0) and pure white (1) with smooth bell weighting in 0.15..0.85.
+    if (clarity != 0) {
+      final bell =
+          _smoothstep(0.12, 0.35, y) * (1.0 - _smoothstep(0.65, 0.88, y));
+      final sCurve = y * y * (3.0 - 2.0 * y);
+      final k = (clarity.clamp(-100.0, 100.0) / 100.0) * 0.42;
+      y = (y + (sCurve - y) * bell * k).clamp(0.0, 1.0);
+    }
+
     return y;
+  }
+
+  static double _applyExposureEvLinear(double lin, double ev, double gain) {
+    final x = lin * gain;
+    if (ev <= 0.0) {
+      return x.clamp(0.0, 1.0);
+    }
+    const knee = 0.78;
+    if (x <= knee) return x;
+    const headroom = 1.0 - knee;
+    final u = x - knee;
+    final uMax = math.max(gain - knee, 1e-6);
+    final gU = u / (u + headroom);
+    final gMax = uMax / (uMax + headroom);
+    return (knee + headroom * (gU / gMax)).clamp(0.0, 1.0);
   }
 
   (double, double, double) _applyAllWheelsOklab(
@@ -496,6 +629,9 @@ class NikonNp3Recipe {
   Map<String, Object?> toJson() => <String, Object?>{
         'name': name,
         'description': description,
+        if (exposureEv != 0) 'exposureEv': exposureEv,
+        if (sharpening != 0) 'sharpening': sharpening,
+        if (midRangeSharpening != 0) 'midRangeSharpening': midRangeSharpening,
         'contrast': contrast,
         'brightness': brightness,
         'saturation': saturation,
@@ -596,6 +732,11 @@ class NikonNp3Recipe {
     return NikonNp3Recipe(
       name: map['name']?.toString() ?? 'Custom Recipe',
       description: map['description']?.toString() ?? '',
+      exposureEv:
+          ((map['exposureEv'] as num?)?.toDouble() ?? 0.0).clamp(-5.0, 5.0),
+      sharpening: (map['sharpening'] as num?)?.toDouble() ?? 0.0,
+      midRangeSharpening:
+          (map['midRangeSharpening'] as num?)?.toDouble() ?? 0.0,
       contrast: (map['contrast'] as num?)?.toDouble() ?? 0.0,
       brightness: (map['brightness'] as num?)?.toDouble() ?? 0.0,
       saturation: (map['saturation'] as num?)?.toDouble() ?? 0.0,
@@ -622,68 +763,153 @@ class NikonNp3Recipe {
     );
   }
 
-  /// Serializes this recipe to a binary Nikon `.NP3`/`.NCP`-layout buffer
-  /// using the standard `"NCP\0"` header magic expected by NX Studio & cameras.
+  // Exact Nikon Flexible Color 0310 392-byte base template (name zeroed, neutral sliders).
+  static const String _np3BaseTemplateBase64 =
+      'TkNQAAAAAQAAAAAEMDMxMAAAAgAAAAAUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAgAgAAAEAAAAAAIAAAAABQAAAAAC/wEAAAYAAAAAAoAEAAAHAAAAAAKABAAACAAAAAAC/wQAAAkAAAAAAv8EAAAKAAAAAAL/BAAACwAAAAAC/wQAAAwAAAAAAv8AAAANAAAAAAL/AAAADgAAAAAC/wQAAA8AAAAAAv8BAAAQAAAAAAL/AQAAEQAAAAAC/wEAABIAAAAAAv8BAAATAAAAAAL/AQAAFAAAAAACgAEAABUAAAAAAv8KAAAWAAAAAAKABAAAFwAAAAAC/wQAABgAAAAAAv8EAAAZAAAAAAKAAQAAGgAAAAACgAEAABsAAAAAAoABAAAcAAAAAAKAAQAAHQAAAAACgAEAAB4AAAAAAoABAAAfAAAAAByAgICAgICAgICAgICAgICAgICAgICAgIABAQEAAAAgAAAAABSAAICAgACAgIAAgIABAQEAsgGAAQAAAAA=';
+
+  static final Uint8List _np3BaseTemplate = base64Decode(_np3BaseTemplateBase64);
+
+  static const List<int> _np3ToneCurveExtHeader = <int>[
+    0x00, 0x00, 0x02, 0x42, 0x49, 0x30, 0x00, 0xFF, 0x00, 0xFF, 0x01, 0x00,
+  ];
+
+  /// Serializes this recipe to a genuine Nikon `0310` Flexible Color `.NP3`
+  /// binary (392-byte base + optional variable comment chunk + optional
+  /// 586-byte tone curve extension with control points & 257-entry raw LUT).
   Uint8List encodeToNp3Bytes() {
-    final buf = Uint8List(900);
-    // Standard Nikon Picture Control header magic ("NCP\0") + version tag.
-    buf.setRange(0, 4, [0x4E, 0x43, 0x50, 0x00]); // "NCP\0"
-    buf[4] = 0x03;
-    buf[5] = 0x01;
+    final base = Uint8List.fromList(_np3BaseTemplate);
 
-    // Name (0x0010..0x004F) and Description (0x00B0..0x012F)
-    final nameBytes = utf8.encode(name);
-    final nameLen = math.min(nameBytes.length, 60);
-    buf.setRange(0x10, 0x10 + nameLen, nameBytes.sublist(0, nameLen));
+    // Name at 0x18 (up to 19 UTF-8 bytes, NUL-padded).
+    final nameBytes = _encodeUtf8Truncated(name.replaceAll('\x00', ''), 19);
+    base.setRange(0x18, 0x18 + nameBytes.length, nameBytes);
 
-    final descBytes = utf8.encode(description);
-    final descLen = math.min(descBytes.length, 110);
-    buf.setRange(0xB0, 0xB0 + descLen, descBytes.sublist(0, descLen));
+    // Sharpening, Mid-range sharpening, and Clarity (Nikon -5..+5 <-> -100..+100).
+    base[0x52] = (0x80 + (sharpening.clamp(-3.0, 9.0) * 4.0).round()).clamp(0, 255);
+    base[0xF2] =
+        (0x80 + (midRangeSharpening.clamp(-5.0, 5.0) * 4.0).round()).clamp(0, 255);
+    base[0x5C] =
+        (0x80 + ((clarity.clamp(-100.0, 100.0) / 20.0) * 4.0).round()).clamp(0, 255);
 
-    // Core sliders encoded as 128 + value
-    int encSigned(num v) => (128 + v.round()).clamp(1, 255);
-    buf[0x52] = encSigned(0); // Sharpening neutral
-    buf[0x92] = encSigned(clarity);
-    buf[0x13E] = encSigned(contrast);
-    buf[0x140] = encSigned(brightness);
-    buf[0x142] = encSigned(effectiveMonochrome ? -100 : saturation);
-    buf[0x144] = encSigned(highlights);
-    buf[0x146] = encSigned(shadows);
+    int encSigned(num v, {int min = -100, int max = 100}) =>
+        0x80 + v.round().clamp(min, max);
 
-    // Color Blender 8 channels x 3 bytes starting at 0x0150
+    base[0x110] = encSigned(contrast);
+    base[0x11A] = encSigned(highlights);
+    base[0x124] = encSigned(shadows);
+    base[0x12E] = encSigned(whites);
+    base[0x138] = encSigned(blacks);
+    base[0x142] = encSigned(effectiveMonochrome ? -100 : saturation);
+
+    // Color Blender: 8 channels x 3 bytes starting at 0x14C.
     for (var i = 0; i < channelOrder.length; i++) {
       final ch = colorBlender[channelOrder[i]] ?? const Np3ColorChannelAdj();
-      final off = 0x0150 + i * 3;
-      buf[off] = encSigned(ch.hue);
-      buf[off + 1] = encSigned(ch.chroma);
-      buf[off + 2] = encSigned(ch.brightness);
+      final off = 0x14C + i * 3;
+      base[off] = encSigned(ch.hue);
+      base[off + 1] = encSigned(ch.chroma);
+      base[off + 2] = encSigned(ch.brightness);
     }
 
-    // Color Grading wheels (Shadows 0x168, Midtones 0x170, Highlights 0x178)
+    // Color Grading: Highlights 0x170, Midtones 0x174, Shadows 0x178.
     void writeWheel(int off, Np3ColorWheel w) {
-      final hueInt = w.hueDegrees.round() % 360;
-      buf[off] = hueInt & 0xFF;
-      buf[off + 1] = (hueInt >> 8) & 0xFF;
-      buf[off + 2] = encSigned(w.chroma);
-      buf[off + 3] = encSigned(w.brightness);
+      final normHue = ((w.hueDegrees.round() % 360) + 360) % 360;
+      base[off] = 0x80 + ((normHue >> 8) & 0x0F);
+      base[off + 1] = normHue & 0xFF;
+      base[off + 2] = encSigned(w.chroma, min: 0, max: 100);
+      base[off + 3] = encSigned(w.brightness);
     }
 
-    writeWheel(0x168, shadowsWheel);
-    writeWheel(0x170, midtonesWheel);
-    writeWheel(0x178, highlightsWheel);
-    buf[0x180] = encSigned(gradingBlending);
-    buf[0x182] = encSigned(gradingBalance);
+    writeWheel(0x170, highlightsWheel);
+    writeWheel(0x174, midtonesWheel);
+    writeWheel(0x178, shadowsWheel);
+    base[0x180] = encSigned(gradingBlending, min: 0, max: 100);
+    base[0x182] = encSigned(gradingBalance);
 
-    // Optional tone curve points starting at 0x0245: [count, (x*255, y*255)...]
-    final ptCount = math.min(toneCurvePoints.length, 32);
-    buf[0x245] = ptCount;
-    for (var i = 0; i < ptCount; i++) {
-      final (x, y) = toneCurvePoints[i];
-      buf[0x246 + i * 2] = (x * 255.0).round().clamp(0, 255);
-      buf[0x247 + i * 2] = (y * 255.0).round().clamp(0, 255);
+    final hasToneCurve = toneCurvePoints.isNotEmpty;
+    final cleanComment = description.replaceAll('\x00', '');
+    final hasComment = cleanComment.isNotEmpty;
+
+    if (hasToneCurve) {
+      // Tone curve overrides tone sliders via Nikon 0x01 sentinel bytes.
+      base[0x110] = 0x01;
+      base[0x11A] = 0x01;
+      base[0x124] = 0x01;
+      base[0x12E] = 0x01;
+      base[0x138] = 0x01;
     }
 
-    return buf;
+    Uint8List? commentPayload;
+    if (hasComment) {
+      base[0x185] = 0x01;
+      base[0x186] = 0x01;
+      base[0x187] = 0x00;
+      var trimmed = cleanComment;
+      if (trimmed.length > 256) {
+        trimmed = trimmed.substring(0, 256);
+        final lastUnit = trimmed.codeUnitAt(trimmed.length - 1);
+        if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+          trimmed = trimmed.substring(0, trimmed.length - 1);
+        }
+      }
+      final rawComment = utf8.encode(trimmed);
+      final alignedLen =
+          (rawComment.length + 1).isEven ? rawComment.length + 1 : rawComment.length + 2;
+      commentPayload = Uint8List(alignedLen);
+      commentPayload.setRange(0, rawComment.length, rawComment);
+    } else if (hasToneCurve) {
+      base[0x187] = 0x02;
+    }
+
+    final commentTotalLen =
+        commentPayload != null ? 4 + commentPayload.length + 4 : 0;
+    final toneCurveLen = hasToneCurve ? NikonNp3Parser._toneCurveExtensionLength : 0;
+    final out = Uint8List(base.length + commentTotalLen + toneCurveLen);
+    out.setRange(0, base.length, base);
+
+    final view = ByteData.sublistView(out);
+    var cursor = base.length;
+    if (commentPayload != null) {
+      view.setUint32(cursor, commentPayload.length, Endian.big);
+      cursor += 4;
+      out.setRange(cursor, cursor + commentPayload.length, commentPayload);
+      cursor += commentPayload.length;
+      view.setUint32(cursor, hasToneCurve ? 0x02 : 0x00, Endian.big);
+      cursor += 4;
+    }
+
+    if (hasToneCurve) {
+      final delta = cursor - NikonNp3Parser._baseLength;
+      out.setRange(
+        cursor,
+        cursor + _np3ToneCurveExtHeader.length,
+        _np3ToneCurveExtHeader,
+      );
+      final ptCount = math.min(toneCurvePoints.length, 20);
+      out[0x194 + delta] = ptCount;
+      for (var i = 0; i < ptCount; i++) {
+        final (x, y) = toneCurvePoints[i];
+        out[0x195 + delta + i * 2] = (x * 255.0).round().clamp(0, 255);
+        out[0x196 + delta + i * 2] = (y * 255.0).round().clamp(0, 255);
+      }
+      final curve = _PchipCurve.tryBuild(toneCurvePoints);
+      for (var i = 0; i < 257; i++) {
+        final t = i / 256.0;
+        final y = curve != null ? curve.eval(t) : t;
+        final rawVal = (y * 32767.0).round().clamp(0, 32767);
+        view.setUint16(0x1CC + delta + i * 2, rawVal, Endian.big);
+      }
+    }
+
+    return out;
+  }
+
+  static List<int> _encodeUtf8Truncated(String text, int maxBytes) {
+    final out = <int>[];
+    for (final rune in text.runes) {
+      final encoded = utf8.encode(String.fromCharCode(rune));
+      if (out.length + encoded.length > maxBytes) break;
+      out.addAll(encoded);
+    }
+    return out;
   }
 
   // --- Color Space & Interpolation Math Helpers ---
@@ -755,44 +981,84 @@ class NikonNp3Recipe {
     );
   }
 
-  /// Converts OKLab `(l, a, b)` to sRGB `[0..1]` with C¹ smooth soft-knee chroma
-  /// roll-off approaching the sRGB gamut boundary (prevents abrupt single-channel
-  /// clipping and dark-channel sRGB gamma cliffs on saturated greens/neons).
+  /// Converts OKLab `(l, a, b)` to sRGB `[0..1]`.
+  ///
+  /// When [softKnee] is `0.0` (default / unboosted pixels), in-gamut colors
+  /// (including pure sRGB primaries) return directly with zero chroma compression
+  /// and out-of-gamut colors project cleanly onto the exact gamut boundary `[0..1]`.
+  /// When chroma was actively boosted ([softKnee] in `(0..1]`), smoothly blends
+  /// a C¹ hyperbolic soft-knee (`kneeRatio = 1 - 0.20 * softKnee`) so saturated
+  /// boosts roll off smoothly without bouncing off the `12.92x` sRGB linear toe.
   static (double, double, double) _oklabToSrgbGamutSafe(
     double l,
     double a,
-    double b,
-  ) {
+    double b, {
+    double softKnee = 0.0,
+  }) {
     final clampedL = l.clamp(0.0, 1.0);
     if (clampedL <= 1e-6) return (0.0, 0.0, 0.0);
     if (clampedL >= 1.0 - 1e-6) return (1.0, 1.0, 1.0);
 
+    const eps = 1e-5;
     bool inGamut(double sr, double sg, double sb) =>
-        sr >= 0.0 &&
-        sr <= 1.0 &&
-        sg >= 0.0 &&
-        sg <= 1.0 &&
-        sb >= 0.0 &&
-        sb <= 1.0;
+        sr >= -eps &&
+        sr <= 1.0 + eps &&
+        sg >= -eps &&
+        sg <= 1.0 + eps &&
+        sb >= -eps &&
+        sb <= 1.0 + eps;
 
-    // Fast path: well inside sRGB gamut (all grays, skin tones, normal chroma).
-    const kneeRatio = 0.80;
-    const probeScale = 1.0 / kneeRatio; // 1.25
+    final clampedKnee = softKnee.clamp(0.0, 1.0);
+    if (clampedKnee <= 1e-6) {
+      // Unboosted path: zero compression for any in-gamut color, continuous
+      // exact-boundary projection for out-of-gamut colors.
+      final (lr0, lg0, lb0) = _oklabToLinearSrgb(clampedL, a, b);
+      if (inGamut(lr0, lg0, lb0)) {
+        return (
+          _linearToSrgb(lr0.clamp(0.0, 1.0)),
+          _linearToSrgb(lg0.clamp(0.0, 1.0)),
+          _linearToSrgb(lb0.clamp(0.0, 1.0)),
+        );
+      }
+      var lo = 0.0;
+      var hi = 1.0;
+      for (var iter = 0; iter < 16; iter++) {
+        final mid = 0.5 * (lo + hi);
+        final (tr, tg, tb) = _oklabToLinearSrgb(clampedL, a * mid, b * mid);
+        if (inGamut(tr, tg, tb)) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      final (lr, lg, lb) = _oklabToLinearSrgb(clampedL, a * lo, b * lo);
+      return (
+        _linearToSrgb(lr.clamp(0.0, 1.0)),
+        _linearToSrgb(lg.clamp(0.0, 1.0)),
+        _linearToSrgb(lb.clamp(0.0, 1.0)),
+      );
+    }
+
+    // Chroma-boosted path: C¹ smooth hyperbolic soft-knee approaching sRGB gamut boundary.
+    final kneeRatio = 1.0 - 0.20 * clampedKnee;
+    final probeScale = 1.0 / kneeRatio;
     final (pr, pg, pb) = _oklabToLinearSrgb(
       clampedL,
       a * probeScale,
       b * probeScale,
     );
     if (inGamut(pr, pg, pb)) {
-      final (lr, lg, lb) = _oklabToLinearSrgb(clampedL, a, b);
-      return (_linearToSrgb(lr), _linearToSrgb(lg), _linearToSrgb(lb));
+      final (lr0, lg0, lb0) = _oklabToLinearSrgb(clampedL, a, b);
+      return (
+        _linearToSrgb(lr0.clamp(0.0, 1.0)),
+        _linearToSrgb(lg0.clamp(0.0, 1.0)),
+        _linearToSrgb(lb0.clamp(0.0, 1.0)),
+      );
     }
 
-    // Near or outside sRGB gamut boundary: find exact gamut scale `gBound` in [0, probeScale]
-    // and apply a C¹ hyperbolic soft-knee from `0.80 * gBound` up to `gBound`.
     var lo = 0.0;
     var hi = probeScale;
-    for (var iter = 0; iter < 14; iter++) {
+    for (var iter = 0; iter < 16; iter++) {
       final mid = 0.5 * (lo + hi);
       final (tr, tg, tb) = _oklabToLinearSrgb(clampedL, a * mid, b * mid);
       if (inGamut(tr, tg, tb)) {
@@ -816,9 +1082,9 @@ class NikonNp3Recipe {
 
     final (lr, lg, lb) = _oklabToLinearSrgb(clampedL, a * scale, b * scale);
     return (
-      _linearToSrgb(lr),
-      _linearToSrgb(lg),
-      _linearToSrgb(lb),
+      _linearToSrgb(lr.clamp(0.0, 1.0)),
+      _linearToSrgb(lg.clamp(0.0, 1.0)),
+      _linearToSrgb(lb.clamp(0.0, 1.0)),
     );
   }
 
@@ -981,66 +1247,160 @@ class _PchipCurve {
   }
 }
 
-/// Binary parser for Nikon Flexible Color Picture Control (`.NP3`/`.NCP`) files.
+/// Binary parser for Nikon Flexible Color Picture Control (`0310` `.NP3`) files.
 abstract final class NikonNp3Parser {
+  static const int _baseLength = 392;
+  static const int _toneCurveExtensionLength = 586;
+  static const int _toneCurveChunkType = 0x02;
+
+  static bool _hasValidMagic(Uint8List bytes) =>
+      bytes.length >= 4 &&
+      bytes[0] == 0x4E &&
+      bytes[1] == 0x43 &&
+      bytes[2] == 0x50 &&
+      bytes[3] == 0x00;
+
+  static bool _hasSupportedVersion(Uint8List bytes) =>
+      bytes.length >= 0x10 &&
+      bytes[0x0C] == 0x30 &&
+      bytes[0x0D] == 0x33 &&
+      bytes[0x0E] == 0x31 &&
+      bytes[0x0F] == 0x30;
+
   static bool looksLikeNp3(Uint8List bytes, {String? filename}) {
-    if (filename != null &&
-        (filename.toLowerCase().endsWith('.np3') ||
-            filename.toLowerCase().endsWith('.ncp'))) {
-      return bytes.length >= 388;
-    }
-    if (bytes.length < 388) return false;
-    final magic = String.fromCharCodes(bytes.sublist(0, 3));
-    return magic == 'NP3' || magic == 'NCP';
+    if (bytes.length < _baseLength) return false;
+    return _hasValidMagic(bytes) && _hasSupportedVersion(bytes);
   }
 
   static NikonNp3Recipe parse(Uint8List bytes, {String? fallbackName}) {
-    if (bytes.length < 388) {
+    if (bytes.length < _baseLength) {
       throw FormatException(
-        'Invalid .NP3 file (${bytes.length} bytes < 388 minimum bytes)',
+        'Invalid .NP3 file (${bytes.length} bytes < $_baseLength minimum bytes)',
+      );
+    }
+    if (!_hasValidMagic(bytes)) {
+      throw const FormatException(
+        'Invalid .NP3 magic header (expected "NCP\\0")',
+      );
+    }
+    if (!_hasSupportedVersion(bytes)) {
+      final ver = String.fromCharCodes(bytes.sublist(0x0C, 0x10));
+      throw FormatException(
+        'Unsupported .NP3 version "$ver" (only "0310" Flexible Color is supported)',
       );
     }
 
+    final view = ByteData.sublistView(bytes);
     final cleanFallback = _stripExtension(fallbackName ?? 'Nikon Cloud .NP3');
-    final headerName = _extractZeroTerminatedString(bytes, 0x10, 60) ??
-        _scanPrintableTitle(bytes) ??
-        cleanFallback;
-    final headerDesc = _extractZeroTerminatedString(bytes, 0xB0, 110) ??
-        'Nikon Imaging Cloud Flexible Color';
+    final headerName =
+        _extractZeroTerminatedUtf8(bytes, 0x18, 19) ?? cleanFallback;
 
-    int decSigned(int offset, {int min = -100, int max = 100}) {
-      if (offset >= bytes.length) return 0;
-      final raw = bytes[offset];
-      if (raw == 0) return 0; // Unset / zero-padded byte in NX exports
-      return (raw - 128).clamp(min, max);
+    // Optional variable-length comment chunk at 0x188 when flags 0x185 & 0x186 == 1.
+    String description = '';
+    int? toneCurveStart;
+    final hasCommentFlag = bytes[0x185] == 0x01 && bytes[0x186] == 0x01;
+    if (hasCommentFlag) {
+      if (bytes.length < _baseLength + 8) {
+        throw const FormatException('Truncated .NP3 comment chunk header');
+      }
+      final payloadLength = view.getUint32(_baseLength, Endian.big);
+      if (payloadLength == 0 || payloadLength.isOdd) {
+        throw FormatException(
+          'Invalid .NP3 comment chunk payload length: $payloadLength',
+        );
+      }
+      final payloadStart = _baseLength + 4;
+      final payloadEnd = payloadStart + payloadLength;
+      final nextChunkTypeOffset = payloadEnd;
+      if (nextChunkTypeOffset + 4 > bytes.length) {
+        throw const FormatException('Truncated .NP3 comment chunk payload');
+      }
+      var terminator = -1;
+      for (var i = payloadStart; i < payloadEnd; i++) {
+        if (bytes[i] == 0) {
+          terminator = i;
+          break;
+        }
+      }
+      if (terminator == -1) {
+        throw const FormatException('Unterminated .NP3 comment chunk payload');
+      }
+      for (var i = terminator; i < payloadEnd; i++) {
+        if (bytes[i] != 0) {
+          throw const FormatException(
+            'Invalid non-zero padding in .NP3 comment chunk payload',
+          );
+        }
+      }
+      description = utf8.decode(
+        bytes.sublist(payloadStart, terminator),
+        allowMalformed: true,
+      );
+      final nextChunkType = view.getUint32(nextChunkTypeOffset, Endian.big);
+      if (nextChunkType == _toneCurveChunkType) {
+        final tcStart = nextChunkTypeOffset + 4;
+        if (bytes.length < tcStart + _toneCurveExtensionLength) {
+          throw const FormatException(
+            'Truncated .NP3 tone curve extension after comment chunk',
+          );
+        }
+        toneCurveStart = tcStart;
+      }
+    } else if (bytes[0x187] == _toneCurveChunkType) {
+      if (bytes.length < _baseLength + _toneCurveExtensionLength) {
+        throw const FormatException('Truncated .NP3 tone curve extension');
+      }
+      toneCurveStart = _baseLength;
     }
 
-    final clarity = decSigned(0x92).toDouble();
-    final contrast = decSigned(0x13E).toDouble();
-    final brightness = decSigned(0x140).toDouble();
-    final saturation = decSigned(0x142).toDouble();
-    final highlights = decSigned(0x144).toDouble();
-    final shadows = decSigned(0x146).toDouble();
+    final hasToneCurve = toneCurveStart != null;
 
+    final sharpening = (bytes[0x52] - 0x80) / 4.0;
+    final midRangeSharpening = (bytes[0xF2] - 0x80) / 4.0;
+    final clarity =
+        (((bytes[0x5C] - 0x80) / 4.0) * 20.0).clamp(-100.0, 100.0);
+
+    // Custom tone curve overrides contrast, highlights, shadows, whites, and blacks.
+    final double contrast;
+    final double highlights;
+    final double shadows;
+    final double whites;
+    final double blacks;
+    if (hasToneCurve) {
+      contrast = 0.0;
+      highlights = 0.0;
+      shadows = 0.0;
+      whites = 0.0;
+      blacks = 0.0;
+    } else {
+      contrast = (bytes[0x110] - 0x80).clamp(-100, 100).toDouble();
+      highlights = (bytes[0x11A] - 0x80).clamp(-100, 100).toDouble();
+      shadows = (bytes[0x124] - 0x80).clamp(-100, 100).toDouble();
+      whites = (bytes[0x12E] - 0x80).clamp(-100, 100).toDouble();
+      blacks = (bytes[0x138] - 0x80).clamp(-100, 100).toDouble();
+    }
+
+    final saturation = (bytes[0x142] - 0x80).clamp(-100, 100).toDouble();
+
+    // Color Blender: 8 channels x 3 bytes starting at 0x14C.
     final blender = <String, Np3ColorChannelAdj>{};
     for (var i = 0; i < NikonNp3Recipe.channelOrder.length; i++) {
-      final off = 0x0150 + i * 3;
-      if (off + 2 >= bytes.length) break;
+      final off = 0x14C + i * 3;
       final adj = Np3ColorChannelAdj(
-        hue: decSigned(off),
-        chroma: decSigned(off + 1),
-        brightness: decSigned(off + 2),
+        hue: (bytes[off] - 0x80).clamp(-100, 100),
+        chroma: (bytes[off + 1] - 0x80).clamp(-100, 100),
+        brightness: (bytes[off + 2] - 0x80).clamp(-100, 100),
       );
       if (!adj.isNeutral) {
         blender[NikonNp3Recipe.channelOrder[i]] = adj;
       }
     }
 
+    // Color Grading: Highlights 0x170, Midtones 0x174, Shadows 0x178.
     Np3ColorWheel readWheel(int off) {
-      if (off + 3 >= bytes.length) return const Np3ColorWheel();
-      final rawHue = bytes[off] | (bytes[off + 1] << 8);
-      final chroma = decSigned(off + 2, min: 0, max: 100);
-      final bright = decSigned(off + 3);
+      final rawHue = ((bytes[off] & 0x0F) << 8) | bytes[off + 1];
+      final chroma = (bytes[off + 2] - 0x80).clamp(0, 100);
+      final bright = (bytes[off + 3] - 0x80).clamp(-100, 100);
       return Np3ColorWheel(
         hueDegrees: (rawHue % 360).toDouble(),
         chroma: chroma,
@@ -1048,38 +1408,65 @@ abstract final class NikonNp3Parser {
       );
     }
 
-    final shadowsWheel = readWheel(0x168);
-    final midtonesWheel = readWheel(0x170);
-    final highlightsWheel = readWheel(0x178);
-    // Distinguish unset zero-padding byte (`0x00` -> default 50.0) from
-    // explicit user value `0` (`0x80` = 128 -> 0.0)!
-    final blendingByte = 0x180 < bytes.length ? bytes[0x180] : 0;
-    final gradingBlending = blendingByte == 0
-        ? 50.0
-        : (blendingByte - 128).clamp(0, 100).toDouble();
-    final gradingBalance = decSigned(0x182).toDouble();
+    final highlightsWheel = readWheel(0x170);
+    final midtonesWheel = readWheel(0x174);
+    final shadowsWheel = readWheel(0x178);
+    final gradingBlending = (bytes[0x180] - 0x80).clamp(0, 100).toDouble();
+    final gradingBalance = (bytes[0x182] - 0x80).clamp(-100, 100).toDouble();
 
+    // Tone curve control points (or fallback to 257-entry rawLUT if pointCount == 0).
     final curvePoints = <(double, double)>[];
-    if (bytes.length > 0x246) {
-      final ptCount = bytes[0x245];
-      if (ptCount >= 2 && ptCount <= 32 && 0x246 + ptCount * 2 <= bytes.length) {
-        for (var i = 0; i < ptCount; i++) {
-          final x = bytes[0x246 + i * 2] / 255.0;
-          final y = bytes[0x247 + i * 2] / 255.0;
-          curvePoints.add((x, y));
+    if (toneCurveStart != null) {
+      final delta = toneCurveStart - _baseLength;
+      final pointCount = bytes[0x194 + delta];
+      if (pointCount > 20) {
+        throw FormatException(
+          'Invalid .NP3 tone curve point count: $pointCount (max 20)',
+        );
+      }
+      if (pointCount > 0) {
+        for (var i = 0; i < pointCount; i++) {
+          final off = 0x195 + delta + i * 2;
+          curvePoints.add((bytes[off] / 255.0, bytes[off + 1] / 255.0));
+        }
+      } else {
+        // Fallback: sample key points from 257 big-endian uint16 rawLUT at 0x1CC + delta.
+        final rawLut = List<int>.generate(
+          257,
+          (i) => view.getUint16(0x1CC + delta + i * 2, Endian.big),
+          growable: false,
+        );
+        var hasNonZero = false;
+        var differsFromIdentity = false;
+        for (var i = 0; i < 257; i++) {
+          final v = rawLut[i].clamp(0, 32767);
+          if (v != 0) hasNonZero = true;
+          if ((v / 32767.0 - i / 256.0).abs() > 1e-3) {
+            differsFromIdentity = true;
+          }
+        }
+        if (hasNonZero && differsFromIdentity) {
+          for (var i = 0; i <= 256; i += 16) {
+            curvePoints.add(
+              (i / 256.0, rawLut[i].clamp(0, 32767) / 32767.0),
+            );
+          }
         }
       }
     }
 
     return NikonNp3Recipe(
       name: headerName,
-      description: headerDesc,
+      description: description,
+      sharpening: sharpening,
+      midRangeSharpening: midRangeSharpening,
       contrast: contrast,
-      brightness: brightness,
       saturation: saturation,
       clarity: clarity,
       highlights: highlights,
       shadows: shadows,
+      whites: whites,
+      blacks: blacks,
       colorBlender: blender,
       shadowsWheel: shadowsWheel,
       midtonesWheel: midtonesWheel,
@@ -1090,48 +1477,21 @@ abstract final class NikonNp3Parser {
     );
   }
 
-  static String? _extractZeroTerminatedString(
+  static String? _extractZeroTerminatedUtf8(
     Uint8List bytes,
     int offset,
     int maxLen,
   ) {
     if (offset >= bytes.length) return null;
     final endLimit = math.min(bytes.length, offset + maxLen);
-    final slice = <int>[];
-    for (var i = offset; i < endLimit; i++) {
-      final b = bytes[i];
-      if (b == 0) break;
-      slice.add(b);
+    var end = offset;
+    while (end < endLimit && bytes[end] != 0) {
+      end++;
     }
-    if (slice.isEmpty) return null;
-    try {
-      final decoded = utf8.decode(slice).trim();
-      final printable = RegExp(r'^[\x20-\x7E\u4E00-\u9FFF·\-_ ]+$');
-      if (decoded.length >= 2 && printable.hasMatch(decoded)) {
-        return decoded;
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  static String? _scanPrintableTitle(Uint8List bytes) {
-    final limit = math.min(bytes.length, 0x90);
-    var run = <int>[];
-    for (var i = 0x10; i < limit; i++) {
-      final b = bytes[i];
-      if (b >= 0x20 && b <= 0x7E) {
-        run.add(b);
-      } else {
-        if (run.length >= 4) {
-          return String.fromCharCodes(run).trim();
-        }
-        run = <int>[];
-      }
-    }
-    if (run.length >= 4) {
-      return String.fromCharCodes(run).trim();
-    }
-    return null;
+    if (end == offset) return null;
+    final decoded =
+        utf8.decode(bytes.sublist(offset, end), allowMalformed: true).trim();
+    return decoded.isEmpty ? null : decoded;
   }
 
   static String _stripExtension(String name) {

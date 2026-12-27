@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -478,6 +479,413 @@ void main() {
       final (r, g, b) = lut.sample(0.8, 0.2, 0.1);
       expect((r - g).abs(), lessThan(0.01));
       expect((g - b).abs(), lessThan(0.01));
+    });
+  });
+
+  group('Color Science Gate 5: L1 Audit Regressions (0310 NP3, Identity, XMP, EV/Clarity, .cube)', () {
+    // Real Nikon Flexible Color 0310 sample files from ssssota/nikon-flexible-color-picture-control.
+    const vanillaNp3Base64 =
+        'TkNQAAAAAQAAAAAEMDMxMAAAAgAAAAAUdmFuaWxsYQAAAAAAAAAAAAAAAAAAAAMAAAAAAgAgAAAEAAAAAAIAAAAABQAAAAAC/wEAAAYAAAAAAogEAAAHAAAAAAKCBAAACAAAAAAC/wQAAAkAAAAAAv8EAAAKAAAAAAL/BAAACwAAAAAC/wQAAAwAAAAAAv8AAAANAAAAAAL/AAAADgAAAAAC/wQAAA8AAAAAAv8BAAAQAAAAAAL/AQAAEQAAAAAC/wEAABIAAAAAAv8BAAATAAAAAAL/AQAAFAAAAAACgAEAABUAAAAAAv8KAAAWAAAAAAKEBAAAFwAAAAAC/wQAABgAAAAAAv8EAAAZAAAAAAKAAQAAGgAAAAACgAEAABsAAAAAAoABAAAcAAAAAAKAAQAAHQAAAAACgAEAAB4AAAAAAoABAAAfAAAAAByAgICAgICAgICAgICAgICAgICAgICAgIABAQEAAAAgAAAAABSAAICAgACAgIAAgIABAQEAsgGAAQAAAAA=';
+    const tonecurveBlackNp3Base64 =
+        'TkNQAAAAAQAAAAAEMDMxMAAAAgAAAAAUdG9uZWN1cnZlLWJsYWNrAAAAAAAAAAMAAAAAAgAgAAAEAAAAAAIAAAAABQAAAAAC/wEAAAYAAAAAAogEAAAHAAAAAAKCBAAACAAAAAAC/wQAAAkAAAAAAv8EAAAKAAAAAAL/BAAACwAAAAAC/wQAAAwAAAAAAv8AAAANAAAAAAL/AAAADgAAAAAC/wQAAA8AAAAAAv8BAAAQAAAAAAL/AQAAEQAAAAAC/wEAABIAAAAAAv8BAAATAAAAAAL/AQAAFAAAAAACgAEAABUAAAAAAv8KAAAWAAAAAAKEBAAAFwAAAAAC/wQAABgAAAAAAv8EAAAZAAAAAAIBAQAAGgAAAAACAQEAABsAAAAAAgEBAAAcAAAAAAIBAQAAHQAAAAACAQEAAB4AAAAAAoABAAAfAAAAAByAgICAgICAgICAgICAgICAgICAgICAgIABAQEAAAAgAAAAABSAAICAgACAgIAAgIABAQEAsgGAAQAAAAIAAAJCSTAA/wD/AQADAAD9AP//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf0APf/8AAAAA';
+
+    test('Parses real Nikon 0310 vanilla.NP3 (392B) & tonecurve-black.NP3 (978B) and roundtrips encodeToNp3Bytes', () {
+      final vanillaBytes = base64Decode(vanillaNp3Base64);
+      expect(vanillaBytes.length, 392);
+      expect(NikonNp3Parser.looksLikeNp3(vanillaBytes, filename: 'vanilla.NP3'), isTrue);
+
+      final vanilla = NikonNp3Parser.parse(vanillaBytes);
+      expect(vanilla.name, 'vanilla');
+      expect(vanilla.description, '');
+      expect(vanilla.sharpening, 2.0);
+      expect(vanilla.midRangeSharpening, 1.0);
+      expect(vanilla.clarity, 10.0); // Nikon 0x82 -> +0.5 -> +10 on -100..+100 scale
+      expect(vanilla.contrast, 0.0);
+      expect(vanilla.highlights, 0.0);
+      expect(vanilla.shadows, 0.0);
+      expect(vanilla.whites, 0.0);
+      expect(vanilla.blacks, 0.0);
+      expect(vanilla.saturation, 0.0);
+      expect(vanilla.colorBlender, isEmpty);
+      expect(vanilla.shadowsWheel.isNeutral, isTrue);
+      expect(vanilla.midtonesWheel.isNeutral, isTrue);
+      expect(vanilla.highlightsWheel.isNeutral, isTrue);
+      expect(vanilla.gradingBlending, 50.0);
+      expect(vanilla.gradingBalance, 0.0);
+      expect(vanilla.toneCurvePoints, isEmpty);
+
+      // Re-encoding vanilla reproduces the exact 392-byte real 0310 binary!
+      final reencodedVanilla = vanilla.encodeToNp3Bytes();
+      expect(reencodedVanilla.length, 392);
+      expect(reencodedVanilla, orderedEquals(vanillaBytes));
+
+      // Real 978-byte tonecurve-black.NP3 with 0x01 slider sentinels & 3 curve points.
+      final tcBytes = base64Decode(tonecurveBlackNp3Base64);
+      expect(tcBytes.length, 978);
+      expect(NikonNp3Parser.looksLikeNp3(tcBytes, filename: 'tonecurve-black.NP3'), isTrue);
+
+      final tc = NikonNp3Parser.parse(tcBytes);
+      expect(tc.name, 'tonecurve-black');
+      expect(tc.contrast, 0.0);
+      expect(tc.highlights, 0.0);
+      expect(tc.shadows, 0.0);
+      expect(tc.whites, 0.0);
+      expect(tc.blacks, 0.0);
+      expect(tc.saturation, 0.0);
+      expect(tc.colorBlender, isEmpty);
+      expect(tc.shadowsWheel.isNeutral, isTrue);
+      expect(tc.midtonesWheel.isNeutral, isTrue);
+      expect(tc.highlightsWheel.isNeutral, isTrue);
+      expect(tc.toneCurvePoints.length, 3);
+      expect(tc.toneCurvePoints[0].$1, closeTo(0.0, 1e-6));
+      expect(tc.toneCurvePoints[0].$2, closeTo(0.0, 1e-6));
+      expect(tc.toneCurvePoints[1].$1, closeTo(253.0 / 255.0, 1e-6));
+      expect(tc.toneCurvePoints[1].$2, closeTo(0.0, 1e-6));
+      expect(tc.toneCurvePoints[2].$1, closeTo(1.0, 1e-6));
+      expect(tc.toneCurvePoints[2].$2, closeTo(1.0, 1e-6));
+
+      final reencodedTc = tc.encodeToNp3Bytes();
+      expect(reencodedTc.length, 978);
+      expect(NikonNp3Parser.looksLikeNp3(reencodedTc), isTrue);
+      final reparsedTc = NikonNp3Parser.parse(reencodedTc);
+      expect(reparsedTc.name, 'tonecurve-black');
+      expect(reparsedTc.contrast, 0.0);
+      expect(reparsedTc.toneCurvePoints.length, 3);
+      expect(reparsedTc.toneCurvePoints[1].$1, closeTo(253.0 / 255.0, 1e-6));
+
+      // Comment + 8-channel blender + 3-way 12-bit hue wheels + tone curve round-trip.
+      const complex = NikonNp3Recipe(
+        name: 'Audit 0310 Test',
+        description: 'Nikon 0310 comment & curve check',
+        sharpening: 3.5,
+        midRangeSharpening: -1.5,
+        clarity: -40.0,
+        saturation: 16.0,
+        colorBlender: <String, Np3ColorChannelAdj>{
+          'red': Np3ColorChannelAdj(hue: -12, chroma: 18, brightness: 5),
+          'blue': Np3ColorChannelAdj(hue: 9, chroma: -14, brightness: -8),
+          'magenta': Np3ColorChannelAdj(hue: 4, chroma: 11, brightness: -3),
+        },
+        highlightsWheel: Np3ColorWheel(hueDegrees: 312, chroma: 24, brightness: 6),
+        midtonesWheel: Np3ColorWheel(hueDegrees: 145, chroma: 12, brightness: -4),
+        shadowsWheel: Np3ColorWheel(hueDegrees: 220, chroma: 18, brightness: -10),
+        gradingBlending: 72.0,
+        gradingBalance: -15.0,
+        toneCurvePoints: <(double, double)>[
+          (0.0, 0.0),
+          (0.5, 148.0 / 255.0),
+          (1.0, 1.0),
+        ],
+      );
+      final complexBytes = complex.encodeToNp3Bytes();
+      expect(NikonNp3Parser.looksLikeNp3(complexBytes), isTrue);
+      final parsedComplex = NikonNp3Parser.parse(complexBytes);
+      expect(parsedComplex.name, 'Audit 0310 Test');
+      expect(parsedComplex.description, 'Nikon 0310 comment & curve check');
+      expect(parsedComplex.sharpening, 3.5);
+      expect(parsedComplex.midRangeSharpening, -1.5);
+      expect(parsedComplex.clarity, -40.0);
+      expect(parsedComplex.saturation, 16.0);
+      expect(parsedComplex.colorBlender['red']?.hue, -12);
+      expect(parsedComplex.colorBlender['blue']?.chroma, -14);
+      expect(parsedComplex.colorBlender['magenta']?.brightness, -3);
+      expect(parsedComplex.highlightsWheel.hueDegrees, 312.0);
+      expect(parsedComplex.highlightsWheel.chroma, 24);
+      expect(parsedComplex.highlightsWheel.brightness, 6);
+      expect(parsedComplex.midtonesWheel.hueDegrees, 145.0);
+      expect(parsedComplex.shadowsWheel.hueDegrees, 220.0);
+      expect(parsedComplex.gradingBlending, 72.0);
+      expect(parsedComplex.gradingBalance, -15.0);
+      expect(parsedComplex.toneCurvePoints.length, 3);
+
+      // Invalid magic, unsupported version, and truncated chunks must be rejected.
+      final badMagic = Uint8List.fromList(vanillaBytes)..[0] = 0x58;
+      expect(NikonNp3Parser.looksLikeNp3(badMagic, filename: 'bad.NP3'), isFalse);
+      expect(() => NikonNp3Parser.parse(badMagic), throwsFormatException);
+
+      final badVersion = Uint8List.fromList(vanillaBytes)..[0x0F] = 0x39; // "0319"
+      expect(NikonNp3Parser.looksLikeNp3(badVersion, filename: 'v319.NP3'), isFalse);
+      expect(() => NikonNp3Parser.parse(badVersion), throwsFormatException);
+
+      final truncatedTc = tcBytes.sublist(0, 600);
+      expect(() => NikonNp3Parser.parse(truncatedTc), throwsFormatException);
+    });
+
+    test('Zero-adjustment XMP, neutral vanilla.NP3, and in-gamut OKLab preserve pure sRGB primaries <= 1 LSB', () {
+      const neutralXmp = '''
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    crs:ProcessVersion="11.0"
+    crs:Exposure2012="0.00"
+    crs:Contrast2012="0"
+    crs:Saturation="0">
+   <crs:ToneCurvePV2012>
+    <rdf:Seq>
+     <rdf:li>0, 0</rdf:li>
+     <rdf:li>255, 255</rdf:li>
+    </rdf:Seq>
+   </crs:ToneCurvePV2012>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+''';
+      final neutralXmpRecipe = XmpPresetParser.parse(neutralXmp);
+      expect(neutralXmpRecipe.isEffectivelyIdentity, isTrue);
+
+      // Zero-clarity vanilla.NP3 (0x5C = 0x80 -> clarity 0) must be exact identity.
+      final zeroVanillaBytes = Uint8List.fromList(base64Decode(vanillaNp3Base64))
+        ..[0x5C] = 0x80;
+      final zeroVanillaRecipe = NikonNp3Parser.parse(zeroVanillaBytes);
+      expect(zeroVanillaRecipe.isEffectivelyIdentity, isTrue);
+
+      // Non-identity recipes targeting an orthogonal hue channel bypass the
+      // identity fast-path and prove `_oklabToSrgbGamutSafe` preserves untouched
+      // pure sRGB primaries with zero in-gamut chroma collapse.
+      const blueOnlyRecipe = NikonNp3Recipe(
+        name: 'Blue-Only Non-Identity',
+        colorBlender: <String, Np3ColorChannelAdj>{
+          'blue': Np3ColorChannelAdj(hue: 10, chroma: 15),
+        },
+      );
+      const redOnlyRecipe = NikonNp3Recipe(
+        name: 'Red-Only Non-Identity',
+        colorBlender: <String, Np3ColorChannelAdj>{
+          'red': Np3ColorChannelAdj(hue: -10, chroma: 15),
+        },
+      );
+      expect(blueOnlyRecipe.isEffectivelyIdentity, isFalse);
+      expect(redOnlyRecipe.isEffectivelyIdentity, isFalse);
+
+      void expectPreserved(NikonNp3Recipe recipe, List<(int, int, int)> primaries) {
+        final lut = recipe.compileToCubeLut(size: 33);
+        for (final (pr, pg, pb) in primaries) {
+          final rgba = Uint8List.fromList([pr, pg, pb, 255]);
+          lut.applyToRgbaInPlace(rgba);
+          expect((rgba[0] - pr).abs(), lessThanOrEqualTo(1),
+              reason: '${recipe.name} shifted primary ($pr,$pg,$pb) -> (${rgba[0]},${rgba[1]},${rgba[2]})');
+          expect((rgba[1] - pg).abs(), lessThanOrEqualTo(1),
+              reason: '${recipe.name} shifted primary ($pr,$pg,$pb) -> (${rgba[0]},${rgba[1]},${rgba[2]})');
+          expect((rgba[2] - pb).abs(), lessThanOrEqualTo(1),
+              reason: '${recipe.name} shifted primary ($pr,$pg,$pb) -> (${rgba[0]},${rgba[1]},${rgba[2]})');
+        }
+      }
+
+      const allPrimaries = <(int, int, int)>[
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+      ];
+      expectPreserved(neutralXmpRecipe, allPrimaries);
+      expectPreserved(zeroVanillaRecipe, allPrimaries);
+      expectPreserved(blueOnlyRecipe, const [(255, 0, 0), (0, 255, 0)]);
+      expectPreserved(redOnlyRecipe, const [(0, 0, 255)]);
+
+      // Generic Dublin Core / IPTC-only XMP must be rejected by XmpPresetParser.
+      const nonDevelopXmp = '''
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    dc:format="image/jpeg">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Vacation</rdf:li></rdf:Alt></dc:title>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+''';
+      expect(() => XmpPresetParser.parse(nonDevelopXmp), throwsFormatException);
+    });
+
+    test('XMP ToneCurvePV2012Red before vs after ToneCurvePV2012 yields identical LUTs with zero leakage', () {
+      const redCurveBlock = '''
+   <crs:ToneCurvePV2012Red>
+    <rdf:Seq>
+     <rdf:li>0, 0</rdf:li>
+     <rdf:li>128, 210</rdf:li>
+     <rdf:li>255, 255</rdf:li>
+    </rdf:Seq>
+   </crs:ToneCurvePV2012Red>''';
+      const masterCurveBlock = '''
+   <crs:ToneCurvePV2012>
+    <rdf:Seq>
+     <rdf:li>0, 0</rdf:li>
+     <rdf:li>255, 255</rdf:li>
+    </rdf:Seq>
+   </crs:ToneCurvePV2012>''';
+
+      const xmpRedFirst = '''
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ProcessVersion="11.0">
+$redCurveBlock
+$masterCurveBlock
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+''';
+      const xmpMasterFirst = '''
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ProcessVersion="11.0">
+$masterCurveBlock
+$redCurveBlock
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+''';
+
+      final rBefore = XmpPresetParser.parse(xmpRedFirst);
+      final rAfter = XmpPresetParser.parse(xmpMasterFirst);
+      expect(rBefore.toneCurvePoints.length, 2);
+      expect(rAfter.toneCurvePoints.length, 2);
+      expect(rBefore.redCurvePoints.length, 3);
+      expect(rAfter.redCurvePoints.length, 3);
+
+      final lutBefore = rBefore.compileToCubeLut(size: 17);
+      final lutAfter = rAfter.compileToCubeLut(size: 17);
+      for (var i = 0; i < lutBefore.table.length; i++) {
+        expect(lutBefore.table[i], closeTo(lutAfter.table[i], 1e-6));
+      }
+
+      // Red curve lifts pure red, while green and blue have zero leakage!
+      final (rr, rg, rb) = lutBefore.sample(0.5, 0.0, 0.0);
+      expect(rr, greaterThan(0.75));
+      expect(rg, closeTo(0.0, 1e-3));
+      expect(rb, closeTo(0.0, 1e-3));
+
+      final (gr, gg, gb) = lutBefore.sample(0.0, 0.5, 0.0);
+      expect(gr, closeTo(0.0, 1e-3));
+      expect(gg, closeTo(0.5, 1e-3));
+      expect(gb, closeTo(0.0, 1e-3));
+
+      final (br, bg, bb) = lutBefore.sample(0.0, 0.0, 0.5);
+      expect(br, closeTo(0.0, 1e-3));
+      expect(bg, closeTo(0.0, 1e-3));
+      expect(bb, closeTo(0.5, 1e-3));
+    });
+
+    test('XMP Exposure2012 applies physical linear-light EV stops and Clarity2012 shapes midtone contrast', () {
+      String evXmp(String ev) => '''
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    crs:Exposure2012="$ev"/>
+ </rdf:RDF>
+</x:xmpmeta>
+''';
+
+      final rPlus1 = XmpPresetParser.parse(evXmp('+1.00'));
+      expect(rPlus1.exposureEv, 1.0);
+      expect(rPlus1.brightness, 0.0);
+      final lutPlus1 = rPlus1.compileToCubeLut(size: 33);
+      final midGray = Uint8List.fromList([128, 128, 128, 255]);
+      lutPlus1.applyToRgbaInPlace(midGray);
+      expect(midGray[0], inInclusiveRange(168, 180));
+      expect(midGray[1], midGray[0]);
+      expect(midGray[2], midGray[0]);
+
+      final pureWhite = Uint8List.fromList([255, 255, 255, 255]);
+      lutPlus1.applyToRgbaInPlace(pureWhite);
+      expect(pureWhite[0], 255);
+      expect(pureWhite[1], 255);
+      expect(pureWhite[2], 255);
+
+      // +4.0 EV vs +5.0 EV must remain clearly distinct!
+      final lutPlus4 = XmpPresetParser.parse(evXmp('+4.00')).compileToCubeLut(size: 33);
+      final lutPlus5 = XmpPresetParser.parse(evXmp('+5.00')).compileToCubeLut(size: 33);
+      final dark4 = Uint8List.fromList([38, 38, 38, 255]);
+      final dark5 = Uint8List.fromList([38, 38, 38, 255]);
+      lutPlus4.applyToRgbaInPlace(dark4);
+      lutPlus5.applyToRgbaInPlace(dark5);
+      expect(dark5[0], greaterThan(dark4[0] + 15));
+
+      // Clarity2012 shapes midtone local contrast while anchoring black & white.
+      String clarityXmp(String c) => '''
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    crs:Clarity2012="$c"/>
+ </rdf:RDF>
+</x:xmpmeta>
+''';
+      final lutClarityPos =
+          XmpPresetParser.parse(clarityXmp('+80')).compileToCubeLut(size: 33);
+      final lutClarityNeg =
+          XmpPresetParser.parse(clarityXmp('-80')).compileToCubeLut(size: 33);
+      final lowPos = Uint8List.fromList([80, 80, 80, 255]);
+      final lowNeg = Uint8List.fromList([80, 80, 80, 255]);
+      final highPos = Uint8List.fromList([176, 176, 176, 255]);
+      final highNeg = Uint8List.fromList([176, 176, 176, 255]);
+      lutClarityPos.applyToRgbaInPlace(lowPos);
+      lutClarityNeg.applyToRgbaInPlace(lowNeg);
+      lutClarityPos.applyToRgbaInPlace(highPos);
+      lutClarityNeg.applyToRgbaInPlace(highNeg);
+      expect(lowPos[0], lessThan(lowNeg[0]));
+      expect(highPos[0], greaterThan(highNeg[0]));
+    });
+
+    test('CubeLut rejects NaN/Infinity/Float32 overflow with line numbers & ColorFilterPreset bounds cache to 16 entries', () {
+      const nanCube = 'TITLE "NaN"\nLUT_1D_SIZE 2\n0.0 0.0 0.0\nNaN 1.0 1.0\n';
+      expect(
+        () => CubeLut.parse(nanCube),
+        throwsA(
+          isA<FormatException>().having((e) => e.message, 'message', contains('Line 4')),
+        ),
+      );
+
+      const infCube = 'TITLE "Inf"\nLUT_1D_SIZE 2\n# comment\n0.0 0.0 0.0\n0.5 Infinity 1.0\n';
+      expect(
+        () => CubeLut.parse(infCube),
+        throwsA(
+          isA<FormatException>().having((e) => e.message, 'message', contains('Line 5')),
+        ),
+      );
+
+      const overflowCube =
+          'TITLE "Overflow"\nLUT_1D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n0.0 0.0 0.0\n1e40 1.0 1.0\n';
+      expect(
+        () => CubeLut.parse(overflowCube),
+        throwsA(
+          isA<FormatException>().having((e) => e.message, 'message', contains('Line 6')),
+        ),
+      );
+
+      const badDomainCube =
+          'LUT_1D_SIZE 2\nDOMAIN_MIN 1.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n0 0 0\n1 1 1\n';
+      expect(() => CubeLut.parse(badDomainCube), throwsFormatException);
+
+      // Verify 16-entry bounded cache + explicit eviction.
+      ColorFilterPreset.clearCachedLuts();
+      final presets = List<ColorFilterPreset>.generate(
+        17,
+        (i) => ColorFilterPreset(
+          id: 'audit_cache_$i',
+          name: 'Cache $i',
+          subtitle: 'test',
+          category: '自定义',
+          recipe: NikonNp3Recipe(name: 'Cache $i', contrast: i.toDouble() + 1.0),
+          recipeLutSize: 5,
+        ),
+      );
+
+      final luts = <CubeLut>[];
+      for (var i = 0; i < 16; i++) {
+        luts.add(presets[i].lut!);
+      }
+      // Accessing 17th preset evicts oldest entry (presets[0]).
+      final lut16 = presets[16].lut!;
+      expect(identical(presets[15].lut, luts[15]), isTrue);
+      expect(identical(presets[1].lut, luts[1]), isTrue);
+      expect(identical(presets[0].lut, luts[0]), isFalse);
+
+      // Explicit single-entry eviction forces recompilation on next access.
+      ColorFilterPreset.evictCachedLut(presets[16].id);
+      expect(identical(presets[16].lut, lut16), isFalse);
+
+      ColorFilterPreset.clearCachedLuts();
     });
   });
 }

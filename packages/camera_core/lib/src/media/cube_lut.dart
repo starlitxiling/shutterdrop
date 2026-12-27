@@ -15,8 +15,24 @@ class CubeLut {
     required this.table,
   })  : domainMin = List<double>.unmodifiable(domainMin),
         domainMax = List<double>.unmodifiable(domainMax) {
+    if (is3d ? (size < 2 || size > 256) : (size < 2 || size > 65536)) {
+      throw ArgumentError(
+        'Invalid ${is3d ? "3D" : "1D"} LUT size: $size',
+      );
+    }
     if (domainMin.length != 3 || domainMax.length != 3) {
       throw ArgumentError('domainMin and domainMax must have length 3');
+    }
+    for (var i = 0; i < 3; i++) {
+      final span = domainMax[i] - domainMin[i];
+      if (!domainMin[i].isFinite ||
+          !domainMax[i].isFinite ||
+          !span.isFinite ||
+          span <= 0.0) {
+        throw ArgumentError(
+          'domainMax[$i] - domainMin[$i] must be finite and positive',
+        );
+      }
     }
     final expectedLen = is3d ? size * size * size * 3 : size * 3;
     if (table.length != expectedLen) {
@@ -40,10 +56,15 @@ class CubeLut {
     bool? is3d;
     var domainMin = <double>[0.0, 0.0, 0.0];
     var domainMax = <double>[1.0, 1.0, 1.0];
+    int? domainMinLine;
+    int? domainMaxLine;
     final values = <double>[];
+    final f32Scratch = Float32List(1);
 
     final lines = text.split(RegExp(r'\r?\n'));
-    for (var rawLine in lines) {
+    for (var lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      final lineNumber = lineIdx + 1;
+      var rawLine = lines[lineIdx];
       final hashIndex = rawLine.indexOf('#');
       if (hashIndex != -1) {
         rawLine = rawLine.substring(0, hashIndex);
@@ -64,11 +85,15 @@ class CubeLut {
 
       if (line.startsWith('LUT_3D_SIZE')) {
         if (is3d == false) {
-          throw const FormatException('Cannot declare both 1D and 3D LUT sizes');
+          throw FormatException(
+            'Line $lineNumber: Cannot declare both 1D and 3D LUT sizes',
+          );
         }
         final parsed = int.tryParse(line.substring(11).trim());
-        if (parsed == null || parsed < 2 || parsed > 65) {
-          throw const FormatException('Invalid LUT_3D_SIZE (must be 2..65)');
+        if (parsed == null || parsed < 2 || parsed > 256) {
+          throw FormatException(
+            'Line $lineNumber: Invalid LUT_3D_SIZE (must be 2..256)',
+          );
         }
         lutSize = parsed;
         is3d = true;
@@ -77,11 +102,15 @@ class CubeLut {
 
       if (line.startsWith('LUT_1D_SIZE')) {
         if (is3d == true) {
-          throw const FormatException('Cannot declare both 1D and 3D LUT sizes');
+          throw FormatException(
+            'Line $lineNumber: Cannot declare both 1D and 3D LUT sizes',
+          );
         }
         final parsed = int.tryParse(line.substring(11).trim());
-        if (parsed == null || parsed < 2 || parsed > 4096) {
-          throw const FormatException('Invalid LUT_1D_SIZE (must be 2..4096)');
+        if (parsed == null || parsed < 2 || parsed > 65536) {
+          throw FormatException(
+            'Line $lineNumber: Invalid LUT_1D_SIZE (must be 2..65536)',
+          );
         }
         lutSize = parsed;
         is3d = false;
@@ -89,18 +118,42 @@ class CubeLut {
       }
 
       if (line.startsWith('DOMAIN_MIN')) {
-        domainMin = _parseTriplet(line.substring(10).trim(), 'DOMAIN_MIN');
+        domainMin = _parseTriplet(
+          line.substring(10).trim(),
+          'DOMAIN_MIN',
+          lineNumber: lineNumber,
+          f32Scratch: f32Scratch,
+        );
+        domainMinLine = lineNumber;
         continue;
       }
 
       if (line.startsWith('DOMAIN_MAX')) {
-        domainMax = _parseTriplet(line.substring(10).trim(), 'DOMAIN_MAX');
+        domainMax = _parseTriplet(
+          line.substring(10).trim(),
+          'DOMAIN_MAX',
+          lineNumber: lineNumber,
+          f32Scratch: f32Scratch,
+        );
+        domainMaxLine = lineNumber;
         continue;
       }
 
-      // Skip unrecognized metadata keywords such as LUT_1D_INPUT_RANGE.
+      // Skip unrecognized metadata keywords such as LUT_1D_INPUT_RANGE, but never
+      // skip non-finite float tokens like NaN / Infinity / -Infinity.
+      final firstToken = line.split(RegExp(r'\s+')).first.toLowerCase();
+      final isSpecialNonFinite = firstToken == 'nan' ||
+          firstToken == '+nan' ||
+          firstToken == '-nan' ||
+          firstToken == 'inf' ||
+          firstToken == '+inf' ||
+          firstToken == '-inf' ||
+          firstToken == 'infinity' ||
+          firstToken == '+infinity' ||
+          firstToken == '-infinity';
       final firstChar = line.codeUnitAt(0);
-      final looksNumeric = (firstChar >= 48 && firstChar <= 57) ||
+      final looksNumeric = isSpecialNonFinite ||
+          (firstChar >= 48 && firstChar <= 57) ||
           firstChar == 45 ||
           firstChar == 43 ||
           firstChar == 46;
@@ -108,7 +161,12 @@ class CubeLut {
         continue;
       }
 
-      final triplet = _parseTriplet(line, 'LUT entry');
+      final triplet = _parseTriplet(
+        line,
+        'LUT entry',
+        lineNumber: lineNumber,
+        f32Scratch: f32Scratch,
+      );
       values.addAll(triplet);
     }
 
@@ -124,8 +182,13 @@ class CubeLut {
     }
 
     for (var i = 0; i < 3; i++) {
-      if (domainMax[i] <= domainMin[i]) {
-        throw const FormatException('DOMAIN_MAX must be greater than DOMAIN_MIN');
+      final span = domainMax[i] - domainMin[i];
+      if (!span.isFinite || span <= 0.0) {
+        final errLine = domainMaxLine ?? domainMinLine;
+        final prefix = errLine != null ? 'Line $errLine: ' : '';
+        throw FormatException(
+          '${prefix}DOMAIN_MAX must be greater than DOMAIN_MIN with a finite positive span',
+        );
       }
     }
 
@@ -141,18 +204,39 @@ class CubeLut {
     );
   }
 
-  static List<double> _parseTriplet(String raw, String label) {
+  static List<double> _parseTriplet(
+    String raw,
+    String label, {
+    required int lineNumber,
+    Float32List? f32Scratch,
+  }) {
     final parts = raw.trim().split(RegExp(r'\s+'));
     if (parts.length < 3) {
-      throw FormatException('Invalid $label triplet: "$raw"');
+      throw FormatException('Line $lineNumber: Invalid $label triplet: "$raw"');
     }
-    final r = double.tryParse(parts[0]);
-    final g = double.tryParse(parts[1]);
-    final b = double.tryParse(parts[2]);
-    if (r == null || g == null || b == null) {
-      throw FormatException('Non-numeric $label triplet: "$raw"');
+    final scratch = f32Scratch ?? Float32List(1);
+    final out = <double>[];
+    for (var i = 0; i < 3; i++) {
+      final v = double.tryParse(parts[i]);
+      if (v == null) {
+        throw FormatException(
+          'Line $lineNumber: Non-numeric $label value "${parts[i]}" in "$raw"',
+        );
+      }
+      if (!v.isFinite) {
+        throw FormatException(
+          'Line $lineNumber: Non-finite $label value "${parts[i]}" in "$raw"',
+        );
+      }
+      scratch[0] = v;
+      if (!scratch[0].isFinite) {
+        throw FormatException(
+          'Line $lineNumber: Float32 overflow in $label value "${parts[i]}" in "$raw"',
+        );
+      }
+      out.add(v);
     }
-    return <double>[r, g, b];
+    return out;
   }
 
   /// Programmatically constructs a 3D `.cube` LUT using normalized RGB [0, 1].
@@ -295,9 +379,9 @@ class CubeLut {
         w0 * tbl[c000 + 2] + wa * tbl[ca + 2] + wb * tbl[cb + 2] + w1 * tbl[c111 + 2];
 
     return (
-      outR.clamp(0.0, 1.0),
-      outG.clamp(0.0, 1.0),
-      outB.clamp(0.0, 1.0),
+      outR.isFinite ? outR.clamp(0.0, 1.0) : 0.0,
+      outG.isFinite ? outG.clamp(0.0, 1.0) : 0.0,
+      outB.isFinite ? outB.clamp(0.0, 1.0) : 0.0,
     );
   }
 
@@ -309,7 +393,8 @@ class CubeLut {
     final frac = x - i0;
     final v0 = table[i0 * 3 + channel];
     final v1 = table[i1 * 3 + channel];
-    return (v0 + (v1 - v0) * frac).clamp(0.0, 1.0);
+    final out = v0 + (v1 - v0) * frac;
+    return out.isFinite ? out.clamp(0.0, 1.0) : 0.0;
   }
 
   /// Applies this LUT in-place on packed RGBA8888 bytes while preserving alpha.
@@ -346,6 +431,15 @@ class CubeLut {
     final dSpanR = domainMax[0] - dMinR;
     final dSpanG = domainMax[1] - dMinG;
     final dSpanB = domainMax[2] - dMinB;
+    if (size < 2 ||
+        !dSpanR.isFinite ||
+        dSpanR <= 0.0 ||
+        !dSpanG.isFinite ||
+        dSpanG <= 0.0 ||
+        !dSpanB.isFinite ||
+        dSpanB <= 0.0) {
+      return;
+    }
     final stdDomain = dMinR == 0.0 &&
         dMinG == 0.0 &&
         dMinB == 0.0 &&
@@ -364,25 +458,28 @@ class CubeLut {
         final nb = stdDomain ? sb : ((sb - dMinB) / dSpanB).clamp(0.0, 1.0);
 
         final xr = nr * maxIdx;
-        final r0 = xr.floor();
+        final r0 = xr.floor().clamp(0, maxIdx);
         final r1 = r0 < maxIdx ? r0 + 1 : maxIdx;
         final lr = table[r0 * 3] + (table[r1 * 3] - table[r0 * 3]) * (xr - r0);
 
         final xg = ng * maxIdx;
-        final g0 = xg.floor();
+        final g0 = xg.floor().clamp(0, maxIdx);
         final g1 = g0 < maxIdx ? g0 + 1 : maxIdx;
         final lg =
             table[g0 * 3 + 1] + (table[g1 * 3 + 1] - table[g0 * 3 + 1]) * (xg - g0);
 
         final xb = nb * maxIdx;
-        final b0 = xb.floor();
+        final b0 = xb.floor().clamp(0, maxIdx);
         final b1 = b0 < maxIdx ? b0 + 1 : maxIdx;
         final lb =
             table[b0 * 3 + 2] + (table[b1 * 3 + 2] - table[b0 * 3 + 2]) * (xb - b0);
 
-        rgba[i] = ((sr * inv + lr.clamp(0.0, 1.0) * t) * 255.0).round().clamp(0, 255);
-        rgba[i + 1] = ((sg * inv + lg.clamp(0.0, 1.0) * t) * 255.0).round().clamp(0, 255);
-        rgba[i + 2] = ((sb * inv + lb.clamp(0.0, 1.0) * t) * 255.0).round().clamp(0, 255);
+        final clr = lr.isFinite ? lr.clamp(0.0, 1.0) : 0.0;
+        final clg = lg.isFinite ? lg.clamp(0.0, 1.0) : 0.0;
+        final clb = lb.isFinite ? lb.clamp(0.0, 1.0) : 0.0;
+        rgba[i] = ((sr * inv + clr * t) * 255.0).round().clamp(0, 255);
+        rgba[i + 1] = ((sg * inv + clg * t) * 255.0).round().clamp(0, 255);
+        rgba[i + 2] = ((sb * inv + clb * t) * 255.0).round().clamp(0, 255);
       }
       return;
     }
@@ -493,17 +590,21 @@ class CubeLut {
       final lg = w0 * table[c000 + 1] + wa * table[ca + 1] + wb * table[cb + 1] + w1 * table[c111 + 1];
       final lb = w0 * table[c000 + 2] + wa * table[ca + 2] + wb * table[cb + 2] + w1 * table[c111 + 2];
 
+      final clr = lr.isFinite ? lr.clamp(0.0, 1.0) : 0.0;
+      final clg = lg.isFinite ? lg.clamp(0.0, 1.0) : 0.0;
+      final clb = lb.isFinite ? lb.clamp(0.0, 1.0) : 0.0;
+
       if (fullBlend) {
-        rgba[i] = (lr * 255.0 + 0.5).toInt().clamp(0, 255);
-        rgba[i + 1] = (lg * 255.0 + 0.5).toInt().clamp(0, 255);
-        rgba[i + 2] = (lb * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i] = (clr * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i + 1] = (clg * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i + 2] = (clb * 255.0 + 0.5).toInt().clamp(0, 255);
       } else {
         final sr = rawR * inv255;
         final sg = rawG * inv255;
         final sb = rawB * inv255;
-        rgba[i] = ((sr * inv + lr.clamp(0.0, 1.0) * t) * 255.0 + 0.5).toInt().clamp(0, 255);
-        rgba[i + 1] = ((sg * inv + lg.clamp(0.0, 1.0) * t) * 255.0 + 0.5).toInt().clamp(0, 255);
-        rgba[i + 2] = ((sb * inv + lb.clamp(0.0, 1.0) * t) * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i] = ((sr * inv + clr * t) * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i + 1] = ((sg * inv + clg * t) * 255.0 + 0.5).toInt().clamp(0, 255);
+        rgba[i + 2] = ((sb * inv + clb * t) * 255.0 + 0.5).toInt().clamp(0, 255);
       }
     }
   }
@@ -548,7 +649,18 @@ class ColorFilterPreset {
     this.accentHex = 0xFFFF6B35,
   }) : _directLut = lut;
 
+  static const int _maxCachedLuts = 16;
   static final Map<String, CubeLut> _lazyLutCache = <String, CubeLut>{};
+
+  /// Removes a single preset's lazily compiled 3D LUT from cache (e.g. on delete).
+  static void evictCachedLut(String id) {
+    _lazyLutCache.remove(id);
+  }
+
+  /// Clears all lazily compiled 3D LUTs from cache.
+  static void clearCachedLuts() {
+    _lazyLutCache.clear();
+  }
 
   final String id;
   final String name;
@@ -567,15 +679,23 @@ class ColorFilterPreset {
   final int recipeLutSize;
   final int accentHex;
 
-  /// Lazily compiles and caches 3D LUTs from compact [recipe] structs on first access.
+  /// Lazily compiles and caches 3D LUTs from compact [recipe] structs on first access
+  /// (bounded to 16 entries, evicting the oldest entry when full).
   CubeLut? get lut {
     if (_directLut != null) return _directLut;
     final r = recipe;
     if (r == null) return null;
-    return _lazyLutCache.putIfAbsent(
-      id,
-      () => r.compileToCubeLut(size: recipeLutSize),
-    );
+    final cached = _lazyLutCache.remove(id);
+    if (cached != null) {
+      _lazyLutCache[id] = cached;
+      return cached;
+    }
+    final compiled = r.compileToCubeLut(size: recipeLutSize);
+    while (_lazyLutCache.length >= _maxCachedLuts) {
+      _lazyLutCache.remove(_lazyLutCache.keys.first);
+    }
+    _lazyLutCache[id] = compiled;
+    return compiled;
   }
 
   bool get isIdentity =>
