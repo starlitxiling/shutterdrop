@@ -227,10 +227,17 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                       ? null
                       : () async {
                           final nav = Navigator.of(context);
-                          final preset = await widget.filterController
-                              .importSampleNp3Links();
-                          if (preset != null && mounted) {
-                            nav.pop(preset.id);
+                          setState(() => _isBusy = true);
+                          try {
+                            final preset = await widget.filterController
+                                .importSampleNp3Links();
+                            if (preset != null && mounted) {
+                              nav.pop(preset.id);
+                            }
+                          } finally {
+                            if (mounted) {
+                              setState(() => _isBusy = false);
+                            }
                           }
                         },
                 ),
@@ -244,10 +251,17 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                       ? null
                       : () async {
                           final nav = Navigator.of(context);
-                          final preset = await widget.filterController
-                              .importSampleXmpCanonPortrait();
-                          if (preset != null && mounted) {
-                            nav.pop(preset.id);
+                          setState(() => _isBusy = true);
+                          try {
+                            final preset = await widget.filterController
+                                .importSampleXmpCanonPortrait();
+                            if (preset != null && mounted) {
+                              nav.pop(preset.id);
+                            }
+                          } finally {
+                            if (mounted) {
+                              setState(() => _isBusy = false);
+                            }
                           }
                         },
                 ),
@@ -263,10 +277,17 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                             ? null
                             : () async {
                                 final nav = Navigator.of(context);
-                                final preset = await widget.filterController
-                                    .importSampleCube(warm: false);
-                                if (preset != null && mounted) {
-                                  nav.pop(preset.id);
+                                setState(() => _isBusy = true);
+                                try {
+                                  final preset = await widget.filterController
+                                      .importSampleCube(warm: false);
+                                  if (preset != null && mounted) {
+                                    nav.pop(preset.id);
+                                  }
+                                } finally {
+                                  if (mounted) {
+                                    setState(() => _isBusy = false);
+                                  }
                                 }
                               },
                       ),
@@ -281,10 +302,17 @@ class _CubeImportDialogState extends State<CubeImportDialog> {
                             ? null
                             : () async {
                                 final nav = Navigator.of(context);
-                                final preset = await widget.filterController
-                                    .importSampleCube(warm: true);
-                                if (preset != null && mounted) {
-                                  nav.pop(preset.id);
+                                setState(() => _isBusy = true);
+                                try {
+                                  final preset = await widget.filterController
+                                      .importSampleCube(warm: true);
+                                  if (preset != null && mounted) {
+                                    nav.pop(preset.id);
+                                  }
+                                } finally {
+                                  if (mounted) {
+                                    setState(() => _isBusy = false);
+                                  }
                                 }
                               },
                       ),

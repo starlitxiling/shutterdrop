@@ -191,10 +191,15 @@ abstract final class PhotoFilterEngine {
       sourceCameraBrand: sourceCameraBrand,
       crossBrandMatch: crossBrandMatch,
     );
-    if (filteredImage == null) return sourceImageBytes;
+    if (filteredImage == null) {
+      throw StateError('图像编码失败');
+    }
     try {
       final png = await filteredImage.toByteData(format: ui.ImageByteFormat.png);
-      return png?.buffer.asUint8List() ?? sourceImageBytes;
+      if (png == null) {
+        throw StateError('图像编码失败');
+      }
+      return png.buffer.asUint8List();
     } finally {
       filteredImage.dispose();
     }
@@ -292,6 +297,7 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
   final Map<String, ui.Image> _lutImageCache = <String, ui.Image>{};
   String? _activeKey;
   int _lastImageFingerprint = 0;
+  int _renderGeneration = 0;
   bool _isRenderingLut = false;
 
   static int _fingerprintBytes(Uint8List bytes) {
@@ -330,6 +336,7 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
 
   @override
   void dispose() {
+    _renderGeneration++;
     _clearImageCache();
     super.dispose();
   }
@@ -355,43 +362,73 @@ class _FilteredPhotoPreviewState extends State<FilteredPhotoPreview> {
   }
 
   Future<void> _maybeRenderLut() async {
-    if (widget.preset.lut == null || widget.intensity <= 0.001) {
-      return;
-    }
-    final key = _cacheKeyFor(widget.preset, widget.intensity);
-    _activeKey = key;
-    if (_lutImageCache.containsKey(key)) {
+    final gen = ++_renderGeneration;
+    CubeLut? lut;
+    try {
+      lut = widget.preset.lut;
+    } on Object catch (e) {
+      debugPrint(
+        'ShutterDrop LUT compilation failed for ${widget.preset.id}: $e',
+      );
+      _activeKey = null;
       if (mounted && _isRenderingLut) {
         setState(() => _isRenderingLut = false);
       }
       return;
     }
-    if (mounted) {
-      setState(() => _isRenderingLut = true);
-    }
-    final rendered = await PhotoFilterEngine.renderFilteredUiImage(
-      sourceImageBytes: widget.imageBytes,
-      preset: widget.preset,
-      intensity: widget.intensity,
-      maxPreviewWidth: 720,
-      sourceCameraBrand: widget.sourceCameraBrand,
-      crossBrandMatch: widget.crossBrandMatch,
-    );
-    if (!mounted) {
-      rendered?.dispose();
+    if (lut == null || widget.intensity <= 0.001) {
+      _activeKey = null;
+      if (mounted && _isRenderingLut) {
+        setState(() => _isRenderingLut = false);
+      }
       return;
     }
-    if (rendered != null) {
-      final existing = _lutImageCache.remove(key);
-      existing?.dispose();
-      _lutImageCache[key] = rendered;
-      while (_lutImageCache.length > 8) {
-        final oldestKey = _lutImageCache.keys.first;
-        _lutImageCache.remove(oldestKey)?.dispose();
+    final key = _cacheKeyFor(widget.preset, widget.intensity);
+    _activeKey = key;
+    final cached = _lutImageCache.remove(key);
+    if (cached != null) {
+      _lutImageCache[key] = cached;
+      if (mounted && _isRenderingLut) {
+        setState(() => _isRenderingLut = false);
       }
+      return;
     }
-    if (_activeKey == key) {
-      setState(() => _isRenderingLut = false);
+    if (mounted && !_isRenderingLut) {
+      setState(() => _isRenderingLut = true);
+    }
+    ui.Image? rendered;
+    try {
+      rendered = await PhotoFilterEngine.renderFilteredUiImage(
+        sourceImageBytes: widget.imageBytes,
+        preset: widget.preset,
+        intensity: widget.intensity,
+        maxPreviewWidth: 720,
+        sourceCameraBrand: widget.sourceCameraBrand,
+        crossBrandMatch: widget.crossBrandMatch,
+      );
+    } on Object catch (e) {
+      debugPrint(
+        'ShutterDrop LUT preview render failed for ${widget.preset.id}: $e',
+      );
+      rendered = null;
+    } finally {
+      if (!mounted || gen != _renderGeneration || _activeKey != key) {
+        rendered?.dispose();
+      } else {
+        if (rendered != null) {
+          final existing = _lutImageCache.remove(key);
+          existing?.dispose();
+          _lutImageCache[key] = rendered;
+          while (_lutImageCache.length > 8) {
+            final evictKey = _lutImageCache.keys.firstWhere(
+              (k) => k != _activeKey,
+              orElse: () => _lutImageCache.keys.first,
+            );
+            _lutImageCache.remove(evictKey)?.dispose();
+          }
+        }
+        setState(() => _isRenderingLut = false);
+      }
     }
   }
 

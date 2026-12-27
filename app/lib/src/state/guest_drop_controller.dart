@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:camera_core/camera_core.dart';
 import 'package:flutter/foundation.dart';
@@ -89,6 +90,7 @@ class GuestDropController extends ChangeNotifier {
   // Per-session overrides (Opus §1 & §4.3 — affect ONLY this drop, never overwrite defaults)
   bool? _sessionIncludeCardOverride;
   GuestDropQuality? _sessionQualityOverride;
+  WatermarkStyle? _sessionWatermarkStyleOverride;
   GuestDropQuality? _savedCloudQualityBeforeLan;
 
   bool _isBusy = false;
@@ -146,6 +148,10 @@ class GuestDropController extends ChangeNotifier {
   GuestDropMode get mode => _mode;
   int get ttlMinutes => _ttlMinutes;
   WatermarkStyle get watermarkStyle => _watermarkStyle;
+  WatermarkStyle get effectiveWatermarkStyle =>
+      _sessionWatermarkStyleOverride ?? _watermarkStyle;
+  bool get hasSessionWatermarkOverride =>
+      _sessionWatermarkStyleOverride != null;
   GuestDropQuality get defaultQuality => _defaultQuality;
   GuestDropQuality get effectiveQuality {
     final raw = _sessionQualityOverride ?? _defaultQuality;
@@ -616,8 +622,20 @@ class GuestDropController extends ChangeNotifier {
   }
 
   void setWatermarkStyle(WatermarkStyle style) {
+    _sessionWatermarkStyleOverride = null;
     _watermarkStyle = style;
     notifyListeners();
+  }
+
+  void setSessionWatermarkOverride(
+    WatermarkStyle? style, {
+    bool notify = true,
+  }) {
+    if (_sessionWatermarkStyleOverride == style) return;
+    _sessionWatermarkStyleOverride = style;
+    if (notify) {
+      notifyListeners();
+    }
   }
 
   void setDefaultQuality(GuestDropQuality quality, {bool persist = true}) {
@@ -640,9 +658,13 @@ class GuestDropController extends ChangeNotifier {
     bool? includeCard,
     bool? sendOriginalRaw,
     GuestDropQuality? quality,
+    WatermarkStyle? watermarkStyle,
   }) {
     if (includeCard != null) {
       _sessionIncludeCardOverride = includeCard;
+    }
+    if (watermarkStyle != null) {
+      _sessionWatermarkStyleOverride = watermarkStyle;
     }
     if (quality != null) {
       _sessionQualityOverride = quality;
@@ -661,6 +683,7 @@ class GuestDropController extends ChangeNotifier {
   void clearSessionOverrides() {
     _sessionIncludeCardOverride = null;
     _sessionQualityOverride = null;
+    _sessionWatermarkStyleOverride = null;
     _savedCloudQualityBeforeLan = null;
   }
 
@@ -710,7 +733,7 @@ class GuestDropController extends ChangeNotifier {
     WatermarkStyle? watermarkStyleOverride,
     CloudDropCancelToken? cancelToken,
   }) async {
-    final appliedStyle = watermarkStyleOverride ?? _watermarkStyle;
+    final appliedStyle = watermarkStyleOverride ?? effectiveWatermarkStyle;
     final appliedFilter = filters.exportPreset;
     final appliedIntensity = filters.intensity;
     final filterLabel = (appliedFilter != null &&
@@ -783,22 +806,55 @@ class GuestDropController extends ChangeNotifier {
       final preview = await cam.fetchInstantPreview(item);
       if (preview == null) continue;
 
-      // Anti-fake-4K check (Carbon §2.1): in 4K / Hotspot HD mode, if source
-      // is a real camera JPEG whose PTP preview is small (<700 KB), pull full
-      // JPEG bytes so 4096px output is genuine 4K rather than upscaled preview.
+      // Anti-fake-4K check (Carbon §2.1): inspect decoded JPEG SOF dimensions
+      // instead of a brittle byte-size heuristic so 4K / Hotspot HD mode pulls
+      // the full original JPEG whenever the preview's long edge is below target.
       var sourceBytes = preview.jpegBytes;
+      var effectiveExif = ExifParser.merge(preview.exif, item.exif);
       if (quality == GuestDropQuality.hd4k &&
           !item.isRaw &&
-          cam.connectionKind != CameraConnectionKind.simulator &&
-          sourceBytes.length < 700 * 1024 &&
-          item.sizeBytes > sourceBytes.length &&
-          item.sizeBytes <= 35 * 1024 * 1024) {
-        try {
-          final fullJpeg = await cam.readOriginalMediaBytes(item);
-          if (fullJpeg != null && fullJpeg.length > sourceBytes.length) {
-            sourceBytes = fullJpeg;
+          cam.connectionKind != CameraConnectionKind.simulator) {
+        final previewDims = RawPreviewExtractor.readJpegDimensions(sourceBytes);
+        final previewLongEdge = previewDims == null
+            ? 0
+            : math.max(previewDims.width, previewDims.height);
+        final hdMinLongEdge = targetMaxEdge >= 4096 ? 3200 : targetMaxEdge;
+        final needsFullJpeg = previewLongEdge < hdMinLongEdge;
+        if (needsFullJpeg &&
+            item.sizeBytes > sourceBytes.length &&
+            item.sizeBytes <= 45 * 1024 * 1024) {
+          Uint8List? fullJpeg;
+          Object? fetchError;
+          if (cam.isConnected) {
+            try {
+              fullJpeg = await cam.readOriginalMediaBytes(item);
+            } on Object catch (e) {
+              fetchError = e;
+              debugPrint(
+                'ShutterDrop 4K full JPEG fetch failed for ${item.filename}: $e',
+              );
+            }
           }
-        } catch (_) {}
+          if (fullJpeg != null && fullJpeg.isNotEmpty) {
+            final fullDims = RawPreviewExtractor.readJpegDimensions(fullJpeg);
+            final fullLongEdge = fullDims == null
+                ? 0
+                : math.max(fullDims.width, fullDims.height);
+            if (fullLongEdge > previewLongEdge ||
+                (fullLongEdge == 0 && fullJpeg.length > sourceBytes.length)) {
+              sourceBytes = fullJpeg;
+              effectiveExif = ExifParser.merge(
+                ExifParser.parse(fullJpeg),
+                effectiveExif,
+              );
+            }
+          } else if (previewLongEdge > 0 && previewLongEdge < 640) {
+            final detail = fetchError != null ? '：$fetchError' : '';
+            throw StateError(
+              '无法从相机读取 4K 原图（当前仅有 ${previewDims!.width}×${previewDims.height} 缩略图）$detail',
+            );
+          }
+        }
       }
 
       if (cancelToken?.isCancelled == true) {
@@ -807,8 +863,6 @@ class GuestDropController extends ChangeNotifier {
           reason: CloudDropFailureReason.cancelled,
         );
       }
-
-      final effectiveExif = ExifParser.merge(preview.exif, item.exif);
 
       // Pre-resize BEFORE LUT/watermark (Carbon §2.1): caps 61–100MP decode to
       // targetMaxEdge so RGBA peak drops from ~1 GB to ~11 MB (2K) / ~45 MB (4K).

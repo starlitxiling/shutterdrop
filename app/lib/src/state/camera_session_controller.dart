@@ -4126,6 +4126,70 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
+  Future<({Uint8List bytes, CameraExifInfo? exif})>
+      _resolveHighResGradedSourceBytes(
+    CameraMediaItem item,
+    InstantPreviewData preview, {
+    required int targetMaxEdge,
+  }) async {
+    final previewBytes = preview.jpegBytes;
+    final previewDims = RawPreviewExtractor.readJpegDimensions(previewBytes);
+    final previewLongEdge = previewDims == null
+        ? 0
+        : math.max(previewDims.width, previewDims.height);
+    final needsHigherRes = previewLongEdge < targetMaxEdge;
+
+    if (!item.isRaw &&
+        isConnected &&
+        connectionKind != CameraConnectionKind.simulator &&
+        needsHigherRes &&
+        item.sizeBytes > previewBytes.length &&
+        item.sizeBytes <= 45 * 1024 * 1024) {
+      try {
+        final fullBytes = await readOriginalMediaBytes(item);
+        if (fullBytes != null && fullBytes.isNotEmpty) {
+          final fullDims = RawPreviewExtractor.readJpegDimensions(fullBytes);
+          final fullLongEdge = fullDims == null
+              ? 0
+              : math.max(fullDims.width, fullDims.height);
+          if (fullLongEdge > previewLongEdge ||
+              (fullLongEdge == 0 && fullBytes.length > previewBytes.length)) {
+            return (
+              bytes: fullBytes,
+              exif: ExifParser.merge(
+                ExifParser.parse(fullBytes),
+                ExifParser.merge(preview.exif, item.exif),
+              ),
+            );
+          }
+        }
+      } on Object catch (e) {
+        debugPrint(
+          'ShutterDrop high-res source fetch failed for ${item.filename}: $e',
+        );
+        if (previewLongEdge > 0 && previewLongEdge < 640) {
+          throw StateError(
+            '无法从相机拉取原图高清数据（当前仅有 ${previewDims!.width}×${previewDims.height} 缩略图）：$e',
+          );
+        }
+      }
+    } else if (!item.isRaw &&
+        !isConnected &&
+        connectionKind != CameraConnectionKind.simulator &&
+        previewLongEdge > 0 &&
+        previewLongEdge < 640 &&
+        item.sizeBytes > previewBytes.length) {
+      throw StateError(
+        '相机已断开，无法下载原图进行高清导出（当前仅有 ${previewDims!.width}×${previewDims.height} 缩略图）',
+      );
+    }
+
+    return (
+      bytes: previewBytes,
+      exif: ExifParser.merge(preview.exif, item.exif),
+    );
+  }
+
   Future<String> sharePreviewWithWatermark({
     required CameraMediaItem item,
     required WatermarkStyle style,
@@ -4145,27 +4209,35 @@ class CameraSessionController extends ChangeNotifier {
       if (preview == null) {
         throw StateError('无法提取可分享的预览图像');
       }
+      final resolved = await _resolveHighResGradedSourceBytes(
+        item,
+        preview,
+        targetMaxEdge: 4096,
+      );
+      final exif = resolved.exif;
       final rendered = await ExifWatermarkRenderer.renderCompositePng(
-        sourceImageBytes: preview.jpegBytes,
+        sourceImageBytes: resolved.bytes,
         style: style,
         brand: activeBrand,
         filename: item.filename,
-        exif: preview.exif ?? item.exif,
+        exif: exif,
         filterPreset: filterPreset,
         filterIntensity: filterIntensity,
         crossBrandMatch: crossBrandMatch,
         photographerCard: photographerCard,
+        maxEdge: 4096,
       );
       final hasFilter = filterPreset != null &&
           !filterPreset.isIdentity &&
           filterIntensity > 0.001;
-      final isPlainJpg = style == WatermarkStyle.none && !hasFilter;
+      final hasFrame = style != WatermarkStyle.none;
+      final isPlainJpg = !hasFrame && !hasFilter;
       var outBytes = rendered;
       var outputIsJpeg = isPlainJpg;
       if (!isPlainJpg && !kIsWeb) {
         final encoded = await _native.encodeJpeg(
           bytes: rendered,
-          maxEdge: 4096,
+          maxEdge: hasFrame ? 4600 : 4096,
           quality: 92,
           skipReencodeMaxBytes: 0,
         );
@@ -4185,7 +4257,7 @@ class CameraSessionController extends ChangeNotifier {
         bytes: outBytes,
         filename: outName,
         mimeType: outputIsJpeg ? 'image/jpeg' : 'image/png',
-        shareText: 'Shot on ${preview.exif?.model ?? cameraModel} · ShutterDrop',
+        shareText: 'Shot on ${exif?.model ?? cameraModel} · ShutterDrop',
       );
       _lastShareFeedback = feedback;
       return feedback;
@@ -4213,9 +4285,14 @@ class CameraSessionController extends ChangeNotifier {
       if (preview == null) {
         throw StateError('无法提取可导出的图像预览');
       }
-      final exif = ExifParser.merge(preview.exif, item.exif);
+      final resolved = await _resolveHighResGradedSourceBytes(
+        item,
+        preview,
+        targetMaxEdge: 4096,
+      );
+      final exif = resolved.exif;
       final rendered = await ExifWatermarkRenderer.renderCompositePng(
-        sourceImageBytes: preview.jpegBytes,
+        sourceImageBytes: resolved.bytes,
         style: style,
         brand: activeBrand,
         filename: item.filename,
@@ -4224,6 +4301,7 @@ class CameraSessionController extends ChangeNotifier {
         filterIntensity: filterIntensity,
         crossBrandMatch: crossBrandMatch,
         photographerCard: photographerCard,
+        maxEdge: 4096,
       );
       final hasFilter = filterPreset != null &&
           !filterPreset.isIdentity &&

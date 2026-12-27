@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderMetaData;
 import 'package:flutter/services.dart';
 
+import '../share/exif_watermark_renderer.dart';
 import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
 import '../theme/shutterdrop_theme.dart';
@@ -108,6 +109,7 @@ class GalleryScreen extends StatefulWidget {
     this.onGoConnectAndConnect,
     this.onStartedTransfer,
     this.onOpenGuestDrop,
+    this.onOpenGuestDropWithWatermark,
     this.onSelectionBarVisibilityChanged,
     this.photographerCard,
     this.photographerCardEnabled = false,
@@ -121,6 +123,10 @@ class GalleryScreen extends StatefulWidget {
   final VoidCallback? onGoConnectAndConnect;
   final VoidCallback? onStartedTransfer;
   final ValueChanged<List<CameraMediaItem>>? onOpenGuestDrop;
+  final void Function(
+    List<CameraMediaItem> items,
+    WatermarkStyle watermarkStyle,
+  )? onOpenGuestDropWithWatermark;
   final ValueChanged<bool>? onSelectionBarVisibilityChanged;
   final PhotographerCard? photographerCard;
   final bool photographerCardEnabled;
@@ -1726,6 +1732,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
       onOpenGuestDrop: widget.onOpenGuestDrop == null
           ? null
           : (mediaItem) => widget.onOpenGuestDrop!([mediaItem]),
+      onOpenGuestDropWithWatermark: widget.onOpenGuestDropWithWatermark == null
+          ? null
+          : (mediaItem, style) =>
+              widget.onOpenGuestDropWithWatermark!([mediaItem], style),
     );
   }
 

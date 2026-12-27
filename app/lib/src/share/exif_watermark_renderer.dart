@@ -525,7 +525,7 @@ abstract final class ExifWatermarkRenderer {
       final byteData =
           await outImage.toByteData(format: ui.ImageByteFormat.png);
       if (byteData == null) {
-        return sourceImageBytes;
+        throw StateError('图像编码失败');
       }
       return byteData.buffer.asUint8List();
     } finally {

@@ -33,6 +33,7 @@ class GuestDropScreen extends StatefulWidget {
     required this.onGoGallery,
     this.initialItems,
     this.autoStart = false,
+    this.initialWatermarkStyleOverride,
   });
 
   final CameraSessionController cameraController;
@@ -42,6 +43,7 @@ class GuestDropScreen extends StatefulWidget {
   final VoidCallback onGoGallery;
   final List<CameraMediaItem>? initialItems;
   final bool autoStart;
+  final WatermarkStyle? initialWatermarkStyleOverride;
 
   @override
   State<GuestDropScreen> createState() => _GuestDropScreenState();
@@ -84,6 +86,12 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     _pendingFreshSeededLaunch = isFreshSeededLaunch;
     if (isFreshSeededLaunch) {
       gd.clearSessionOverrides();
+    }
+    if (widget.initialWatermarkStyleOverride != null) {
+      gd.setSessionWatermarkOverride(
+        widget.initialWatermarkStyleOverride,
+        notify: false,
+      );
     }
     _wasReady = !isFreshSeededLaunch && gd.hasActiveSession;
     _qrVisible = !isFreshSeededLaunch && gd.hasActiveSession;
@@ -287,7 +295,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     final startMode = gd.mode;
     final startPresetId = flt.activePreset.id;
     final startIntensity = flt.intensity;
-    final startWatermark = gd.watermarkStyle;
+    final startWatermark = gd.effectiveWatermarkStyle;
     final startIncludeCard = gd.effectiveIncludeCard;
     final startQuality = gd.effectiveQuality;
     final startTtl = gd.ttlMinutes;
@@ -393,48 +401,69 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                       radius: 16,
                       child: Column(
                         children: [
-                          ListTile(
-                            key: const Key('btn_open_filter_sheet'),
-                            leading: Icon(
-                              Icons.auto_fix_high_rounded,
-                              color: sc.accent,
-                              size: 20,
-                            ),
-                            title: Text(
-                              '滤镜与画框',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                                color: sc.textPrimary,
-                              ),
-                            ),
-                            trailing: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 140),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      '$filterDesc · ${gd.watermarkStyle.label}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      textAlign: TextAlign.right,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: sc.textSecondary,
+                          Builder(
+                            builder: (tileCtx) {
+                              final isOriginalQuality = gd.effectiveQuality ==
+                                  GuestDropQuality.original;
+                              return ListTile(
+                                key: const Key('btn_open_filter_sheet'),
+                                leading: Icon(
+                                  Icons.auto_fix_high_rounded,
+                                  color: isOriginalQuality
+                                      ? sc.textMuted
+                                      : sc.accent,
+                                  size: 20,
+                                ),
+                                title: Text(
+                                  '滤镜与画框',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: sc.textPrimary,
+                                  ),
+                                ),
+                                subtitle: isOriginalQuality
+                                    ? Text(
+                                        '原片直传（不套滤镜与画框）',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: sc.textSecondary,
+                                        ),
+                                      )
+                                    : null,
+                                trailing: ConstrainedBox(
+                                  constraints:
+                                      const BoxConstraints(maxWidth: 160),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          isOriginalQuality
+                                              ? '原片直传'
+                                              : '$filterDesc · ${gd.effectiveWatermarkStyle.label}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          textAlign: TextAlign.right,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: sc.textSecondary,
+                                          ),
+                                        ),
                                       ),
-                                    ),
+                                      const SizedBox(width: 4),
+                                      Icon(
+                                        Icons.chevron_right_rounded,
+                                        size: 18,
+                                        color: sc.textMuted,
+                                      ),
+                                    ],
                                   ),
-                                  const SizedBox(width: 4),
-                                  Icon(
-                                    Icons.chevron_right_rounded,
-                                    size: 18,
-                                    color: sc.textMuted,
-                                  ),
-                                ],
-                              ),
-                            ),
-                            onTap: () => _openFilterAndWatermarkSheet(flt, gd),
+                                ),
+                                onTap: () =>
+                                    _openFilterAndWatermarkSheet(flt, gd),
+                              );
+                            },
                           ),
                           Divider(height: 1, indent: 56, color: sc.border),
                           SwitchListTile(
@@ -678,7 +707,7 @@ class _GuestDropScreenState extends State<GuestDropScreen>
     final changed = gd.mode != startMode ||
         flt.activePreset.id != startPresetId ||
         (flt.intensity - startIntensity).abs() > 0.01 ||
-        gd.watermarkStyle != startWatermark ||
+        gd.effectiveWatermarkStyle != startWatermark ||
         gd.effectiveIncludeCard != startIncludeCard ||
         gd.effectiveQuality != startQuality ||
         (gd.mode == GuestDropMode.lanHotspot && gd.ttlMinutes != startTtl);
@@ -689,13 +718,17 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       } else {
         final needsCameraSource = flt.activePreset.id != startPresetId ||
             (flt.intensity - startIntensity).abs() > 0.01 ||
-            gd.watermarkStyle != startWatermark ||
+            gd.effectiveWatermarkStyle != startWatermark ||
             (gd.effectiveQuality == GuestDropQuality.original &&
                 startQuality != GuestDropQuality.original);
         if (needsCameraSource) {
           flt.selectPreset(startPresetId);
           flt.setIntensity(startIntensity);
-          gd.setWatermarkStyle(startWatermark);
+          if (gd.hasSessionWatermarkOverride) {
+            gd.setSessionWatermarkOverride(startWatermark);
+          } else {
+            gd.setWatermarkStyle(startWatermark);
+          }
           if (gd.effectiveQuality == GuestDropQuality.original &&
               startQuality != GuestDropQuality.original) {
             gd.setSessionOverrides(quality: startQuality);
@@ -793,6 +826,27 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                         ],
                       ),
                       const SizedBox(height: 14),
+                      if (gd.effectiveQuality == GuestDropQuality.original) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: sc.surfaceElevated,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: sc.border),
+                          ),
+                          child: Text(
+                            '原片直传（不套滤镜与画框）：切回 2K / 4K 画质后生效',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: sc.textSecondary,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                      ],
                       Wrap(
                         spacing: 8,
                         runSpacing: 8,
@@ -865,8 +919,14 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                         children: WatermarkStyle.values.map((style) {
                           return ChoiceChip(
                             label: Text(style.label),
-                            selected: gd.watermarkStyle == style,
-                            onSelected: (_) => gd.setWatermarkStyle(style),
+                            selected: gd.effectiveWatermarkStyle == style,
+                            onSelected: (_) {
+                              if (gd.hasSessionWatermarkOverride) {
+                                gd.setSessionWatermarkOverride(style);
+                              } else {
+                                gd.setWatermarkStyle(style);
+                              }
+                            },
                           );
                         }).toList(growable: false),
                       ),
@@ -1034,10 +1094,14 @@ class _GuestDropScreenState extends State<GuestDropScreen>
                           gd.effectivePhotographerCard.hasVisibleContent) ...[
                         const SizedBox(height: 10),
                         Text(
-                          (gd.effectivePhotographerCard.stampOnWatermarkFrame &&
-                                  gd.watermarkStyle != WatermarkStyle.none)
-                              ? '名片已印在画框上，对方保存的图里可见'
-                              : '5G 快传只发送照片；名片显示在你的屏幕上',
+                          gd.effectiveQuality == GuestDropQuality.original
+                              ? '5G 快传原片不合成画框；名片显示在你的屏幕上'
+                              : ((gd.effectivePhotographerCard
+                                          .stampOnWatermarkFrame &&
+                                      gd.effectiveWatermarkStyle !=
+                                          WatermarkStyle.none)
+                                  ? '名片已印在画框上，对方保存的图里可见'
+                                  : '5G 快传只发送照片；名片显示在你的屏幕上'),
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 11,
@@ -1214,7 +1278,9 @@ class _GuestDropScreenState extends State<GuestDropScreen>
       photoCount,
       singleFileExt: singleExt,
     );
-    final rightBottom = '$filterDesc · ${gd.watermarkStyle.label}';
+    final rightBottom = gd.effectiveQuality == GuestDropQuality.original
+        ? '原片直传（不套滤镜与画框）'
+        : '$filterDesc · ${gd.effectiveWatermarkStyle.label}';
 
     return Center(
       child: ConstrainedBox(

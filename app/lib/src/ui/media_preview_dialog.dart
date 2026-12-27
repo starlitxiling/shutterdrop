@@ -18,6 +18,7 @@ class MediaPreviewDialog extends StatefulWidget {
     required this.filterController,
     required this.onQueuedDownload,
     this.onOpenGuestDrop,
+    this.onOpenGuestDropWithWatermark,
     this.photographerCard,
     this.photographerCardEnabled = false,
   });
@@ -27,6 +28,8 @@ class MediaPreviewDialog extends StatefulWidget {
   final FilterLibraryController filterController;
   final VoidCallback onQueuedDownload;
   final ValueChanged<CameraMediaItem>? onOpenGuestDrop;
+  final void Function(CameraMediaItem item, WatermarkStyle watermarkStyle)?
+      onOpenGuestDropWithWatermark;
   final PhotographerCard? photographerCard;
   final bool photographerCardEnabled;
 
@@ -286,7 +289,8 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                           }
                         },
                       ),
-                      if (widget.onOpenGuestDrop != null) ...[
+                      if (widget.onOpenGuestDrop != null ||
+                          widget.onOpenGuestDropWithWatermark != null) ...[
                         Divider(height: 1, indent: 56, color: sc.border),
                         ListTile(
                           key: const Key('btn_preview_guest_drop'),
@@ -316,7 +320,14 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                           onTap: () {
                             Navigator.of(sheetCtx).pop();
                             Navigator.of(rootContext).pop();
-                            widget.onOpenGuestDrop!(widget.item);
+                            if (widget.onOpenGuestDropWithWatermark != null) {
+                              widget.onOpenGuestDropWithWatermark!(
+                                widget.item,
+                                _watermarkStyle,
+                              );
+                            } else {
+                              widget.onOpenGuestDrop!(widget.item);
+                            }
                           },
                         ),
                       ],
@@ -592,6 +603,10 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                               controller: cam,
                                               onQueuedDownload:
                                                   widget.onQueuedDownload,
+                                              photographerCard:
+                                                  widget.photographerCard,
+                                              photographerCardEnabled: widget
+                                                  .photographerCardEnabled,
                                               singleItemOnly: true,
                                               gradedFilterPreset:
                                                   _compareOriginal
@@ -636,6 +651,8 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                                           _compareOriginal,
                                                       crossBrandMatch:
                                                           flt.crossBrandMatch,
+                                                      photographerCard: widget
+                                                          .photographerCard,
                                                     ),
                                                   ),
                                                 ),
@@ -656,6 +673,11 @@ class _MediaPreviewDialogState extends State<MediaPreviewDialog> {
                                                       controller: cam,
                                                       onQueuedDownload: widget
                                                           .onQueuedDownload,
+                                                      photographerCard: widget
+                                                          .photographerCard,
+                                                      photographerCardEnabled:
+                                                          widget
+                                                              .photographerCardEnabled,
                                                       singleItemOnly: true,
                                                       gradedFilterPreset:
                                                           _compareOriginal

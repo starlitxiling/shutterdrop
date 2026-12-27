@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../config/app_build_config.dart';
+import '../share/exif_watermark_renderer.dart';
 import '../state/ble_gps_controller.dart';
 import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
@@ -221,6 +222,11 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
           gd.photographerCard.enabled && gd.photographerCard.hasVisibleContent,
       onOpenGuestDrop: (mediaItem) =>
           _openGuestDropScreen(initialItems: [mediaItem], autoStart: true),
+      onOpenGuestDropWithWatermark: (mediaItem, style) => _openGuestDropScreen(
+        initialItems: [mediaItem],
+        autoStart: true,
+        initialWatermarkStyleOverride: style,
+      ),
     );
   }
 
@@ -240,6 +246,12 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
             gd.photographerCard.enabled && gd.photographerCard.hasVisibleContent,
         onOpenGuestDrop: (mediaItem) =>
             _openGuestDropScreen(initialItems: [mediaItem], autoStart: true),
+        onOpenGuestDropWithWatermark: (mediaItem, style) =>
+            _openGuestDropScreen(
+          initialItems: [mediaItem],
+          autoStart: true,
+          initialWatermarkStyleOverride: style,
+        ),
       ),
     );
   }
@@ -277,6 +289,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
   void _openGuestDropScreen({
     List<CameraMediaItem>? initialItems,
     bool autoStart = false,
+    WatermarkStyle? initialWatermarkStyleOverride,
   }) {
     if (!mounted) return;
     Navigator.of(context).push(
@@ -287,6 +300,7 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
           guestDropController: _effectiveGuestDropController,
           initialItems: initialItems,
           autoStart: autoStart,
+          initialWatermarkStyleOverride: initialWatermarkStyleOverride,
           onGoConnect: () {
             Navigator.of(routeContext).pop();
             _switchTab(0);
@@ -555,6 +569,12 @@ class _ShutterDropShellState extends State<ShutterDropShell> {
                     onOpenGuestDrop: (items) => _openGuestDropScreen(
                       initialItems: items,
                       autoStart: true,
+                    ),
+                    onOpenGuestDropWithWatermark: (items, style) =>
+                        _openGuestDropScreen(
+                      initialItems: items,
+                      autoStart: true,
+                      initialWatermarkStyleOverride: style,
                     ),
                     onSelectionBarVisibilityChanged: (visible) {
                       if (mounted && _gallerySelectionBarVisible != visible) {

@@ -27,6 +27,7 @@ class FullscreenPhotoViewer extends StatefulWidget {
     this.filterController,
     this.onQueuedDownload,
     this.onOpenGuestDrop,
+    this.onOpenGuestDropWithWatermark,
     this.photographerCard,
     this.photographerCardEnabled = false,
     this.singleItemOnly = false,
@@ -41,6 +42,8 @@ class FullscreenPhotoViewer extends StatefulWidget {
   final FilterLibraryController? filterController;
   final VoidCallback? onQueuedDownload;
   final ValueChanged<CameraMediaItem>? onOpenGuestDrop;
+  final void Function(CameraMediaItem item, WatermarkStyle watermarkStyle)?
+      onOpenGuestDropWithWatermark;
   final PhotographerCard? photographerCard;
   final bool photographerCardEnabled;
 
@@ -60,6 +63,8 @@ class FullscreenPhotoViewer extends StatefulWidget {
     FilterLibraryController? filterController,
     VoidCallback? onQueuedDownload,
     ValueChanged<CameraMediaItem>? onOpenGuestDrop,
+    void Function(CameraMediaItem item, WatermarkStyle watermarkStyle)?
+        onOpenGuestDropWithWatermark,
     PhotographerCard? photographerCard,
     bool photographerCardEnabled = false,
     bool singleItemOnly = false,
@@ -83,6 +88,7 @@ class FullscreenPhotoViewer extends StatefulWidget {
             filterController: filterController,
             onQueuedDownload: onQueuedDownload,
             onOpenGuestDrop: onOpenGuestDrop,
+            onOpenGuestDropWithWatermark: onOpenGuestDropWithWatermark,
             photographerCard: photographerCard,
             photographerCardEnabled: photographerCardEnabled,
             singleItemOnly: singleItemOnly,
@@ -240,6 +246,13 @@ class _FullscreenPhotoViewerState extends State<FullscreenPhotoViewer> {
                 Navigator.of(context).pop();
                 widget.onOpenGuestDrop!(mediaItem);
               },
+        onOpenGuestDropWithWatermark:
+            widget.onOpenGuestDropWithWatermark == null
+                ? null
+                : (mediaItem, style) {
+                    Navigator.of(context).pop();
+                    widget.onOpenGuestDropWithWatermark!(mediaItem, style);
+                  },
       ),
     );
   }
@@ -373,6 +386,7 @@ class _FullscreenPhotoViewerState extends State<FullscreenPhotoViewer> {
                               ? widget.gradedWatermarkStyle
                               : WatermarkStyle.none,
                           gradedCrossBrandMatch: widget.gradedCrossBrandMatch,
+                          photographerCard: widget.photographerCard,
                           onToggleChrome: () {
                             setState(() => _chromeVisible = !_chromeVisible);
                           },
@@ -798,6 +812,7 @@ class _ZoomablePhotoPage extends StatefulWidget {
     this.gradedFilterIntensity = 1.0,
     this.gradedWatermarkStyle = WatermarkStyle.none,
     this.gradedCrossBrandMatch = true,
+    this.photographerCard,
   });
 
   final CameraMediaItem item;
@@ -812,6 +827,7 @@ class _ZoomablePhotoPage extends StatefulWidget {
   final double gradedFilterIntensity;
   final WatermarkStyle gradedWatermarkStyle;
   final bool gradedCrossBrandMatch;
+  final PhotographerCard? photographerCard;
 
   @override
   State<_ZoomablePhotoPage> createState() => _ZoomablePhotoPageState();
@@ -1024,9 +1040,9 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
               );
             }
 
-            final hasGradedOverlay = widget.gradedFilterPreset != null &&
-                (!widget.gradedFilterPreset!.isIdentity ||
-                    widget.gradedWatermarkStyle != WatermarkStyle.none);
+            final hasGradedOverlay = (widget.gradedFilterPreset != null &&
+                    !widget.gradedFilterPreset!.isIdentity) ||
+                widget.gradedWatermarkStyle != WatermarkStyle.none;
 
             return Stack(
               fit: StackFit.expand,
@@ -1074,11 +1090,13 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
                                       brand: widget.controller.activeBrand,
                                       filename: widget.item.filename,
                                       exif: preview?.exif ?? widget.item.exif,
-                                      filterPreset: widget.gradedFilterPreset!,
+                                      filterPreset: widget.gradedFilterPreset ??
+                                          BuiltInFilterPresets.original,
                                       filterIntensity:
                                           widget.gradedFilterIntensity,
                                       crossBrandMatch:
                                           widget.gradedCrossBrandMatch,
+                                      photographerCard: widget.photographerCard,
                                     ),
                                   ),
                                 )

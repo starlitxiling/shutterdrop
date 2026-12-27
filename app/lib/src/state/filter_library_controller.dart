@@ -10,6 +10,7 @@ class _StoredLutRecord {
     required this.name,
     required this.subtitle,
     required this.category,
+    this.sourceBrand,
     this.cubeText,
     this.recipeJson,
   });
@@ -18,6 +19,7 @@ class _StoredLutRecord {
   final String name;
   final String subtitle;
   final String category;
+  final CameraBrand? sourceBrand;
   final String? cubeText;
   final Map<String, Object?>? recipeJson;
 
@@ -26,9 +28,18 @@ class _StoredLutRecord {
         'name': name,
         'subtitle': subtitle,
         'category': category,
+        if (sourceBrand != null) 'sourceBrand': sourceBrand!.name,
         if (recipeJson != null) 'recipeJson': recipeJson,
         if (cubeText != null && cubeText!.isNotEmpty) 'cubeText': cubeText,
       });
+
+  static CameraBrand? _parseCameraBrand(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    for (final brand in CameraBrand.values) {
+      if (brand.name == raw) return brand;
+    }
+    return null;
+  }
 
   static _StoredLutRecord? tryParse(String raw) {
     try {
@@ -39,6 +50,7 @@ class _StoredLutRecord {
       final subtitle = map['subtitle']?.toString() ?? '';
       final rawCategory = map['category']?.toString().trim() ?? '';
       final category = rawCategory.isNotEmpty ? rawCategory : '自定义';
+      final sourceBrand = _parseCameraBrand(map['sourceBrand']?.toString());
       final rawRecipe = map['recipeJson'];
       final recipeJson =
           rawRecipe is Map ? rawRecipe.cast<String, Object?>() : null;
@@ -52,6 +64,7 @@ class _StoredLutRecord {
         name: name,
         subtitle: subtitle,
         category: category,
+        sourceBrand: sourceBrand,
         cubeText: hasCube ? cubeText : null,
         recipeJson: recipeJson,
       );
@@ -71,6 +84,7 @@ class FilterLibraryController extends ChangeNotifier {
   final ShutterDropNative _native;
   final List<ColorFilterPreset> _customPresets = <ColorFilterPreset>[];
   final List<_StoredLutRecord> _storedRecords = <_StoredLutRecord>[];
+  final List<String> _preservedRawRecords = <String>[];
 
   String _activeId = BuiltInFilterPresets.original.id;
   String _selectedCategory = '全部';
@@ -78,6 +92,7 @@ class FilterLibraryController extends ChangeNotifier {
   bool _applyFilterOnExport = true;
   bool _crossBrandMatch = true;
   bool _loaded = false;
+  Future<void>? _loadFuture;
   String? _lastError;
 
   List<ColorFilterPreset> get presets => <ColorFilterPreset>[
@@ -118,20 +133,38 @@ class FilterLibraryController extends ChangeNotifier {
   double get intensity => _intensity;
   bool get applyFilterOnExport => _applyFilterOnExport;
   bool get crossBrandMatch => _crossBrandMatch;
+  bool get isLoaded => _loaded;
   String? get lastError => _lastError;
 
   ColorFilterPreset? get exportPreset =>
       _applyFilterOnExport ? activePreset : BuiltInFilterPresets.original;
 
-  Future<void> init() async {
-    if (_loaded) return;
-    _loaded = true;
+  Future<void> init() {
+    if (_loaded) return Future<void>.value();
+    final inflight = _loadFuture;
+    if (inflight != null) return inflight;
+    final future = _loadInternal();
+    _loadFuture = future;
+    return future;
+  }
+
+  Future<void> _loadInternal() async {
     try {
-      final rawList = await _native.getStringList(_prefsKey);
+      final rawList = await _native.getStringListStrict(_prefsKey);
+      _customPresets.clear();
+      _storedRecords.clear();
+      _preservedRawRecords.clear();
       for (final raw in rawList) {
         final rec = _StoredLutRecord.tryParse(raw);
-        if (rec == null) continue;
+        if (rec == null) {
+          _preservedRawRecords.add(raw);
+          continue;
+        }
         try {
+          final resolvedSourceBrand = rec.sourceBrand ??
+              ((rec.id.startsWith('np3_') || rec.category == '尼康云创 .NP3')
+                  ? CameraBrand.nikon
+                  : null);
           final accentHex = rec.category == '尼康云创 .NP3'
               ? 0xFFFFD100
               : (rec.id.startsWith('xmp_') ? 0xFF38BDF8 : 0xFFFF6B35);
@@ -144,6 +177,7 @@ class FilterLibraryController extends ChangeNotifier {
                 name: rec.name,
                 subtitle: rec.subtitle,
                 category: rec.category,
+                sourceBrand: resolvedSourceBrand,
                 isCustom: true,
                 recipe: recipe,
                 recipeLutSize: 33,
@@ -159,22 +193,48 @@ class FilterLibraryController extends ChangeNotifier {
                 name: rec.name,
                 subtitle: rec.subtitle,
                 category: rec.category,
+                sourceBrand: resolvedSourceBrand,
                 isCustom: true,
                 lut: lut,
                 accentHex: accentHex,
               ),
             );
+          } else {
+            _preservedRawRecords.add(raw);
           }
-        } catch (_) {
-          // Skip corrupted stored entry without crashing startup.
+        } catch (e) {
+          // Preserve unparseable or future-version stored records verbatim so
+          // subsequent saves never drop user data.
+          debugPrint('ShutterDrop preserved unreadable custom LUT record: $e');
+          _preservedRawRecords.add(raw);
         }
       }
+      _loaded = true;
+      _lastError = null;
       if (_customPresets.isNotEmpty) {
         notifyListeners();
       }
-    } catch (_) {
-      // Safe no-op in pure Dart/Web tests.
+    } catch (e) {
+      // Leave `_loaded = false` so we never overwrite unread storage with a
+      // partial in-memory list.
+      _lastError = '读取自定义配方失败: $e';
+      debugPrint('ShutterDrop load custom LUTs failed: $e');
+      notifyListeners();
+    } finally {
+      _loadFuture = null;
     }
+  }
+
+  Future<bool> _ensureLoadedForWrite() async {
+    if (!_loaded) {
+      await init();
+    }
+    if (!_loaded) {
+      _lastError ??= '读取自定义配方失败，已阻止覆盖存储';
+      notifyListeners();
+      return false;
+    }
+    return true;
   }
 
   void selectPreset(String id) {
@@ -209,17 +269,23 @@ class FilterLibraryController extends ChangeNotifier {
     String? filename,
   }) async {
     _lastError = null;
+    if (!await _ensureLoadedForWrite()) {
+      return null;
+    }
+    final ColorFilterPreset preset;
+    final _StoredLutRecord record;
+    final String id;
     try {
       final fallback = _stripCubeExt(filename ?? 'Custom LUT');
       final lut = CubeLut.parse(cubeText, fallbackTitle: fallback);
       final cleanName = (customName != null && customName.trim().isNotEmpty)
           ? customName.trim()
           : lut.title;
-      final id = 'lut_${DateTime.now().microsecondsSinceEpoch}';
+      id = 'lut_${DateTime.now().microsecondsSinceEpoch}';
       final subtitle =
           '${lut.is3d ? '3D' : '1D'} LUT · ${lut.size}${lut.is3d ? '³' : ''}';
 
-      final preset = ColorFilterPreset(
+      preset = ColorFilterPreset(
         id: id,
         name: cleanName,
         subtitle: subtitle,
@@ -228,25 +294,36 @@ class FilterLibraryController extends ChangeNotifier {
         lut: lut,
         accentHex: 0xFFFF6B35,
       );
-      _customPresets.add(preset);
-      _storedRecords.add(
-        _StoredLutRecord(
-          id: id,
-          name: cleanName,
-          subtitle: subtitle,
-          category: preset.category,
-          cubeText: cubeText,
-        ),
+      record = _StoredLutRecord(
+        id: id,
+        name: cleanName,
+        subtitle: subtitle,
+        category: preset.category,
+        cubeText: cubeText,
       );
-      _activeId = id;
-      notifyListeners();
-      await _persist();
-      return preset;
     } catch (e) {
       _lastError = '解析 .cube 文件失败: $e';
       notifyListeners();
       return null;
     }
+
+    final prevActiveId = _activeId;
+    _customPresets.add(preset);
+    _storedRecords.add(record);
+    _activeId = id;
+    try {
+      await _persist();
+    } catch (e) {
+      _customPresets.removeWhere((p) => p.id == id);
+      _storedRecords.removeWhere((r) => r.id == id);
+      _activeId = prevActiveId;
+      ColorFilterPreset.evictCachedLut(id);
+      _lastError = '保存自定义配方失败: $e';
+      notifyListeners();
+      return null;
+    }
+    notifyListeners();
+    return preset;
   }
 
   Future<ColorFilterPreset?> importCubeFromDevice() async {
@@ -290,16 +367,22 @@ class FilterLibraryController extends ChangeNotifier {
     String? filename,
   }) async {
     _lastError = null;
+    if (!await _ensureLoadedForWrite()) {
+      return null;
+    }
+    final ColorFilterPreset preset;
+    final _StoredLutRecord record;
+    final String id;
     try {
       final recipe = XmpPresetParser.parse(xmlText, fallbackName: filename);
       final cleanName = (customName != null && customName.trim().isNotEmpty)
           ? customName.trim()
           : recipe.name;
-      final id = 'xmp_${DateTime.now().microsecondsSinceEpoch}';
+      id = 'xmp_${DateTime.now().microsecondsSinceEpoch}';
       const subtitle = 'Lightroom .XMP · 全品牌通用';
 
       // Store compact recipe JSON (~400B) and compile lazily into a 33³ tetrahedral LUT!
-      final preset = ColorFilterPreset(
+      preset = ColorFilterPreset(
         id: id,
         name: cleanName,
         subtitle: subtitle,
@@ -309,25 +392,36 @@ class FilterLibraryController extends ChangeNotifier {
         recipeLutSize: 33,
         accentHex: 0xFF38BDF8,
       );
-      _customPresets.add(preset);
-      _storedRecords.add(
-        _StoredLutRecord(
-          id: id,
-          name: cleanName,
-          subtitle: subtitle,
-          category: preset.category,
-          recipeJson: recipe.toJson(),
-        ),
+      record = _StoredLutRecord(
+        id: id,
+        name: cleanName,
+        subtitle: subtitle,
+        category: preset.category,
+        recipeJson: recipe.toJson(),
       );
-      _activeId = id;
-      notifyListeners();
-      await _persist();
-      return preset;
     } catch (e) {
       _lastError = '解析 Lightroom .xmp 失败: $e';
       notifyListeners();
       return null;
     }
+
+    final prevActiveId = _activeId;
+    _customPresets.add(preset);
+    _storedRecords.add(record);
+    _activeId = id;
+    try {
+      await _persist();
+    } catch (e) {
+      _customPresets.removeWhere((p) => p.id == id);
+      _storedRecords.removeWhere((r) => r.id == id);
+      _activeId = prevActiveId;
+      ColorFilterPreset.evictCachedLut(id);
+      _lastError = '保存自定义配方失败: $e';
+      notifyListeners();
+      return null;
+    }
+    notifyListeners();
+    return preset;
   }
 
   Future<ColorFilterPreset?> importSampleXmpCanonPortrait() {
@@ -343,44 +437,63 @@ class FilterLibraryController extends ChangeNotifier {
     String? filename,
   }) async {
     _lastError = null;
+    if (!await _ensureLoadedForWrite()) {
+      return null;
+    }
+    final ColorFilterPreset preset;
+    final _StoredLutRecord record;
+    final String id;
     try {
       final recipe = NikonNp3Parser.parse(bytes, fallbackName: filename);
       final cleanName = (customName != null && customName.trim().isNotEmpty)
           ? customName.trim()
           : recipe.name;
-      final id = 'np3_${DateTime.now().microsecondsSinceEpoch}';
+      id = 'np3_${DateTime.now().microsecondsSinceEpoch}';
       const subtitle = '尼康云创 .NP3 · 灵活色彩';
 
       // Store compact recipe JSON (~400B) and compile lazily into a 33³ tetrahedral LUT!
-      final preset = ColorFilterPreset(
+      preset = ColorFilterPreset(
         id: id,
         name: cleanName,
         subtitle: subtitle,
         category: '尼康云创 .NP3',
+        sourceBrand: CameraBrand.nikon,
         isCustom: true,
         recipe: recipe,
         recipeLutSize: 33,
         accentHex: 0xFFFFD100,
       );
-      _customPresets.add(preset);
-      _storedRecords.add(
-        _StoredLutRecord(
-          id: id,
-          name: cleanName,
-          subtitle: subtitle,
-          category: preset.category,
-          recipeJson: recipe.toJson(),
-        ),
+      record = _StoredLutRecord(
+        id: id,
+        name: cleanName,
+        subtitle: subtitle,
+        category: preset.category,
+        sourceBrand: CameraBrand.nikon,
+        recipeJson: recipe.toJson(),
       );
-      _activeId = id;
-      notifyListeners();
-      await _persist();
-      return preset;
     } catch (e) {
       _lastError = '解析尼康云创 .NP3 失败: $e';
       notifyListeners();
       return null;
     }
+
+    final prevActiveId = _activeId;
+    _customPresets.add(preset);
+    _storedRecords.add(record);
+    _activeId = id;
+    try {
+      await _persist();
+    } catch (e) {
+      _customPresets.removeWhere((p) => p.id == id);
+      _storedRecords.removeWhere((r) => r.id == id);
+      _activeId = prevActiveId;
+      ColorFilterPreset.evictCachedLut(id);
+      _lastError = '保存自定义配方失败: $e';
+      notifyListeners();
+      return null;
+    }
+    notifyListeners();
+    return preset;
   }
 
   Future<ColorFilterPreset?> importSampleNp3Links() {
@@ -401,24 +514,45 @@ class FilterLibraryController extends ChangeNotifier {
   }
 
   Future<void> removeCustomPreset(String id) async {
+    _lastError = null;
+    if (!await _ensureLoadedForWrite()) {
+      return;
+    }
+    final prevPresets = List<ColorFilterPreset>.from(_customPresets);
+    final prevRecords = List<_StoredLutRecord>.from(_storedRecords);
+    final prevActiveId = _activeId;
     _customPresets.removeWhere((p) => p.id == id);
     _storedRecords.removeWhere((r) => r.id == id);
     if (_activeId == id) {
       _activeId = BuiltInFilterPresets.original.id;
     }
+    try {
+      await _persist();
+    } catch (e) {
+      _customPresets
+        ..clear()
+        ..addAll(prevPresets);
+      _storedRecords
+        ..clear()
+        ..addAll(prevRecords);
+      _activeId = prevActiveId;
+      _lastError = '删除自定义配方失败: $e';
+      notifyListeners();
+      return;
+    }
+    ColorFilterPreset.evictCachedLut(id);
     notifyListeners();
-    await _persist();
   }
 
   Future<void> _persist() async {
-    try {
-      await _native.setStringList(
-        _prefsKey,
-        _storedRecords.map((r) => r.toJsonString()).toList(growable: false),
-      );
-    } catch (e) {
-      debugPrint('ShutterDrop persist custom LUTs failed: $e');
+    if (!_loaded) {
+      throw StateError('自定义配方尚未完成读取，已阻止覆盖存储');
     }
+    final payload = <String>[
+      ..._preservedRawRecords,
+      ..._storedRecords.map((r) => r.toJsonString()),
+    ];
+    await _native.setStringListStrict(_prefsKey, payload);
   }
 
   static String _stripCubeExt(String name) {
