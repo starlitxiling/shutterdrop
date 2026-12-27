@@ -14,6 +14,7 @@ import 'package:shutterdrop_app/src/state/foreground_service_coordinator.dart';
 import 'package:shutterdrop_app/src/state/guest_drop_controller.dart';
 import 'package:shutterdrop_app/src/state/theme_mode_controller.dart';
 import 'package:shutterdrop_app/src/theme/shutterdrop_theme.dart';
+import 'package:shutterdrop_app/src/ui/fullscreen_photo_viewer.dart';
 import 'package:shutterdrop_app/src/ui/guest_drop_screen.dart';
 import 'package:shutterdrop_app/src/ui/media_preview_dialog.dart';
 import 'package:shutterdrop_app/src/ui/shell_sheets.dart';
@@ -394,6 +395,7 @@ void main() {
     await tester.pumpAndSettle();
 
     await cam.connectBrandSimulator(CameraBrand.nikon);
+    cam.setMediaFilter(MediaFilter.all);
     await tester.pumpAndSettle();
     await tester.tap(find.text('浏览照片'));
     await tester.pumpAndSettle();
@@ -434,8 +436,11 @@ void main() {
     await cam.connectBrandSimulator(CameraBrand.nikon);
     await tester.pumpAndSettle();
 
-    // 2. Single Preview shows 2-button dock (`存原片` / `成片 ···`) -> 成片去向 sheet has 分享到… & 扫码送给路人
-    await tester.tap(find.text('DSC_0423.NEF'));
+    // 2. Single tap opens FullscreenPhotoViewer -> 调色 / 画框 opens Single Preview 2-button dock (`存原片` / `成片 ···`)
+    await tester.tap(find.text('DSC_0424.JPG'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenPhotoViewer), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn_fullscreen_open_darkroom')));
     await tester.pumpAndSettle();
     expect(find.byType(MediaPreviewDialog), findsOneWidget);
     await tester.tap(find.byKey(const Key('btn_graded_actions')));
@@ -443,8 +448,12 @@ void main() {
     expect(find.byKey(const Key('btn_share_watermark')), findsOneWidget);
     expect(find.byKey(const Key('btn_preview_guest_drop')), findsOneWidget);
 
-    // Close sheet & preview
+    // Close sheet, darkroom & fullscreen viewer
     await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('关闭预览'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_fullscreen_close')));
     await tester.pumpAndSettle();
     await gd.destroySession();
     await tester.pumpAndSettle();

@@ -693,8 +693,9 @@ void main() {
       addTearDown(cam.dispose);
       await cam.init();
       await cam.connectBrandSimulator(CameraBrand.nikon);
+      cam.setMediaFilter(MediaFilter.all);
 
-      // In Original mode: selects all 50 new JPEGs + 1 video = 51 items!
+      // In Original mode (全部 filter): selects all 50 new JPEGs + 1 video = 51 items!
       await cam.selectAllUntransferred();
       expect(cam.selectedIds.length, 51);
       expect(cam.selectedIds.contains('new_0'), isTrue);
@@ -895,6 +896,7 @@ void main() {
         flt.dispose();
       });
       await cam.connectBrandSimulator(CameraBrand.nikon);
+      cam.setMediaFilter(MediaFilter.all);
 
       await tester.pumpWidget(
         MaterialApp(

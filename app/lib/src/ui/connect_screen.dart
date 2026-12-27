@@ -1231,7 +1231,10 @@ class _ConnectScreenState extends State<ConnectScreen> {
     CameraSessionController cam,
   ) {
     final allItems = cam.allMedia;
-    final latestItem = allItems.isNotEmpty ? allItems.first : null;
+    final visibleItems = cam.filteredMedia;
+    final latestItem = visibleItems.isNotEmpty
+        ? visibleItems.first
+        : (allItems.isNotEmpty ? allItems.first : null);
     final latestThumb =
         latestItem != null ? cam.cachedThumbnail(latestItem.id) : null;
     if (latestItem != null && latestThumb == null && _lastRequestedThumbId != latestItem.id) {

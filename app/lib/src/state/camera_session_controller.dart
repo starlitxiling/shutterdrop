@@ -324,8 +324,12 @@ class CameraSessionController extends ChangeNotifier {
   Future<void> _thumbQueue = Future<void>.value();
   final Map<String, InstantPreviewData> _largePreviewCache = {};
 
+  static const MediaFilter defaultMediaFilter = MediaFilter.jpeg;
+  static const int _minFilteredInitialFillCount = 12;
+
   String? _selectedStorageId;
-  MediaFilter _mediaFilter = MediaFilter.all;
+  MediaFilter _mediaFilter = defaultMediaFilter;
+  bool _userExplicitlyChoseMediaFilter = false;
   final Set<String> _selectedIds = {};
   final Set<String> _activeFullSelectedDays = {};
   final Set<String> _expandingDayKeys = {};
@@ -360,7 +364,7 @@ class CameraSessionController extends ChangeNotifier {
     _safeNotify();
     if (_mediaFilter == MediaFilter.untransferred &&
         _hasMoreMedia &&
-        filteredMedia.length < mediaPageSize &&
+        filteredMedia.length < _minFilteredInitialFillCount &&
         isConnected &&
         !_isLoadingMedia) {
       _filterScanGeneration++;
@@ -1328,7 +1332,32 @@ class CameraSessionController extends ChangeNotifier {
     return true;
   }
 
-  bool _matchesActiveFilter(CameraMediaItem item) {
+  static String _captureStemUpper(String filename) {
+    final dot = filename.lastIndexOf('.');
+    final base = dot > 0 ? filename.substring(0, dot) : filename;
+    return base.trim().toUpperCase();
+  }
+
+  Set<String> _computeLoadedJpegStems() {
+    final stems = <String>{};
+    for (final m in _allMedia) {
+      if (_selectedStorageId != null && m.storageId != _selectedStorageId) {
+        continue;
+      }
+      if (m.mediaKind == MediaKind.jpeg) {
+        final stem = _captureStemUpper(m.filename);
+        if (stem.isNotEmpty) {
+          stems.add(stem);
+        }
+      }
+    }
+    return stems;
+  }
+
+  bool _matchesActiveFilter(
+    CameraMediaItem item, {
+    Set<String>? loadedJpegStems,
+  }) {
     if (_selectedStorageId != null && item.storageId != _selectedStorageId) {
       return false;
     }
@@ -1338,12 +1367,52 @@ class CameraSessionController extends ChangeNotifier {
       MediaFilter.jpeg => item.mediaKind == MediaKind.jpeg,
       MediaFilter.raw => item.mediaKind == MediaKind.raw,
       MediaFilter.video => item.mediaKind == MediaKind.video,
-      MediaFilter.untransferred => isUntransferredForCurrentMode(item),
+      MediaFilter.untransferred => isUntransferredForCurrentMode(item) &&
+          (item.mediaKind != MediaKind.raw ||
+              !(loadedJpegStems ?? _computeLoadedJpegStems())
+                  .contains(_captureStemUpper(item.filename))),
     };
   }
 
-  List<CameraMediaItem> get filteredMedia =>
-      _allMedia.where(_matchesActiveFilter).toList(growable: false);
+  List<CameraMediaItem> get filteredMedia {
+    final jpegStems =
+        _mediaFilter == MediaFilter.untransferred ? _computeLoadedJpegStems() : null;
+    final matched = _allMedia
+        .where((m) => _matchesActiveFilter(m, loadedJpegStems: jpegStems))
+        .toList(growable: false);
+    if (_mediaFilter != MediaFilter.all || matched.length <= 1) {
+      return matched;
+    }
+    // In `全部` mode, keep contiguous capture-day groups intact while placing
+    // non-RAW (JPEG / video) ahead of RAW within each capture day.
+    final ordered = <CameraMediaItem>[];
+    String? runDayKey;
+    final runNonRaw = <CameraMediaItem>[];
+    final runRaw = <CameraMediaItem>[];
+
+    void flushRun() {
+      if (runNonRaw.isEmpty && runRaw.isEmpty) return;
+      ordered.addAll(runNonRaw);
+      ordered.addAll(runRaw);
+      runNonRaw.clear();
+      runRaw.clear();
+    }
+
+    for (final item in matched) {
+      final dayKey = captureDayKeyOf(item);
+      if (runDayKey != dayKey) {
+        flushRun();
+        runDayKey = dayKey;
+      }
+      if (item.mediaKind == MediaKind.raw) {
+        runRaw.add(item);
+      } else {
+        runNonRaw.add(item);
+      }
+    }
+    flushRun();
+    return List<CameraMediaItem>.unmodifiable(ordered);
+  }
 
   Future<void> init() async {
     await _ledger.load();
@@ -3422,6 +3491,8 @@ class CameraSessionController extends ChangeNotifier {
     _daySelectionEpoch++;
     _lastAssignedMillisBySecond.clear();
     _selectedStorageId = null;
+    _mediaFilter = defaultMediaFilter;
+    _userExplicitlyChoseMediaFilter = false;
     _isPowerOffSession = false;
     _wakeupPhase = WakeupPhase.idle;
     _connectedWifiFrequencyMhz = null;
@@ -3486,6 +3557,7 @@ class CameraSessionController extends ChangeNotifier {
         limit: reloadLimit,
       );
       _hasMoreMedia = _allMedia.length >= reloadLimit;
+      _applyZeroJpegFallbackIfNeeded();
       if (_selectedIds.isNotEmpty || _activeFullSelectedDays.isNotEmpty) {
         final loadedIds = _allMedia.map((m) => m.id).toSet();
         _selectedIds.retainWhere(loadedIds.contains);
@@ -3507,7 +3579,7 @@ class CameraSessionController extends ChangeNotifier {
         isConnected &&
         _mediaFilter != MediaFilter.all &&
         _hasMoreMedia &&
-        filteredMedia.length < mediaPageSize) {
+        filteredMedia.length < _minFilteredInitialFillCount) {
       unawaited(_scanFilteredMediaPages(_filterScanGeneration));
     }
   }
@@ -3599,7 +3671,33 @@ class CameraSessionController extends ChangeNotifier {
     }
   }
 
+  bool _applyZeroJpegFallbackIfNeeded() {
+    if (_userExplicitlyChoseMediaFilter ||
+        _mediaFilter != MediaFilter.jpeg ||
+        _hasMoreMedia ||
+        _allMedia.isEmpty) {
+      return false;
+    }
+    final hasAnyJpeg = _allMedia.any(
+      (m) =>
+          (_selectedStorageId == null || m.storageId == _selectedStorageId) &&
+          m.mediaKind == MediaKind.jpeg,
+    );
+    if (hasAnyJpeg) return false;
+    final scoped = _selectedStorageId == null
+        ? _allMedia
+        : _allMedia
+            .where((m) => m.storageId == _selectedStorageId)
+            .toList(growable: false);
+    if (scoped.isEmpty) return false;
+    _mediaFilter = scoped.every((m) => m.mediaKind == MediaKind.raw)
+        ? MediaFilter.raw
+        : MediaFilter.all;
+    return true;
+  }
+
   void setMediaFilter(MediaFilter filter) {
+    _userExplicitlyChoseMediaFilter = true;
     if (_mediaFilter == filter) return;
     _mediaFilter = filter;
     _daySelectionEpoch++;
@@ -3616,22 +3714,22 @@ class CameraSessionController extends ChangeNotifier {
         isConnected &&
         !_isLoadingMedia &&
         _hasMoreMedia &&
-        filteredMedia.length < mediaPageSize) {
+        filteredMedia.length < _minFilteredInitialFillCount) {
       unawaited(_scanFilteredMediaPages(scanGen));
     }
   }
 
   /// Automatically scans forward through lazy-loaded pages when a non-`all`
   /// filter yields fewer than one screen of results, preventing false empty
-  /// dead-ends when matching RAW/video/picked/untransferred shots sit past the
-  /// first 36 items.
+  /// dead-ends when matching JPEG/RAW/video/picked/untransferred shots sit past
+  /// the first 36 items.
   Future<void> _scanFilteredMediaPages(int generation) async {
     if (_disposed ||
         generation != _filterScanGeneration ||
         _mediaFilter == MediaFilter.all ||
         !isConnected ||
         !_hasMoreMedia ||
-        filteredMedia.length >= mediaPageSize) {
+        filteredMedia.length >= _minFilteredInitialFillCount) {
       return;
     }
     _isScanningFilteredMedia = true;
@@ -3643,7 +3741,7 @@ class CameraSessionController extends ChangeNotifier {
           isConnected &&
           _hasMoreMedia &&
           _mediaFilter != MediaFilter.all &&
-          filteredMedia.length < mediaPageSize &&
+          filteredMedia.length < _minFilteredInitialFillCount &&
           pagesFetched < _maxDayAutoExpandPages) {
         final beforeLen = _allMedia.length;
         final loaded = await _loadNextPageSerialized(limit: mediaPageSize);
@@ -3654,6 +3752,7 @@ class CameraSessionController extends ChangeNotifier {
       }
     } finally {
       if (generation == _filterScanGeneration) {
+        _applyZeroJpegFallbackIfNeeded();
         _isScanningFilteredMedia = false;
         _safeNotify();
       }

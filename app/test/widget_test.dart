@@ -18,6 +18,7 @@ import 'package:shutterdrop_app/src/state/theme_mode_controller.dart';
 import 'package:shutterdrop_app/src/theme/shutterdrop_theme.dart';
 import 'package:shutterdrop_app/src/ui/app_update_sheet.dart';
 import 'package:shutterdrop_app/src/ui/ble_gps_screen.dart';
+import 'package:shutterdrop_app/src/ui/fullscreen_photo_viewer.dart';
 import 'package:shutterdrop_app/src/ui/media_preview_dialog.dart';
 import 'package:shutterdrop_app/src/ui/shell_sheets.dart';
 import 'package:shutterdrop_app/src/ui/widgets/optical_craft_widgets.dart';
@@ -160,7 +161,13 @@ void main() {
     expect(await cam.connectBrandSimulator(CameraBrand.hasselblad), isTrue);
     expect(cam.activeBrand, CameraBrand.hasselblad);
     expect(cam.storages.map((s) => s.label), contains('内置 1TB SSD'));
+    expect(cam.mediaFilter, MediaFilter.jpeg);
+    expect(
+      cam.filteredMedia.every((m) => m.mediaKind == MediaKind.jpeg),
+      isTrue,
+    );
 
+    cam.setMediaFilter(MediaFilter.raw);
     final raw3fr = cam.filteredMedia.firstWhere((m) => m.formatTag == '3FR');
     await cam.togglePick(raw3fr);
     expect(cam.isPicked(raw3fr), isTrue);
@@ -364,10 +371,21 @@ void main() {
     await tester.tap(hasselbladBtn);
     await tester.pumpAndSettle();
 
+    // Default gallery view only shows JPEGs; switch to RAW capsule at the back to inspect .3FR
+    expect(find.text('B000101.JPG'), findsOneWidget);
+    expect(find.text('B000101.3FR'), findsNothing);
+    final rawCapsule1 = find.byKey(const Key('filter_capsule_raw'));
+    await Scrollable.ensureVisible(tester.element(rawCapsule1));
+    await tester.pumpAndSettle();
+    await tester.tap(rawCapsule1);
+    await tester.pumpAndSettle();
     expect(find.text('B000101.3FR'), findsOneWidget);
 
-    // 2. Open .3FR preview -> switch watermark preset -> download original (stays in preview per v0.5.1 §3.3)
+    // 2. Tap .3FR -> opens FullscreenPhotoViewer -> tap 调色 / 画框 -> switch watermark preset -> download original
     await tester.tap(find.text('B000101.3FR'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenPhotoViewer), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn_fullscreen_open_darkroom')));
     await tester.pumpAndSettle();
 
     expect(find.text('3FR 内嵌高清预览'), findsOneWidget);
@@ -393,6 +411,8 @@ void main() {
     // Stays in preview and button shows ✓ 原片已导入
     expect(find.text('✓ 原片已导入'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭预览'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_fullscreen_close')));
     await tester.pumpAndSettle();
 
     // Unified TransferSheet now reachable from AppBar ⇅ button
@@ -560,8 +580,15 @@ void main() {
     await tester.tap(hasselbladBtn);
     await tester.pumpAndSettle();
 
-    // Open .3FR preview -> switch categories -> Nature by Links -> compare original -> import .xmp
+    // Switch to RAW capsule -> tap .3FR -> FullscreenPhotoViewer -> open Darkroom Studio
+    final rawCapsule2 = find.byKey(const Key('filter_capsule_raw'));
+    await Scrollable.ensureVisible(tester.element(rawCapsule2));
+    await tester.pumpAndSettle();
+    await tester.tap(rawCapsule2);
+    await tester.pumpAndSettle();
     await tester.tap(find.text('B000101.3FR'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_fullscreen_open_darkroom')));
     await tester.pumpAndSettle();
 
     for (final key in [
@@ -613,6 +640,8 @@ void main() {
 
     await tester.tap(find.byTooltip('关闭预览'));
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_fullscreen_close')));
+    await tester.pumpAndSettle();
 
     await tester.runAsync(() => cam.disconnect());
     await tester.pumpAndSettle();
@@ -639,7 +668,9 @@ void main() {
     await tester.tap(find.text('浏览照片'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('B000101.3FR'));
+    await tester.tap(find.text('B000101.JPG'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_fullscreen_open_darkroom')));
     await tester.pumpAndSettle();
 
     final pinnedBar = find.byKey(const Key('preview_pinned_action_bar'));
@@ -849,8 +880,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(cam.selectedIds, isEmpty);
 
-    // 5. Single tap opens MediaPreviewDialog
+    // 5. Single tap opens FullscreenPhotoViewer first; 调色 / 画框 opens MediaPreviewDialog
     await tester.tap(find.text(firstItem.filename));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenPhotoViewer), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn_fullscreen_open_darkroom')));
     await tester.pumpAndSettle();
     expect(find.byType(MediaPreviewDialog), findsOneWidget);
 
@@ -874,6 +908,9 @@ void main() {
     await tester.tap(find.byTooltip('关闭预览'));
     await tester.pumpAndSettle();
     expect(find.byType(MediaPreviewDialog), findsNothing);
+    await tester.tap(find.byKey(const Key('btn_fullscreen_close')));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenPhotoViewer), findsNothing);
 
     await tester.runAsync(() => cam.disconnect());
     await tester.pumpAndSettle();
@@ -963,8 +1000,11 @@ void main() {
     expect(cam.cameraModel, 'NIKON Z 5');
     expect(find.text('DSC_9001.NEF'), findsOneWidget);
 
-    // 2. Open preview -> verify 'Nikon NEF 原生 RAW', EXIF, '存原片 · NEF', Nikon Official watermark
+    // 2. Open preview -> FullscreenPhotoViewer -> 调色 / 画框 -> verify 'Nikon NEF 原生 RAW', EXIF, '存原片 · NEF', Nikon Official watermark
     await tester.tap(find.text('DSC_9001.NEF'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenPhotoViewer), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn_fullscreen_open_darkroom')));
     await tester.pumpAndSettle();
 
     expect(find.text('Nikon NEF 原生 RAW'), findsOneWidget);
@@ -1000,6 +1040,8 @@ void main() {
     expect(cam.tasks.first.savedLocation, 'Download/ShutterDrop');
     expect(find.text('✓ 原片已导入'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭预览'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('btn_fullscreen_close')));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byKey(const Key('btn_open_transfers')));

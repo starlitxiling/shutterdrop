@@ -11,7 +11,7 @@ import '../state/camera_session_controller.dart';
 import '../state/filter_library_controller.dart';
 import '../theme/shutterdrop_theme.dart';
 import 'batch_grade_export_sheet.dart';
-import 'media_preview_dialog.dart';
+import 'fullscreen_photo_viewer.dart';
 import 'widgets/optical_craft_widgets.dart';
 
 /// Groups gallery items into contiguous capture-day sections while preserving
@@ -619,8 +619,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
     final isMultiSelectActive = _selectionMode || selectedCount > 0;
     _syncSelectionBarVisibility(isMultiSelectActive);
     final hasMultiStorage = controller.storages.length > 1;
-    final hasActiveFilter = controller.mediaFilter != MediaFilter.all ||
-        controller.selectedStorageId != null;
+    final hasActiveFilter =
+        controller.mediaFilter != CameraSessionController.defaultMediaFilter ||
+            controller.selectedStorageId != null;
     final cleanModel = formatCleanCameraModel(
       controller.cameraModel,
       controller.activeBrand,
@@ -893,16 +894,17 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   const SizedBox(width: 6),
                                 ],
                                 for (final f in const [
-                                  MediaFilter.all,
+                                  MediaFilter.jpeg,
                                   MediaFilter.untransferred,
                                   MediaFilter.picked,
-                                  MediaFilter.raw,
-                                  MediaFilter.jpeg,
                                   MediaFilter.video,
+                                  MediaFilter.raw,
+                                  MediaFilter.all,
                                 ])
                                   Padding(
                                     padding: const EdgeInsets.only(right: 6),
                                     child: _FilterCapsule(
+                                      key: Key('filter_capsule_${f.name}'),
                                       label: _filterLabel(f),
                                       overBand: true,
                                       icon: f == MediaFilter.picked
@@ -918,8 +920,11 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                       selected: controller.mediaFilter == f,
                                       onTap: () => controller.setMediaFilter(
                                         controller.mediaFilter == f &&
-                                                f != MediaFilter.all
-                                            ? MediaFilter.all
+                                                f !=
+                                                    CameraSessionController
+                                                        .defaultMediaFilter
+                                            ? CameraSessionController
+                                                .defaultMediaFilter
                                             : f,
                                       ),
                                     ),
@@ -1043,7 +1048,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                       onPressed: () {
                                         controller.setStorageFilter(null);
                                         controller.setMediaFilter(
-                                          MediaFilter.all,
+                                          CameraSessionController
+                                              .defaultMediaFilter,
                                         );
                                       },
                                       child: const Text('重置筛选'),
@@ -1066,20 +1072,49 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   ),
                                   const SizedBox(height: 10),
                                   Text(
-                                    '当前筛选条件下没有媒体文件',
+                                    controller.mediaFilter ==
+                                                MediaFilter.jpeg &&
+                                            controller.allMedia.isNotEmpty
+                                        ? '当前卡内没有 JPEG 照片'
+                                        : '当前筛选条件下没有媒体文件',
                                     style: TextStyle(
                                       fontSize: 14,
                                       fontWeight: FontWeight.w500,
                                       color: c.textSecondary,
                                     ),
                                   ),
-                                  if (hasActiveFilter) ...[
+                                  if (controller.mediaFilter ==
+                                          MediaFilter.jpeg &&
+                                      controller.allMedia.isNotEmpty) ...[
+                                    const SizedBox(height: 14),
+                                    OutlinedButton(
+                                      key: const Key('btn_empty_view_raw_or_all'),
+                                      onPressed: () {
+                                        final hasRaw = controller.allMedia.any(
+                                          (m) => m.mediaKind == MediaKind.raw,
+                                        );
+                                        controller.setMediaFilter(
+                                          hasRaw
+                                              ? MediaFilter.raw
+                                              : MediaFilter.all,
+                                        );
+                                      },
+                                      child: Text(
+                                        controller.allMedia.any(
+                                          (m) => m.mediaKind == MediaKind.raw,
+                                        )
+                                            ? '查看 RAW 照片'
+                                            : '查看全部文件',
+                                      ),
+                                    ),
+                                  ] else if (hasActiveFilter) ...[
                                     const SizedBox(height: 14),
                                     OutlinedButton(
                                       onPressed: () {
                                         controller.setStorageFilter(null);
                                         controller.setMediaFilter(
-                                          MediaFilter.all,
+                                          CameraSessionController
+                                              .defaultMediaFilter,
                                         );
                                       },
                                       child: const Text('重置筛选'),
@@ -1680,20 +1715,17 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   void _openPreview(BuildContext context, CameraMediaItem item) {
-    showDialog<void>(
-      context: context,
-      useSafeArea: false,
-      builder: (_) => MediaPreviewDialog(
-        item: item,
-        controller: widget.controller,
-        filterController: widget.filterController,
-        onQueuedDownload: widget.onStartedTransfer ?? widget.onGoTransfers,
-        photographerCard: widget.photographerCard,
-        photographerCardEnabled: widget.photographerCardEnabled,
-        onOpenGuestDrop: widget.onOpenGuestDrop == null
-            ? null
-            : (mediaItem) => widget.onOpenGuestDrop!([mediaItem]),
-      ),
+    FullscreenPhotoViewer.show(
+      context,
+      initialItem: item,
+      controller: widget.controller,
+      filterController: widget.filterController,
+      onQueuedDownload: widget.onStartedTransfer ?? widget.onGoTransfers,
+      photographerCard: widget.photographerCard,
+      photographerCardEnabled: widget.photographerCardEnabled,
+      onOpenGuestDrop: widget.onOpenGuestDrop == null
+          ? null
+          : (mediaItem) => widget.onOpenGuestDrop!([mediaItem]),
     );
   }
 
@@ -1709,6 +1741,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
 class _FilterCapsule extends StatelessWidget {
   const _FilterCapsule({
+    super.key,
     required this.label,
     required this.selected,
     required this.onTap,
